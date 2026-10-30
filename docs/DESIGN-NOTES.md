@@ -3116,3 +3116,17 @@ seed42 河宽审计确认了两个实现问题：溪涧的物理河槽宽深额�
 seed42 fresh原生旧布局认证514.965 s：7226群requires-repair、774群保留；非互斥失败类别为新群界1037、300 m实际footprint间距6135、1 km实际footprint间距7883。S按对应历史gap认证而非统一1 km：审计只证明旧布局需要更新，不宣称7226个新布局全部生成。实际64个定向完整布局均通过，包含正式包49个既有越界群、用户6070/6071、四正式细群6068/6067/6329/6327与其他已缓存节点。后续游戏集成须对S全部既有LOD档与六细包同次原生水文导出；S外payload保护、全S生成与GPU验收由主项目另记。
 
 证据保存在主项目忽略目录`build/terrain-artifacts/coast-generator/`：`capacity-seed*.json/npz`、`capacity-input-identity.json`、`generator-capacity-final*.log`、`generator-capacity-build9.log`、`layout-native-audit-final.json`、`layout-native-actual-final.json`、`packing880-individual-fit.json`、`generator-final-layout-check-seed*.log`、`generator-final-layout-pytest-green.log`。`ISLAND_VERSION`升至12，旧第三层产物显式过期；不把边界数值变化误说成已改变的源地形哈希。
+
+## 2026-10-30：洼地湖塘的年均水量平衡（Zhouzhu 复核稿 W1a）
+
+Zhouzhu 的河流与水复核（主项目 `docs/DISCUSS-RIVERS-WATER-REVIEW.md` 第 8.1 节）把首版水域定为 W0 河面显示还原 + W1a 洼地湖塘的年均平衡水位。本条只记生成器这一侧。
+
+**为什么之前没有湖**：hydro 的配额湖（填平深 ≥ `lake_min_depth_m`、面积 ≥ `lake_min_km2`、每岛至多 `lake_max_per_island` 个）之外的洼地都抬到填平面以下 `pit_keep_m` 2 m，配额湖本身又被抬平成湖面（湖底丢了）。6068 一处配额湖也没有，最终高程上只剩 576 处洼地，最大 19 格（0.19 km²）、最深 2 m。
+
+**做法**（`core/include/skyisle/island/lakes.hpp`、`core/src/island/lakes.cpp`，`lake_balance(g)`，只读 g、不改任何场）：最终高程上按陆地掩膜做无坡度增量的优先洪泛，填平面高过地面的格按「同一填平面的 8 连通片」成洼地，填平面即溢口。每片按格高排序，面积在相邻两格的高程之间线性内插（最低格 0、溢口全部格），库容为面积对水位的积分。来水 = 沿既有 D8 路由（`g.recv_i/j`）第一个碰到该洼地的陆面径流（`g.runoff`，A5 的 Budyko）+ 上游洼地的溢流；洼地内淹了的格换成湖面降水 − 开水面蒸发，开水面蒸发暂以同格 Thornthwaite 潜在蒸散近似——为此 hydro 把 A5 已在算的 `pet` 存进 `g.pet`（只多存一个场，公式不变）。水位从空开始涨，净来水降到零处停为闭流；到溢口还有余为满溢，余水交给路由上的下一个洼地（上游先算，Kahn 拓扑序，成环按编号断开并计数）；没有来水为干洼。每处记年水账 q_catch + q_up + q_shore + p_lake − e_lake − q_out = 0，另记与河道 / 溪涧格重叠的格数 `channel_cells`。
+
+**不算**：地下渗漏、季节涨落（只有年均）、河湖水位衔接、配额湖（地表码 11 的湖底已抬平）。洼地多深受 `pit_keep_m` 限制，不是成因结论；成因目录（堰塞、扇堵等）留给后续。
+
+**6068 的结果**：576 处全部满溢（来水远大于湖面蒸发），年水账最大相对残差 3e-16，溢流链 222 条、无环。其中 361 处与河道 / 溪涧重叠，中位深 1 cm，是河槽在 100 m 格上的起伏、过境水量就是河的流量（最大 1.06 亿 m³/年），水位归河、W2 再衔接；不碰河槽的 215 处中位深 0.69 m、p90 2.0 m，面积合计 3.7 km²，最大 0.19 km²——这一版里它们就是全部的塘。
+
+**验证**：`core/build.py --test` 自检加了 9×9 碗形的闭流 / 满溢 / 干洼三例（账平、满库容按分段积分对、闭流水位在湖底与溢口之间）。没有改公式与默认参数，Python 前端不调它、岛群产物不变，`ISLAND_VERSION` 不升；Zhouzhu 用 `zhouzhu_gen` 重跑 6068，既有六件产物（terrain.bin、rivers.tsv、world.json、sites.tsv、weather.tsv、resources.tsv）与包里的逐位相同，只多出 lakes.tsv。Python 前端（island.json、调试台）还没接这份记录。

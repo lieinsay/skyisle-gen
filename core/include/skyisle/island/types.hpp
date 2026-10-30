@@ -366,6 +366,7 @@ struct Group {
     double year_s = 0;              // 一年的秒数（PlanetView，水系里记下：资源层的温泉、泉的出水要用）
     GridD rain;                     // 局地年降水（mm，P4；陆地格，关掉局地雨时 = P_mm）
     GridD runoff;                   // 年径流深（mm，A5：局地雨 × Budyko 径流系数；陆地格）
+    GridD pet;                      // 潜在蒸散（mm/年，A5 的 Thornthwaite，Budyko 用的同一个数；陆地格）：洼地水账的开水面蒸发暂以它近似（lakes.hpp）
     GridD runoff_acc;               // 上游的径流累计（mm·km²，= 年径流量 / 1000 m³）：大堰算水够灌多少地
     double runoff_ratio = 0;        // 全群陆地的径流 / 降水
     GridI recv_i, recv_j;

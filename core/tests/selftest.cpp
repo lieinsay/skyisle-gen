@@ -8,6 +8,7 @@
 #include "skyisle/flow.hpp"
 #include "skyisle/grid.hpp"
 #include "skyisle/island/coast.hpp"
+#include "skyisle/island/lakes.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
 #include "skyisle/island/river.hpp"
@@ -386,6 +387,54 @@ int main() {
         auto dry=island::reach_geometry(h,land,lake,recv,q,lith,ref,100,31536000,c);
         CHECK(dry.width.v==ref.width.v && dry.depth.v==ref.depth.v);
         CHECK(q.v[2]==3);
+    }
+    {
+        // 洼地水账（lake_balance）：9×9，外圈虚空；中间 3×3 低于一圈 10 m 的岸，岸外的格全路由进洼地。
+        // 蒸发大于湖面降水 + 来水 → 闭流且账平；蒸发小 → 满溢、余水外排；没有径流 → 干洼。
+        auto make = [](double runoff_mm, double rain_mm, double pet_mm) {
+            island::Group g;
+            g.H = g.W = 9;
+            g.res_km = 0.1;
+            g.height = GridD(9, 9, 10.0);
+            g.island_id = Grid<int16_t>(9, 9, -1);
+            g.rain = GridD(9, 9, 0.0);
+            g.runoff = GridD(9, 9, 0.0);
+            g.pet = GridD(9, 9, 0.0);
+            g.recv_i = GridI(9, 9, -1);
+            g.recv_j = GridI(9, 9, -1);
+            g.acc_km2 = GridD(9, 9, 0.0);
+            for (int i = 1; i < 8; ++i)
+                for (int j = 1; j < 8; ++j) {
+                    g.island_id(i, j) = 0;
+                    g.rain(i, j) = rain_mm;
+                    g.runoff(i, j) = runoff_mm;
+                    g.pet(i, j) = pet_mm;
+                    g.recv_i(i, j) = i + (i < 4) - (i > 4);
+                    g.recv_j(i, j) = j + (j < 4) - (j > 4);
+                }
+            const double bowl[3][3] = {{9.0, 8.6, 9.2}, {8.4, 8.0, 8.8}, {9.1, 8.5, 9.4}};
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) g.height(3 + i, 3 + j) = bowl[i][j];
+            g.recv_i(4, 4) = 4;
+            g.recv_j(4, 4) = 0;   // 洼底顺路由往西出岛
+            g.acc_km2(4, 4) = 1.0;
+            return g;
+        };
+        auto ledger = [](const island::LakeRec& L) { return L.q_catch + L.q_up + L.q_shore + L.p_lake - L.e_lake - L.q_out; };
+        const island::LakeSet closed = island::lake_balance(make(100.0, 500.0, 1200.0));
+        CHECK(closed.lakes.size() == 1 && closed.cycles_cut == 0);
+        const island::LakeRec& c0 = closed.lakes[0];
+        CHECK(c0.status == island::LAKE_CLOSED && c0.cells.size() == 9 && c0.spill_z == 10.0 && c0.bottom_z == 8.0);
+        CHECK(c0.level_z > 8.0 && c0.level_z < 10.0 && c0.q_out == 0.0);
+        CHECK(std::fabs(c0.q_catch - 40 * 0.1 * 10000.0) < 1e-6 && std::fabs(c0.catchment_km2 - 0.49) < 1e-12);
+        CHECK(std::fabs(ledger(c0)) < 1e-6 && c0.area_m2 < c0.area_full_m2 && c0.volume_m3 < c0.volume_full_m3);
+        // 蓄满：9 格的库容 = Σ（溢口 − 格高 − 半段）按段积分
+        CHECK(std::fabs(c0.volume_full_m3 - 10000.0 * (9 * 10.0 - (8.0 + 8.4 + 8.5 + 8.6 + 8.8 + 9.0 + 9.1 + 9.2 + 9.4) - 0.5 * (10.0 - 8.0))) < 1e-6);
+        const island::LakeRec full = island::lake_balance(make(100.0, 500.0, 300.0)).lakes[0];
+        CHECK(full.status == island::LAKE_FULL && full.level_z == 10.0 && full.q_out > 0.0 && std::fabs(ledger(full)) < 1e-6);
+        CHECK(std::fabs(full.area_m2 - full.area_full_m2) < 1e-9 && std::fabs(full.volume_m3 - full.volume_full_m3) < 1e-6);
+        const island::LakeRec dry = island::lake_balance(make(0.0, 500.0, 1200.0)).lakes[0];
+        CHECK(dry.status == island::LAKE_DRY && dry.area_m2 == 0.0 && dry.volume_m3 == 0.0 && dry.q_out == 0.0);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

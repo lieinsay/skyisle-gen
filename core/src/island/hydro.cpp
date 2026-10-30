@@ -261,6 +261,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
         const int ns = static_cast<int>(th.t_ref.size());
         const double bw = c.get("hydro.budyko_w"), mps = static_cast<double>(th.months_per_season);
         g.runoff = GridD(H, W, 0.0);
+        g.pet = GridD(H, W, 0.0);
         double rs = 0.0, ps = 0.0;
         std::vector<double> T(ns);
         for (size_t k = 0; k < N; ++k) {
@@ -280,6 +281,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                     pet += m * (th.day_hr[s] / 12.0) * (th.days_per_season / 30.0);
                 }
             }
+            g.pet.v[k] = pet;
             const double P = g.rain.v[k];
             double r = 0.0;
             if (P > 0) {
