@@ -33,6 +33,7 @@ struct IslandHydro {
     Grid<uint8_t> river, stream, lake, fp;
     GridD loose, slide;       // 近期地表过程窗口之后的松散层厚、其中崩塌堆积的厚度（窗口没开时空）
     Grid<uint8_t> karst;      // 岩溶（窗口开着且 surface.karst）：1 落水（干）/ 2 泉口 / 3 岩溶洼地
+    GridD kout;               // 岩溶：走到岛缘还在石灰岩里、从这一格下面的崖壁出泉离岛的年径流（mm·km²，同 Racc；地表是干的）
     SurfaceLedger surf;
     std::vector<int64_t> recv;
     int n_lakes = 0;
@@ -465,6 +466,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
         // 岩溶（窗口开着且 surface.karst）：露出石灰岩的格地表水全部漏下、在顺流向下游第一处非石灰岩出泉（同 surface.cpp）。
         // 汇流面积与流量都改成地表的：落水格是 0（干谷，不算河也不算溪涧），泉口加上漏下来的；走到岛缘还在石灰岩里的从崖壁离岛
         R.karst = Grid<uint8_t>(h, w, 0);
+        R.kout = GridD(h, w, 0.0);
         const bool karst_on = surf_on && c.get("surface.karst", 0.0) != 0.0 && !g.strat_top.v.empty();
         std::vector<uint8_t> kst(n, 0);
         if (karst_on) {
@@ -494,6 +496,8 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                     a[to] += a[q];
                     wq[to] += wq[q];
                     if (kst[q] && !kst[to]) R.karst.v[to] = 2;
+                } else if (kst[q]) {
+                    R.kout.v[q] = local_rain ? wq[q] * (cell_km2 / rq) : a[q] * cell_km2 * P_mm * runoff;
                 }
                 if (kst[q]) a[q] = wq[q] = 0.0;
             }
@@ -648,6 +652,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     g.loose = surf_on ? GridD(H, W, NaN) : GridD();
     g.slide_dep = surf_on ? GridD(H, W, 0.0) : GridD();
     g.karst = surf_on && c.get("surface.karst", 0.0) != 0.0 ? Grid<uint8_t>(H, W, 0) : Grid<uint8_t>();
+    g.karst_out = g.karst.v.empty() ? GridD() : GridD(H, W, 0.0);
     if (c.get("hydro.reach_geometry_v1",0)>0) {
         g.sed_source=GridD(H,W,0);g.sed_flux=GridD(H,W,0);
         g.sed_deposit=GridD(H,W,0);g.sed_grain=GridD(H,W,0);
@@ -687,6 +692,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 if (!R.loose.v.empty()) g.loose(gi, gj) = std::max(0.0, R.loose.v[q] - R.cut.v[q]);   // 河槽切掉的先切松散层
                 if (!R.slide.v.empty()) g.slide_dep(gi, gj) = std::min(R.slide.v[q], g.loose(gi, gj));
                 if (!g.karst.v.empty() && !R.karst.v.empty()) g.karst(gi, gj) = R.karst.v[q];
+                if (!g.karst_out.v.empty() && !R.kout.v.empty()) g.karst_out(gi, gj) = R.kout.v[q];
                 g.river(gi, gj) = R.river.v[q];
                 g.stream(gi, gj) = R.stream.v[q];
                 g.width_m(gi, gj) = R.ch.width.v[q];

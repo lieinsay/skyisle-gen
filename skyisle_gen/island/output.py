@@ -106,6 +106,9 @@ def write_terrain(out: Path, g: dict) -> None:
               "lith", "rockwall_m", "rockwall_dir", "coast_dist_m", "bed_m", "river_water", "floor_w_m", "confine", "recharge_mm", "loose_m", "slide_m", "karst"):
         if k in g:
             arrays[k] = g[k]
+    if "karst_out" in g:
+        # 岩溶（地表窗口）：从这一格下面的崖壁出泉离岛的年径流，换成 m³/s（按本世界的年长，同水系的 Q；地表是干的石灰岩）
+        arrays["karst_cliff_m3s"] = (g["karst_out"] * 1000.0 / g["year_s"]).astype(np.float32)
     if "wt" in g:
         # B（四点四十九）：水位面（潜水面，m，零点口径；虚空 NaN）与埋深（地表 − 水位，m）。井打多深、挖到哪层见水、泉在哪，都读它
         arrays["wt_m"] = g["wt"].astype(np.float32)

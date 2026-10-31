@@ -336,6 +336,7 @@ nb::dict hydro_dict(Group& g) {
     if (!g.loose.v.empty()) d["loose_m"] = f32_np(g.loose);   // 近期地表过程窗口之后的松散层厚（surface.hpp）
     if (!g.slide_dep.v.empty()) d["slide_m"] = f32_np(g.slide_dep);   // 其中崩塌堆积的厚度
     if (!g.karst.v.empty()) d["karst"] = grid_np(Grid<uint8_t>(g.karst));   // 岩溶：1 落水（干）/ 2 泉口 / 3 岩溶洼地
+    if (!g.karst_out.v.empty()) d["karst_out"] = grid_np(GridD(g.karst_out));   // 岩溶：崖壁出泉离岛的年径流（mm·km²）
     if (!g.sed_source.v.empty()) {
         d["sed_source_kg_y"] = grid_np(GridD(g.sed_source));
         d["sed_flux_kg_y"] = grid_np(GridD(g.sed_flux));

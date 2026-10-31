@@ -306,6 +306,8 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
         g["slide_m"] = R["slide_m"]
     if "karst" in R:
         g["karst"] = R["karst"]
+    if "karst_out" in R:
+        g["karst_out"] = R["karst_out"]
     g.update({"flowacc_km2": R["flowacc_km2"], "river": river, "stream": R["stream"], "lake": lake,
               "landcover": R["landcover"], "arable": R["arable"], "slope_deg": R["slope_deg"], "filled": R["filled"],
               "recv_i": R["recv_i"], "recv_j": R["recv_j"], "route_h": R["route_h"], "rain_mm": R["rain_mm"],
