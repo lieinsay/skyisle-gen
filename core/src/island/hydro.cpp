@@ -9,6 +9,7 @@
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/farmland.hpp"
 #include "skyisle/island/groundwater.hpp"
+#include "skyisle/island/lakes.hpp"
 #include "skyisle/island/landforms.hpp"
 #include "skyisle/island/river.hpp"
 #include "skyisle/island/surface.hpp"
@@ -741,6 +742,35 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 J.has_perennial = J.has_perennial || R.river.v[q] > 0;
                 J.has_stream = J.has_stream || R.stream.v[q] > 0;
             }
+    }
+    // 湖的水账（窗口开着时）：低于出口河槽床面只说明出口切不低它，来水够不够蓄住还要看年水账（lake_balance：水位从空涨到净来水为零处，
+    // 湖面蒸发按同格潜在蒸散）。满溢的照旧；闭流的湖面只到年均水位，水位以上是干的湖滩（干区的盐沼）；没有来水的整片是干洼。
+    // 闭流的平衡水面不到半格（栅格化按过半算）的不记成湖格：干谷里蒸发与来水相抵只剩一小片，100 m 的格表示不了
+    if (surf_on && g.pet.size() == N) {
+        const LakeSet ls = lake_balance(g);
+        const double half_cell = 0.5 * cell_km2 * 1e6;
+        for (const LakeRec& L : ls.lakes) {
+            if (L.status == LAKE_FULL) continue;
+            const bool sub = L.status == LAKE_DRY || L.area_m2 < half_cell;
+            for (int32_t q : L.cells)
+                if (sub || g.height.v[q] >= L.level_z) g.lake.v[q] = 0;
+        }
+        GridI lab;
+        const int nl = label_components(g.lake, 8, lab);
+        std::vector<int> owner(nl + 1, -1);
+        for (int k = 0; k < n_isl; ++k) {
+            g.islands[k].n_lakes = 0;
+            g.islands[k].lake_cells = 0;
+        }
+        for (size_t q = 0; q < N; ++q) {
+            const int l = lab.v[q], k = g.island_id.v[q];
+            if (l <= 0 || k < 0) continue;
+            g.islands[k].lake_cells++;
+            if (owner[l] < 0) {
+                owner[l] = k;
+                g.islands[k].n_lakes++;
+            }
+        }
     }
     for (size_t k = 0; k < N; ++k)
         if (g.lake.v[k]) {
