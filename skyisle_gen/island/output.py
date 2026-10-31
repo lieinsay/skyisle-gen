@@ -103,7 +103,7 @@ def write_terrain(out: Path, g: dict) -> None:
     # C5：recharge_mm = 由降雨径流产生的地下水补给
     for k in ("flowacc_km2", "river", "lake", "landcover", "cultivable", "cultivated", "fallow_years", "slope_deg", "stream", "w_ch_m",
               "d_ch_m", "floodplain", "terrain_zone", "resource", "res_field", "patch_id", "rain_mm", "runoff_mm", "polder_id", "landcover_natural", "landuse",
-              "lith", "rockwall_m", "rockwall_dir", "coast_dist_m", "bed_m", "river_water", "floor_w_m", "confine", "recharge_mm", "loose_m", "slide_m"):
+              "lith", "rockwall_m", "rockwall_dir", "coast_dist_m", "bed_m", "river_water", "floor_w_m", "confine", "recharge_mm", "loose_m", "slide_m", "karst"):
         if k in g:
             arrays[k] = g[k]
     if "wt" in g:

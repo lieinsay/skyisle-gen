@@ -335,6 +335,7 @@ nb::dict hydro_dict(Group& g) {
     d["cut_m"] = f32_np(g.cut_m);
     if (!g.loose.v.empty()) d["loose_m"] = f32_np(g.loose);   // 近期地表过程窗口之后的松散层厚（surface.hpp）
     if (!g.slide_dep.v.empty()) d["slide_m"] = f32_np(g.slide_dep);   // 其中崩塌堆积的厚度
+    if (!g.karst.v.empty()) d["karst"] = grid_np(Grid<uint8_t>(g.karst));   // 岩溶：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     if (!g.sed_source.v.empty()) {
         d["sed_source_kg_y"] = grid_np(GridD(g.sed_source));
         d["sed_flux_kg_y"] = grid_np(GridD(g.sed_flux));
@@ -422,6 +423,10 @@ nb::dict hydro_dict(Group& g) {
             f["closed_basins"] = s.closed_basins;
             f["max_gs_dz_m"] = s.max_gs_dz_m;
             f["gs_passes"] = s.gs_passes;
+            f["karst_cells"] = s.karst_cells;
+            f["karst_springs"] = s.karst_springs;
+            f["karst_sunk_m3_yr"] = s.karst_sunk;
+            f["karst_cliff_m3_yr"] = s.karst_cliff;
             e["surface"] = f;
         }
         isl.append(e);

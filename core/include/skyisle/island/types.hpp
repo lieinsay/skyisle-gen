@@ -120,6 +120,8 @@ struct SurfaceLedger {
     int closed_basins = 0;                                       // 最后一步闭流（不外排）的洼地数
     double max_gs_dz_m = 0;                                      // 各步隐式迭代末两遍之间高程变化（m，全岛最大）的最大值
     int64_t gs_passes = 0;                                       // 隐式迭代一共走了几遍（÷ 步数 = 每步平均）
+    int64_t karst_cells = 0, karst_springs = 0;                  // 岩溶（最后一步）：落水格数、出泉处个数
+    double karst_sunk = 0, karst_cliff = 0;                      // 漏下的水（m³/年）、其中走到岛缘从崖壁出泉离岛的
 };
 
 struct IslandRec {
@@ -348,6 +350,7 @@ struct Group {
     Grid<uint8_t> lith;
     // 近期地表过程窗口（surface.hpp；没开时都空）：窗口前 / 后的松散层厚（m，虚空 NaN / 0）
     GridD loose0, loose, slide_dep;
+    Grid<uint8_t> karst;      // 岩溶（窗口开着且 surface.karst）：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     // B3 地貌：记录；崖层 rockwall_m（该格所在岩壁的落差，0 = 不是岩壁）与朝向 rockwall_dir（0–15，×22.5°、0 = 朝北、顺时针；255 = 无）
     std::vector<LandformRec> landforms;
     GridD rockwall_m;

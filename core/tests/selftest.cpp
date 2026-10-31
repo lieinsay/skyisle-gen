@@ -680,6 +680,62 @@ int main() {
         CHECK(ocs.led.slides > 0 && ocs.led.rock_slide > 0.0 && dep > 0.0);
         CHECK(closure(ocs.led) < 1e-9);
         CHECK(steep < 250.0);
+        // 岩溶：坡向 −x 的斜面，中间 j = 6…15 一条石灰岩带（层面下 15 m，石灰岩 / 泥灰岩各 30 m 一层），上下游是泥灰岩。
+        // 带上的地表水全部漏下、在下游第一格泥灰岩（j = 5）出泉；两侧边上的格直接出岛，漏下的从崖壁离岛
+        island::StratRec ks;
+        ks.on = true;
+        ks.t_sed = 1000.0;
+        ks.t_gab = 100.0;
+        ks.bed_lime = 30.0;
+        ks.bed_marl = 30.0;
+        ks.scale = 1.0;
+        GridD plane(M, M, NaN), ktop(M, M, NaN), kskel(M, M, -1e9);
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= n; ++j) {
+                plane(i, j) = 100.0 + 3.0 * j;
+                ktop(i, j) = plane(i, j) + (j >= 6 && j <= 15 ? 15.0 : 45.0);
+            }
+        auto runk = [&](double pass, double kref) {
+            Config ck = cfg(5000.0, 500.0);
+            ck.num["surface.k_ref"] = kref;
+            ck.num["surface.karst"] = 1.0;
+            ck.num["surface.karst_bed_pass"] = pass;
+            island::SurfaceIn sk;
+            sk.h = &plane;
+            sk.mk = &mk;
+            sk.runoff_mm = &ro;
+            sk.rain_mm = &ra;
+            sk.pet_mm = &pe;
+            sk.top = &ktop;
+            sk.skel = &kskel;
+            sk.rec = &ks;
+            sk.res_m = 100.0;
+            sk.rim = 100.0;
+            Rng rk = entity_rng(42, 21, "surface:test");
+            return island::surface_window(rk, sk, ck);
+        };
+        // 几乎不冲（岩层分界不挪）：落水 300 格、28 行各在 j = 5 出泉、两侧边上 2 × 10 格的产流从崖壁离岛
+        const island::SurfaceOut okq = runk(0.5, 1e-9);
+        CHECK(okq.led.karst_cells == 300 && okq.led.karst_springs == 28);
+        CHECK(std::fabs(okq.led.karst_cliff - 20 * 600.0 * 0.001 * 1e4) < 1e-6);
+        CHECK(closure(okq.led) < 1e-9);
+        // 正常冲刷下的床沙去处（冲得动之后泥灰岩切进下一层石灰岩、落水格会多几格，不再数格）
+        const island::SurfaceOut ok0 = runk(0.0, 2e-6), ok1 = runk(1.0, 2e-6);
+        CHECK(closure(ok0.led) < 1e-9 && closure(ok1.led) < 1e-9);
+        // 床沙：karst_pass = 0 全沉在落水的那一列（j = 15），= 1 全进溶洞、那一列不淤
+        double dep0 = 0, dep1 = 0;
+        for (int i = 2; i < n; ++i) {
+            dep0 += ok0.loose(i, 15);
+            dep1 += ok1.loose(i, 15);
+        }
+        CHECK(dep0 > dep1);
+        // 落水格沉的沙最多填到送沙来的那一格那么高（再多的随洪水到泉口）；与送沙格一起解，不来回拉锯。
+        // 送沙格在上游一列的三格里（边上那几行的正上游格流去崖外、被冲低了，不一定是它）
+        double over = -1e9;
+        for (int i = 2; i < n; ++i)
+            over = std::max(over, ok0.h(i, 15) - std::max({ok0.h(i - 1, 16), ok0.h(i, 16), ok0.h(i + 1, 16)}));
+        CHECK(over <= 1e-9);
+        CHECK(ok0.led.max_gs_dz_m < 0.05);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

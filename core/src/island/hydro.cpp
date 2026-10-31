@@ -32,6 +32,7 @@ struct IslandHydro {
     GridD h_final, hf, hr, Akm, cut, width, depth, pit, Q, Racc;
     Grid<uint8_t> river, stream, lake, fp;
     GridD loose, slide;       // 近期地表过程窗口之后的松散层厚、其中崩塌堆积的厚度（窗口没开时空）
+    Grid<uint8_t> karst;      // 岩溶（窗口开着且 surface.karst）：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     SurfaceLedger surf;
     std::vector<int64_t> recv;
     int n_lakes = 0;
@@ -461,6 +462,51 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
             for (size_t q = 0; q < n; ++q)
                 if (mk.v[q]) R.Racc.v[q] = R.Akm.v[q] * P_mm * runoff;
         }
+        // 岩溶（窗口开着且 surface.karst）：露出石灰岩的格地表水全部漏下、在顺流向下游第一处非石灰岩出泉（同 surface.cpp）。
+        // 汇流面积与流量都改成地表的：落水格是 0（干谷，不算河也不算溪涧），泉口加上漏下来的；走到岛缘还在石灰岩里的从崖壁离岛
+        R.karst = Grid<uint8_t>(h, w, 0);
+        const bool karst_on = surf_on && c.get("surface.karst", 0.0) != 0.0 && !g.strat_top.v.empty();
+        std::vector<uint8_t> kst(n, 0);
+        if (karst_on) {
+            for (int i = 0; i < h; ++i)
+                for (int j = 0; j < w; ++j) {
+                    const size_t q = static_cast<size_t>(i) * w + j;
+                    kst[q] = mk.v[q] && lith_at(hh.v[q], g.strat_top(i + R.r0, j + R.c0), g.skel_top(i + R.r0, j + R.c0), g.islands[k].strat) == LI_LIME;
+                }
+            const std::vector<int32_t> dorder = downstream_first(R.recv, mk);
+            std::vector<int64_t> spr(n, -1);
+            for (int32_t q : dorder) {
+                if (!kst[q]) continue;
+                const int64_t r = R.recv[q];
+                spr[q] = r < 0 ? -1 : (kst[r] ? spr[r] : r);
+            }
+            std::vector<double> a(n, 0.0), wq(n, 0.0);
+            for (size_t q = 0; q < n; ++q)
+                if (mk.v[q]) {
+                    a[q] = 1.0;
+                    wq[q] = local_rain ? std::nearbyint(g.runoff(static_cast<int>(q / w) + R.r0, static_cast<int>(q % w) + R.c0) * rq) : 1.0;
+                }
+            for (auto it = dorder.rbegin(); it != dorder.rend(); ++it) {
+                const int32_t q = *it;
+                const int64_t to = kst[q] ? spr[q] : R.recv[q];
+                if (kst[q]) R.karst.v[q] = 1;
+                if (to >= 0) {
+                    a[to] += a[q];
+                    wq[to] += wq[q];
+                    if (kst[q] && !kst[to]) R.karst.v[to] = 2;
+                }
+                if (kst[q]) a[q] = wq[q] = 0.0;
+            }
+            amax = -INF;
+            for (size_t q = 0; q < n; ++q) {
+                if (!mk.v[q]) continue;
+                R.Akm.v[q] = a[q] * cell_km2;
+                amax = std::max(amax, R.Akm.v[q]);
+                R.Racc.v[q] = local_rain ? wq[q] * (cell_km2 / rq) : R.Akm.v[q] * P_mm * runoff;
+                if (local_rain) R.Q.v[q] = R.Racc.v[q] * 1000.0 / year_s;
+            }
+            R.max_acc = amax;
+        }
         if (surf_on) {
             // 湖：窗口之后的洼地里，只有低于出口河槽床面的部分常年积水——出水口会被流出的水切出河槽，水位最低落到槽底；
             // 槽深按切河道同一套流量—水深关系（平岸，见 carve_channels）取出口的年均流量。比它浅的是季节漫水的滩，算「排不走」交给湿地。
@@ -482,16 +528,34 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 const double f = local_rain ? R.Q.v[q] : R.Racc.v[q] * 1000.0 / year_s;
                 qout[l] = std::max(qout[l], f);
             }
+            // 片里有石灰岩的是岩溶洼地：水从落水洞漏走、不积（年均；洪峰漏不完积成季节湖属季节水情），不算湖、也不算「排不走」
+            // 片外沿上有石灰岩的，水面碰到它就从那里漏：水位最高到沿上最低的那格石灰岩（边缘型坡立谷，落水洞在谷底与灰岩墙的接触处）
+            std::vector<uint8_t> dk(static_cast<size_t>(nd) + 1, 0);
+            std::vector<double> krim(static_cast<size_t>(nd) + 1, INF);
+            for (size_t q = 0; q < n; ++q) {
+                const int l = dlab.v[q];
+                if (l <= 0) continue;
+                if (kst[q]) dk[l] = 1;
+                const int i = static_cast<int>(q / w), j = static_cast<int>(q % w);
+                for (const auto& o : N8) {
+                    const int a = i + o[0], b = j + o[1];
+                    if (a < 0 || b < 0 || a >= h || b >= w) continue;
+                    const size_t r = static_cast<size_t>(a) * w + b;
+                    if (mk.v[r] && kst[r] && dlab.v[r] != l) krim[l] = std::min(krim[l], hh.v[r]);
+                }
+            }
             Mask lm(h, w, 0);
             for (size_t q = 0; q < n; ++q) {
                 const int l = dlab.v[q];
-                if (l > 0) lm.v[q] = hf0.v[q] - hh.v[q] > dc * np_pow(qout[l], df) * ch_d ? 1 : 0;
+                if (l > 0 && !dk[l]) lm.v[q] = hf0.v[q] - hh.v[q] > dc * np_pow(qout[l], df) * ch_d && hh.v[q] < krim[l] - tol ? 1 : 0;
             }
             GridI lab;
             R.n_lakes = label_components(lm, 8, lab);
             for (size_t q = 0; q < n; ++q) {
+                const bool kdep = dlab.v[q] > 0 && dk[dlab.v[q]];
                 R.lake.v[q] = lm.v[q];
-                R.pit.v[q] = (mk.v[q] && !lm.v[q]) ? std::max(R.hf.v[q] - hh.v[q], 0.0) : 0.0;
+                R.pit.v[q] = (mk.v[q] && !lm.v[q] && !kdep) ? std::max(R.hf.v[q] - hh.v[q], 0.0) : 0.0;
+                if (kdep && R.karst.v[q] != 2) R.karst.v[q] = 3;
             }
         }
         // 湖面：高程抬到填平面（窗口开着时湖底留着真实的高程，水位另由水账给）
@@ -583,6 +647,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     g.chan_slope = GridD(H, W, NaN);
     g.loose = surf_on ? GridD(H, W, NaN) : GridD();
     g.slide_dep = surf_on ? GridD(H, W, 0.0) : GridD();
+    g.karst = surf_on && c.get("surface.karst", 0.0) != 0.0 ? Grid<uint8_t>(H, W, 0) : Grid<uint8_t>();
     if (c.get("hydro.reach_geometry_v1",0)>0) {
         g.sed_source=GridD(H,W,0);g.sed_flux=GridD(H,W,0);
         g.sed_deposit=GridD(H,W,0);g.sed_grain=GridD(H,W,0);
@@ -621,6 +686,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 g.height(gi, gj) = R.h_final.v[q];
                 if (!R.loose.v.empty()) g.loose(gi, gj) = std::max(0.0, R.loose.v[q] - R.cut.v[q]);   // 河槽切掉的先切松散层
                 if (!R.slide.v.empty()) g.slide_dep(gi, gj) = std::min(R.slide.v[q], g.loose(gi, gj));
+                if (!g.karst.v.empty() && !R.karst.v.empty()) g.karst(gi, gj) = R.karst.v[q];
                 g.river(gi, gj) = R.river.v[q];
                 g.stream(gi, gj) = R.stream.v[q];
                 g.width_m(gi, gj) = R.ch.width.v[q];
