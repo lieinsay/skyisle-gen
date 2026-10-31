@@ -12,6 +12,7 @@
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
 #include "skyisle/island/river.hpp"
+#include "skyisle/island/rivercurve.hpp"
 #include "skyisle/rng.hpp"
 #include "skyisle/town/contour.hpp"
 #include "skyisle/town/geom.hpp"
@@ -435,6 +436,93 @@ int main() {
         CHECK(std::fabs(full.area_m2 - full.area_full_m2) < 1e-9 && std::fabs(full.volume_m3 - full.volume_full_m3) < 1e-6);
         const island::LakeRec dry = island::lake_balance(make(0.0, 500.0, 1200.0)).lakes[0];
         CHECK(dry.status == island::LAKE_DRY && dry.area_m2 == 0.0 && dry.volume_m3 == 0.0 && dry.q_out == 0.0);
+    }
+    {
+        // 河道中心线（river_curves）：直角弯磨圆且不出约束圆、谷底宽 0 的照原折线、阶梯拉直、支流接到干流平滑后的点。
+        auto make = [](const std::vector<std::vector<std::pair<int, int>>>& segs, const std::vector<std::pair<int, int>>& joins, float fp) {
+            island::Group g;
+            g.H = g.W = 40;
+            g.res_km = 0.1;
+            for (size_t s = 0; s < segs.size(); ++s) {
+                island::RiverNet::Seg sg;
+                sg.start = static_cast<int>(g.rnet.cell.size());
+                sg.n = static_cast<int>(segs[s].size());
+                sg.down = joins[s].first;
+                sg.join = joins[s].second;
+                for (const auto& rc : segs[s]) g.rnet.cell.push_back(rc.first * 40 + rc.second);
+                g.rnet.segs.push_back(sg);
+            }
+            g.rnet.fp_l.assign(g.rnet.cell.size(), fp);
+            g.rnet.fp_r.assign(g.rnet.cell.size(), fp);
+            return g;
+        };
+        // 一条线上所有顶点（锚点 + 弯点）的最大转角（度）
+        auto max_turn = [](const island::RiverCurves& c, size_t a, size_t b) {
+            std::vector<std::pair<double, double>> p;
+            for (size_t k = a; k < b; ++k) {
+                p.push_back({c.row[k], c.col[k]});
+                if (k + 1 < b)
+                    for (int32_t q = c.bend_start[k]; q < c.bend_start[k + 1]; ++q) p.push_back({c.bend_row[q], c.bend_col[q]});
+            }
+            double worst = 0.0;
+            for (size_t i = 1; i + 1 < p.size(); ++i) {
+                const double a1 = std::atan2(p[i].first - p[i - 1].first, p[i].second - p[i - 1].second);
+                const double a2 = std::atan2(p[i + 1].first - p[i].first, p[i + 1].second - p[i].second);
+                double d = std::fabs(a2 - a1);
+                if (d > PI) d = 2 * PI - d;
+                worst = std::max(worst, d * 180.0 / PI);
+            }
+            return worst;
+        };
+        std::vector<std::pair<int, int>> bend;   // 沿第 5 行往东 2 → 12 列，再沿第 12 列往南 6 → 16 行
+        for (int j = 2; j <= 12; ++j) bend.push_back({5, j});
+        for (int i = 6; i <= 16; ++i) bend.push_back({i, 12});
+        const island::Group g1 = make({bend}, {{-1, -1}}, 100.f);
+        const island::RiverCurves c1 = island::river_curves(g1);
+        const size_t corner = 10;
+        CHECK(c1.row[0] == 5.5 && c1.col[0] == 2.5 && c1.row[21] == 16.5 && c1.col[21] == 12.5);   // 源头、出口不动
+        CHECK(c1.row[corner] > 5.55 && c1.col[corner] < 12.45);                                      // 拐角往里收
+        double worst_off = 0.0;
+        for (size_t k = 0; k < bend.size(); ++k)
+            worst_off = std::max(worst_off, std::hypot(c1.row[k] - (bend[k].first + 0.5), c1.col[k] - (bend[k].second + 0.5)));
+        CHECK(worst_off <= 0.5 + 1e-12);                                                             // 不出半格
+        CHECK(max_turn(c1, 0, bend.size()) < 30.0);                                                  // 90° 摊成一串小转角
+        CHECK(std::fabs((c1.fp_l[corner] + c1.fp_r[corner]) - 200.f) < 1e-3 && c1.fp_l[corner] > c1.fp_r[corner]);   // 往右（顺流看，西南）挪：右边的谷底让给左边
+        const island::RiverCurves c0 = island::river_curves(make({bend}, {{-1, -1}}, 0.f));          // 谷底宽 0：照原折线
+        bool same = c0.bend_row.size() == c1.bend_row.size();
+        for (size_t k = 0; k < bend.size(); ++k) same = same && c0.row[k] == bend[k].first + 0.5 && c0.col[k] == bend[k].second + 0.5;
+        CHECK(same && max_turn(c0, 0, bend.size()) > 89.0);
+        // 只有一侧有谷底：弯里（顺流看右手）有就照样磨圆；弯里没有就不往弯里挪（左边的谷底宽不增）
+        auto one_side = [&](float l, float r) {
+            island::Group g = make({bend}, {{-1, -1}}, 0.f);
+            g.rnet.fp_l.assign(g.rnet.cell.size(), l);
+            g.rnet.fp_r.assign(g.rnet.cell.size(), r);
+            return island::river_curves(g);
+        };
+        const island::RiverCurves cin = one_side(0.f, 100.f), cout = one_side(100.f, 0.f);
+        CHECK(cin.row[corner] > 5.55 && cin.col[corner] < 12.45 && max_turn(cin, 0, bend.size()) < 35.0);
+        bool inward = false;
+        for (size_t k = 0; k < bend.size(); ++k) inward = inward || cout.fp_l[k] > 100.5f;
+        CHECK(!inward);
+        std::vector<std::pair<int, int>> stair;   // 东、东南交替：格心折线绕着它的中线 r = c/2 − 1/4 两边各差 0.22 格
+        for (int j = 0; j <= 24; ++j) stair.push_back({5 + j / 2, 2 + j});
+        const island::RiverCurves cs = island::river_curves(make({stair}, {{-1, -1}}, 100.f));
+        double raw = 0.0, fit = 0.0;
+        for (size_t k = 6; k + 6 < stair.size(); ++k) {   // 两端各让 6 格（端点钉在格心）
+            auto off = [&](double r, double c) { return std::fabs((r - 5.5) - (c - 2.5) * 0.5 + 0.25) / std::hypot(1.0, 0.5); };
+            raw = std::max(raw, off(stair[k].first + 0.5, stair[k].second + 0.5));
+            fit = std::max(fit, off(cs.row[k], cs.col[k]));
+        }
+        CHECK(raw > 0.2 && fit < 0.05);
+        // 支流：沿第 7 列从第 12 行往北到第 6 行，汇入干流的 (5, 7)（干流第 5 个点）
+        std::vector<std::pair<int, int>> trib;
+        for (int i = 12; i >= 6; --i) trib.push_back({i, 7});
+        const island::RiverCurves ct = island::river_curves(make({bend, trib}, {{-1, -1}, {0, 5}}, 100.f));
+        const size_t last = bend.size() + trib.size() - 1;
+        const int32_t tail = ct.bend_start[last + 1] - 1;   // 支流末点之后的最后一个弯点紧挨汇入点（干流第 5 个点平滑后的位置）
+        CHECK(tail >= ct.bend_start[last] && std::hypot(ct.bend_row[tail] - ct.row[5], ct.bend_col[tail] - ct.col[5]) < 0.3);
+        const island::RiverCurves again = island::river_curves(make({bend, trib}, {{-1, -1}, {0, 5}}, 100.f));
+        CHECK(again.row == ct.row && again.col == ct.col && again.bend_row == ct.bend_row && again.bend_col == ct.bend_col);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);
