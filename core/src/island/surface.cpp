@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <limits>
 #include <numeric>
 
 #include "skyisle/flow.hpp"
@@ -133,7 +132,7 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
 
     GridD z(H, W, NaN);
     std::vector<int64_t> recv(N), rpos(N);
-    std::vector<double> dist(N), Q(N), zn(N), Rn(N), Sn(N), qin(N), qin_prev(N, 0.0), qo(N), zprev(N), zdon(N);
+    std::vector<double> dist(N), Q(N), zn(N), Rn(N), Sn(N), qin(N), qin_prev(N, 0.0), qo(N), zprev(N);
     std::vector<int32_t> dbeg(N + 1), dpos(N), dlist;   // 落水格的送沙格（按格号分段）
     std::vector<uint8_t> lake(N), ex(N), kst(N, 0);
     std::vector<int64_t> spr(N, -1), dst(N, -1);
@@ -262,15 +261,11 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
             spr[k] = r < 0 ? -2 : (kst[r] ? spr[r] : r);
         }
         for (size_t k = 0; k < N; ++k) dst[k] = kst[k] && !lake[k] ? spr[k] : recv[k];
-        // 落水格的送沙格（来沙的去处是它）与能沉多少：最多填到送沙来的最低一格（洼地按水面）那么高；没有送沙的格不沉
-        std::fill(zdon.begin(), zdon.end(), std::numeric_limits<double>::infinity());
+        // 落水格的送沙格（来沙的去处是它）；没有送沙的格不沉
         std::fill(dbeg.begin(), dbeg.end(), 0);
         auto feeds_sink = [&](size_t k) { return mk.v[k] && dst[k] >= 0 && kst[dst[k]] && !lake[dst[k]]; };
         for (size_t k = 0; k < N; ++k)
-            if (feeds_sink(k)) {
-                zdon[dst[k]] = std::min(zdon[dst[k]], lake[k] ? hf.v[k] : z.v[k]);
-                ++dbeg[dst[k] + 1];
-            }
+            if (feeds_sink(k)) ++dbeg[dst[k] + 1];
         for (size_t k = 0; k < N; ++k) dbeg[k + 1] += dbeg[k];
         dlist.resize(dbeg[N]);
         std::copy(dbeg.begin(), dbeg.end() - 1, dpos.begin());
@@ -355,32 +350,39 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                     continue;
                 }
                 if (kst[k]) {   // 岩溶落水格：没有地表流、不冲；来沙按 1 − karst_pass 沉在这里，其余进溶洞；
-                                // 沉的最多把这格填到送沙来的最低一格那么高，再多的随洪水漫过落水口、顺干谷或溶洞到泉口
-                                // 沉得越高、送沙格的坡越缓、送来的越少：与送沙格一起解（单调，二分；按上一遍的来沙一遍遍地算会来回拉锯）
+                                // 沉的最多把这格填到送沙格（冲完之后）最低的那格那么高，再多的随洪水漫过落水口、顺干谷或溶洞到泉口——
+                                // 按这一步开始时的高度封顶不够：送沙格同一步里还在被冲低，落水格就高过它、把它围成坑（落水格不冲，坑一步步加深）。
+                                // 沉得越高、送沙格的坡越缓、送来的越少、自己冲得越浅：与送沙格一起解（两个条件都单调，二分；按上一遍的来沙一遍遍地算会来回拉锯）
                     Rn[k] = R.v[k];
                     const double a = dt * (1.0 - P.karst_pass) / Ac * ip;
-                    auto dep = [&](double x) {   // 这格垫高 x 时沉下的厚度
-                        double sum = 0.0;
+                    auto ok = [&](double x) {   // 这格垫高 x：沉下的够不够 x、送沙格冲完之后是不是都不低于这格
+                        double sum = 0.0, dmin = INF;
                         for (int32_t q = dbeg[k]; q < dbeg[k + 1]; ++q) {
                             const size_t d = static_cast<size_t>(dlist[q]);
                             if (lake[d]) {
                                 sum += qo[d];
+                                dmin = std::min(dmin, hf.v[d]);
                                 continue;
                             }
                             double rd, sd;
                             cell(d, R.v[k] + (S.v[k] + x), qin_prev[d], rd, sd);
                             sum += std::max(0.0, qin_prev[d] + Ac * ((S.v[d] - sd) / ip + (1.0 - P.ff[lith(d)]) * (R.v[d] - rd)) / dt);
+                            dmin = std::min(dmin, rd + sd);
                         }
-                        return a * sum;
+                        return x <= a * sum && R.v[k] + (S.v[k] + x) <= dmin;
                     };
-                    const double d0 = dep(0.0);
-                    double hi = std::min(std::max(0.0, zdon[k] - z.v[k]), d0), lo = 0.0;
-                    if (hi > 0.0 && dep(hi) < hi)
-                        for (int b = 0; b < 30; ++b) {
-                            const double x = 0.5 * (lo + hi);
-                            (x < dep(x) ? lo : hi) = x;
-                        }
-                    Sn[k] = S.v[k] + hi;
+                    double lo = 0.0, hi = 0.0;
+                    if (dbeg[k + 1] > dbeg[k]) {
+                        hi = 1.0;
+                        while (ok(hi) && hi < 1e4) hi *= 2.0;   // 先找一个不成立的上界（沉积有限，几步就到）
+                        if (ok(hi)) lo = hi;
+                        else
+                            for (int b = 0; b < 40; ++b) {
+                                const double x = 0.5 * (lo + hi);
+                                (ok(x) ? lo : hi) = x;
+                            }
+                    }
+                    Sn[k] = S.v[k] + lo;   // x = 0 也不成立（送沙格本来就低于它）时 lo 停在 0：不沉
                     zn[k] = Rn[k] + Sn[k];
                     continue;
                 }
