@@ -662,6 +662,17 @@ Sculpt sculpt_island(Rng& rng, const Shape& s, double age, double area_km2, doub
     out.h = GridD(n, n, NaN);
     for (size_t k = 0; k < N; ++k)
         if (s.mask.v[k]) out.h.v[k] = rim2 + R2 * u.v[k];
+    // 近期地表过程窗口（Zhouzhu 复核稿 8.4）：旧侵蚀只下切不沉积，留下的浅坑（≤ pit_keep_m，经拟合放缩）不是盆地；
+    // 按长期淤积填平，填入量记作窗口的初始松散层。之后的地貌（冰斗等）挖出的洼地不在这里
+    if (c.get("surface.enabled", 0.0) != 0.0) {
+        const GridD pf = priority_fill(out.h, s.mask, 0.0);
+        out.loose0 = GridD(n, n, NaN);
+        for (size_t k = 0; k < N; ++k)
+            if (s.mask.v[k]) {
+                out.loose0.v[k] = std::max(0.0, pf.v[k] - out.h.v[k]);
+                out.h.v[k] += out.loose0.v[k];
+            }
+    }
     out.rim = rim2;
     out.peak = rim2 + R2;
     // 层面跟着同一个仿射变：露出哪层不因拟合而变

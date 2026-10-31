@@ -158,7 +158,9 @@ Channels carve_channels(const GridD& h, const GridD& hf, const Mask& mk, const M
     for (size_t k = 0; k < N; ++k)
         if (center_r.v[k]) amax = std::max(amax, Akm.v[k]);
     if (!any_r) amax = 1.0;
-    const double inc_m = c.get("hydro.incise_m"), s_inc = c.get("hydro.stream_incise_m");
+    // 近期地表过程窗口开着时，下切已由侵蚀按质量账算过，不再按几何补切（旧链的补切会把堰塞坝、扇堵的坝顶切穿，切下的料也不进账）
+    const bool surf_on = c.get("surface.enabled", 0.0) != 0.0;
+    const double inc_m = surf_on ? 0.0 : c.get("hydro.incise_m"), s_inc = surf_on ? 0.0 : c.get("hydro.stream_incise_m");
     for (size_t k = 0; k < N; ++k) {
         Q[k] = Qin ? Qin->v[k] : Akm.v[k] * 1e6 * (P_mm / 1000.0) * runoff / year_s;
         const double q = std::max(Q[k], 0.0);

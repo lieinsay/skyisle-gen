@@ -417,7 +417,9 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
             landform_pass(rl, le, c, sizes[k], res_km, ss.shapes[k], sc[k]);
         });
     }
-    GridD top_g(H, W, NaN), skel_g(H, W, NaN), phi_g(H, W, NaN);
+    GridD top_g(H, W, NaN), skel_g(H, W, NaN), phi_g(H, W, NaN), loose_g;
+    const bool surf_on = c.get("surface.enabled", 0.0) != 0.0;
+    if (surf_on) loose_g = GridD(H, W, NaN);
     for (int k = 0; k < n; ++k) {
         const Shape& s = ss.shapes[k];
         const int m = s.mask.H;
@@ -444,6 +446,7 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
                     top_g(gi, gj) = sc[k].top(i, j);
                     skel_g(gi, gj) = sc[k].skel(i, j);
                 }
+                if (surf_on && !sc[k].loose0.v.empty()) loose_g(gi, gj) = sc[k].loose0(i, j);
                 mp.mask(i, j) = 1;
                 ++put_n;
             }
@@ -541,6 +544,7 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
     g.island_id = Grid<int16_t>(g.H, g.W);
     g.strat_top = GridD(g.H, g.W, NaN);
     g.skel_top = GridD(g.H, g.W, NaN);
+    g.loose0 = surf_on ? GridD(g.H, g.W, NaN) : GridD();
     GridD phi_c(g.H, g.W, -1.0);
     for (int i = 0; i < g.H; ++i)
         for (int j = 0; j < g.W; ++j) {
@@ -548,6 +552,7 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
             g.island_id(i, j) = island_id(i + r_lo, j + c_lo);
             g.strat_top(i, j) = top_g(i + r_lo, j + c_lo);
             g.skel_top(i, j) = skel_g(i + r_lo, j + c_lo);
+            if (surf_on) g.loose0(i, j) = loose_g(i + r_lo, j + c_lo);
             const double p = phi_g(i + r_lo, j + c_lo);
             if (!std::isnan(p)) phi_c(i, j) = p;
         }

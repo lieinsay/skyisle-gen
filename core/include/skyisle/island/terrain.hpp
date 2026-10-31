@@ -61,6 +61,8 @@ struct Sculpt {
     GridD top, skel, dome;
     StratRec strat;
     std::vector<LandformRec> lf;
+    // 近期地表过程窗口开着时（[island.surface] enabled）：旧侵蚀留下的浅坑按长期淤积填平，填入量 = 初始松散层厚（m，掩膜外 NaN）
+    GridD loose0;
 };
 Sculpt sculpt_island(Rng& rng, const Shape& s, double age, double area_km2, double res_km, double surface, double relief,
                      double rim_min, bool is_main, const Config& c, CoreSpec* cores = nullptr, SculptEnv* env = nullptr);

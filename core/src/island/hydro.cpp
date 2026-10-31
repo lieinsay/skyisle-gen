@@ -11,6 +11,7 @@
 #include "skyisle/island/groundwater.hpp"
 #include "skyisle/island/landforms.hpp"
 #include "skyisle/island/river.hpp"
+#include "skyisle/island/surface.hpp"
 
 namespace skyisle::island {
 
@@ -30,6 +31,8 @@ struct IslandHydro {
     Mask mk;
     GridD h_final, hf, hr, Akm, cut, width, depth, pit, Q, Racc;
     Grid<uint8_t> river, stream, lake, fp;
+    GridD loose, slide;       // 近期地表过程窗口之后的松散层厚、其中崩塌堆积的厚度（窗口没开时空）
+    SurfaceLedger surf;
     std::vector<int64_t> recv;
     int n_lakes = 0;
     int64_t lake_cells = 0;
@@ -313,6 +316,8 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     const double pit_keep = c.get("hydro.pit_keep_m"), stream_min = c.get("hydro.stream_min_km2");
     std::vector<IslandHydro> res(n_isl);
     const LithTable lt = lith_table(c);
+    // 近期地表过程窗口（Zhouzhu 复核稿 8.4 第 1 步）：开着时不收谷、不配额湖、不抬洼——地面先按窗口演化，湖是窗口之后真实的洼地
+    const bool surf_on = c.get("surface.enabled", 0.0) != 0.0;
     parallel_for(n_isl, threads, [&](int k) {
         if (rhi[k] < 0) return;
         IslandHydro& R = res[k];
@@ -338,7 +343,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
             const double reach = c.get("hydro.capture_reach_km", 0.0) * (Ji.kind == YOUNG ? c.get("hydro.capture_young", 0.0) : 1.0);
             int64_t mcount = 0;
             for (uint8_t x : mk.v) mcount += x;
-            if (reach > 0.0 && Ji.cores.empty() && static_cast<double>(mcount) * cell_km2 >= c.get("hydro.capture_min_island_km2")) {
+            if (!surf_on && reach > 0.0 && Ji.cores.empty() && static_cast<double>(mcount) * cell_km2 >= c.get("hydro.capture_min_island_km2")) {
                 GridD nz(h, w, 0.0);
                 for (int i = 0; i < h; ++i)
                     for (int j = 0; j < w; ++j)
@@ -355,6 +360,36 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 R.cap_ran = true;
             }
         }
+        if (surf_on) {
+            auto slice = [&](const GridD& src) {
+                GridD out(h, w, NaN);
+                if (src.v.empty()) return out;
+                for (int i = 0; i < h; ++i)
+                    for (int j = 0; j < w; ++j) out(i, j) = src(i + R.r0, j + R.c0);
+                return out;
+            };
+            const GridD ro = slice(g.runoff), ra = slice(g.rain), pe = slice(g.pet), l0 = slice(g.loose0);
+            const GridD tp = slice(g.strat_top), sk = slice(g.skel_top);
+            SurfaceIn si;
+            si.h = &hh;
+            si.mk = &mk;
+            si.runoff_mm = &ro;
+            si.rain_mm = &ra;
+            si.pet_mm = &pe;
+            si.loose0 = g.loose0.v.empty() ? nullptr : &l0;
+            si.top = g.strat_top.v.empty() ? nullptr : &tp;
+            si.skel = g.strat_top.v.empty() ? nullptr : &sk;
+            si.rec = &g.islands[k].strat;
+            si.res_m = res_m;
+            si.rim = g.islands[k].rim;
+            Rng rs = part_rng(g.inp, "surface:" + std::to_string(k));
+            SurfaceOut so = surface_window(rs, si, c);
+            for (size_t q = 0; q < n; ++q)
+                if (mk.v[q]) hh.v[q] = so.h.v[q];
+            R.loose = std::move(so.loose);
+            R.slide = std::move(so.slide);
+            R.surf = so.led;
+        }
         R.hf = priority_fill(hh, mk, eps);
         // 湖：填平深 ≥ lake_min_depth 且面积 ≥ lake_min_km2 的洼地里最大的几个；其余洼地抬到填平面以下 pit_keep
         Mask pond(h, w, 0);
@@ -365,7 +400,16 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
             any_pond = any_pond || pond.v[q];
         }
         R.lake = Grid<uint8_t>(h, w, 0);
-        if (any_pond) {
+        if (surf_on) {
+            // 窗口之后的洼地全是湖（按无落差填平量深，免得填平面的极小坡降把平地记成洼）；年均水位、闭流与否由 lakes.cpp 的水账给
+            const GridD hf0 = priority_fill(hh, mk, 0.0);
+            const double tol = c.get("surface.lake_tol_m");
+            Mask lm(h, w, 0);
+            for (size_t q = 0; q < n; ++q) lm.v[q] = (mk.v[q] && hf0.v[q] - hh.v[q] > tol) ? 1 : 0;
+            GridI lab;
+            R.n_lakes = label_components(lm, 8, lab);
+            for (size_t q = 0; q < n; ++q) R.lake.v[q] = lm.v[q];
+        } else if (any_pond) {
             GridI lab;
             const int nl = label_components(pond, 4, lab);
             if (nl) {
@@ -386,7 +430,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
             }
         }
         for (size_t q = 0; q < n; ++q)
-            if (mk.v[q] && !R.lake.v[q] && R.hf.v[q] - hh.v[q] > pit_keep) hh.v[q] = R.hf.v[q] - pit_keep;
+            if (!surf_on && mk.v[q] && !R.lake.v[q] && R.hf.v[q] - hh.v[q] > pit_keep) hh.v[q] = R.hf.v[q] - pit_keep;
         // 洼（抬过之后还剩的、不是湖的）：湿地的「排不走」（P4，L14）
         R.pit = GridD(h, w, 0.0);
         for (size_t q = 0; q < n; ++q)
@@ -424,10 +468,10 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
             for (size_t q = 0; q < n; ++q)
                 if (mk.v[q]) R.Racc.v[q] = R.Akm.v[q] * P_mm * runoff;
         }
-        // 湖面：高程抬到填平面
+        // 湖面：高程抬到填平面（窗口开着时湖底留着真实的高程，水位另由水账给）
         for (size_t q = 0; q < n; ++q) {
             if (R.lake.v[q]) {
-                hh.v[q] = R.hf.v[q];
+                if (!surf_on) hh.v[q] = R.hf.v[q];
                 R.lake_cells++;
             }
         }
@@ -511,6 +555,8 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     g.floor_w = GridD(H, W, 0.0);
     g.confine = Grid<uint8_t>(H, W, 0);
     g.chan_slope = GridD(H, W, NaN);
+    g.loose = surf_on ? GridD(H, W, NaN) : GridD();
+    g.slide_dep = surf_on ? GridD(H, W, 0.0) : GridD();
     if (c.get("hydro.reach_geometry_v1",0)>0) {
         g.sed_source=GridD(H,W,0);g.sed_flux=GridD(H,W,0);
         g.sed_deposit=GridD(H,W,0);g.sed_grain=GridD(H,W,0);
@@ -547,6 +593,8 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 if (R.lake.v[q]) g.lake(gi, gj) = 1;
                 g.cut_m(gi, gj) = R.cut.v[q];
                 g.height(gi, gj) = R.h_final.v[q];
+                if (!R.loose.v.empty()) g.loose(gi, gj) = std::max(0.0, R.loose.v[q] - R.cut.v[q]);   // 河槽切掉的先切松散层
+                if (!R.slide.v.empty()) g.slide_dep(gi, gj) = std::min(R.slide.v[q], g.loose(gi, gj));
                 g.river(gi, gj) = R.river.v[q];
                 g.stream(gi, gj) = R.stream.v[q];
                 g.width_m(gi, gj) = R.ch.width.v[q];
@@ -589,6 +637,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
         J.has_stream = false;
         J.cap_ran = R.cap_ran;
         J.captures = R.captures;
+        J.surf = R.surf;
         for (size_t q = 0; q < R.mk.size(); ++q)
             if (R.mk.v[q]) {
                 J.has_perennial = J.has_perennial || R.river.v[q] > 0;

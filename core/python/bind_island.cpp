@@ -281,6 +281,7 @@ nb::dict terrain_dict(Group& g) {
         d["strat_top"] = grid_np(GridD(g.strat_top));
         d["skel_top"] = grid_np(GridD(g.skel_top));
     }
+    if (!g.loose0.v.empty()) d["loose0_m"] = grid_np(GridD(g.loose0));   // 近期地表过程窗口的初始松散层（分两次调时交回 build_hydro）
     nb::list lfl;
     for (size_t q = 0; q < g.landforms.size(); ++q) lfl.append(json_py(landform_json(g, g.landforms[q], static_cast<int>(q))));
     d["landforms"] = lfl;
@@ -332,6 +333,8 @@ nb::dict hydro_dict(Group& g) {
     d["w_ch_m"] = f32_np(g.width_m);        // 河道（**平岸**）宽 / 深：年均口径 × (bf_ratio_channel)^站内指数（river.cpp；四点五十一）
     d["d_ch_m"] = f32_np(g.depth_m);        // 逐点、按真实平岸流量的宽深在 rivers.json 的 segments（w_bf_m / d_bf_m），年均水面宽是 w_mean_m
     d["cut_m"] = f32_np(g.cut_m);
+    if (!g.loose.v.empty()) d["loose_m"] = f32_np(g.loose);   // 近期地表过程窗口之后的松散层厚（surface.hpp）
+    if (!g.slide_dep.v.empty()) d["slide_m"] = f32_np(g.slide_dep);   // 其中崩塌堆积的厚度
     if (!g.sed_source.v.empty()) {
         d["sed_source_kg_y"] = grid_np(GridD(g.sed_source));
         d["sed_flux_kg_y"] = grid_np(GridD(g.sed_flux));
@@ -396,6 +399,31 @@ nb::dict hydro_dict(Group& g) {
         e["has_stream"] = r.has_stream;
         e["cap_ran"] = r.cap_ran;
         e["captures"] = r.captures;
+        if (r.surf.on) {
+            const SurfaceLedger& s = r.surf;
+            nb::dict f;
+            f["window_yr"] = s.window_yr;
+            f["steps"] = s.steps;
+            f["rock_fluvial_m3"] = s.rock_fluvial;
+            f["rock_weather_m3"] = s.rock_weather;
+            f["rock_slide_m3"] = s.rock_slide;
+            f["dissolved_m3"] = s.dissolved;
+            f["fines_out_m3"] = s.fines_out;
+            f["bed_out_m3"] = s.bed_out;
+            f["store0_m3"] = s.store0;
+            f["store1_m3"] = s.store1;
+            f["lake_trap_m3"] = s.lake_trap;
+            f["pumice_cells"] = s.pumice_cells;
+            f["slides"] = s.slides;
+            f["dams"] = s.dams;
+            f["dams_breached"] = s.dams_breached;
+            f["init_cut_m3"] = s.init_cut;
+            f["init_cut_cells"] = s.init_cut_cells;
+            f["closed_basins"] = s.closed_basins;
+            f["max_gs_dz_m"] = s.max_gs_dz_m;
+            f["gs_passes"] = s.gs_passes;
+            e["surface"] = f;
+        }
         isl.append(e);
     }
     d["islands"] = isl;
@@ -838,6 +866,7 @@ void bind_island(nb::module_& m) {
             g.strat_top = grid_from(nb::cast<ArrD2>(state["strat_top"]));
             g.skel_top = grid_from(nb::cast<ArrD2>(state["skel_top"]));
         }
+        if (state.contains("loose0_m") && !state["loose0_m"].is_none()) g.loose0 = grid_from(nb::cast<ArrD2>(state["loose0_m"]));
         PlanetView pv_tmp;
         Config c_tmp;
         const PlanetView& pv = pv_of(planet, pv_tmp);

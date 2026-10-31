@@ -208,6 +208,8 @@ def _terrain_from(ctx, node: int, inp: dict, R: dict, log=print, c: dict | None 
     if "strat_top" in R:             # B2 层面：地形与水系分两次调时原样交回 build_hydro（谷坡角、lith 读它）
         g["strat_top"], g["skel_top"] = R["strat_top"], R["skel_top"]
         g["strat_raw"] = [e.get("strat") for e in R["islands"]]
+    if "loose0_m" in R:              # 近期地表过程窗口的初始松散层（Zhouzhu 复核稿 8.4）：分两次调时交回 build_hydro
+        g["loose0_m"] = R["loose0_m"]
     if "landforms" in R:             # B3 地形阶段的地貌（资源之后另有识别型的，generate_cpp 换成全的）
         from .landforms import LANDFORM_NOTE, landforms_json
         J["landforms"] = landforms_json(R["landforms"])
@@ -230,6 +232,8 @@ def build_hydro_cpp(ctx, node: int, c: dict, g: dict, log=print) -> None:
         state["skel_top"] = np.ascontiguousarray(g["skel_top"], dtype=np.float64)
         for e, st in zip(state["islands"], g["strat_raw"]):
             e["strat"] = st
+    if "loose0_m" in g:
+        state["loose0_m"] = np.ascontiguousarray(g["loose0_m"], dtype=np.float64)
     R = core().build_hydro(state, planet_obj(ctx), flat_config(c), threads(ctx))
     _hydro_from(c, g, R, log)
 
@@ -255,6 +259,9 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
         Ji["has_stream"] = bool(e["has_stream"])
         if e.get("cap_ran"):
             Ji["captures"] = int(e["captures"])
+        if e.get("surface"):              # 近期地表过程窗口的账（固体按岩石当量 m³）
+            Ji["surface"] = {k: (float(f"{v:.6g}") if k == "max_gs_dz_m" else round(float(v), 1) if isinstance(v, float) else v)
+                             for k, v in e["surface"].items()}
     dz = float(R["dz"])
     J0 = J["islands"][0]
     J0["rim_m"] = round(J0["rim_m"] + dz, 1)
@@ -293,6 +300,10 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
     river, lake = R["river"], R["lake"]
     g["river_lines"] = river_lines
     g.update({"w_ch_m": R["w_ch_m"], "d_ch_m": R["d_ch_m"], "floodplain": R["floodplain"], "cut_m": R["cut_m"]})
+    if "loose_m" in R:
+        g["loose_m"] = R["loose_m"]
+    if "slide_m" in R:
+        g["slide_m"] = R["slide_m"]
     g.update({"flowacc_km2": R["flowacc_km2"], "river": river, "stream": R["stream"], "lake": lake,
               "landcover": R["landcover"], "arable": R["arable"], "slope_deg": R["slope_deg"], "filled": R["filled"],
               "recv_i": R["recv_i"], "recv_j": R["recv_j"], "route_h": R["route_h"], "rain_mm": R["rain_mm"],

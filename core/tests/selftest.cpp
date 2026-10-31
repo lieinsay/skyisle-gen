@@ -13,6 +13,7 @@
 #include "skyisle/island/territory.hpp"
 #include "skyisle/island/river.hpp"
 #include "skyisle/island/rivercurve.hpp"
+#include "skyisle/island/surface.hpp"
 #include "skyisle/rng.hpp"
 #include "skyisle/town/contour.hpp"
 #include "skyisle/town/geom.hpp"
@@ -532,6 +533,153 @@ int main() {
         CHECK(island::river_curves(make({line}, {{-1, -1}}, 100.f)).bend_row.empty() && !c1.bend_row.empty());
         const island::RiverCurves again = island::river_curves(make({bend, trib}, {{-1, -1}, {0, 5}}, 100.f));
         CHECK(again.row == ct.row && again.col == ct.col && again.bend_row == ct.bend_row && again.bend_col == ct.bend_col);
+    }
+    {
+        // 近期地表过程窗口（surface.cpp）：n × n 的陆地块，外圈一格虚空（块边的格一律出岛）
+        const int n = 30, M = n + 2;
+        const size_t NN = static_cast<size_t>(M) * M;
+        Mask mk(M, M, 0);
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= n; ++j) mk(i, j) = 1;
+        auto cfg = [](double win, double dt) {
+            Config c;
+            c.num = {{"surface.enabled", 1}, {"surface.window_yr", win}, {"surface.dt_yr", dt}, {"surface.spl_m", 0.5}, {"surface.k_ref", 2e-6}, {"surface.tensile_ref_mpa", 15.0},
+                     {"surface.k_sed_ratio", 2.0}, {"surface.h_star_m", 0.1}, {"surface.deposit_g", 1.0}, {"surface.trap_coef", 0.05}, {"surface.porosity", 0.35},
+                     {"surface.soil_p0_m_yr", 1e-4}, {"surface.soil_h0_m", 0.5}, {"surface.creep_d_m2_yr", 0.01}, {"surface.creep_sc", 1.25},
+                     {"surface.creep_h_m", 0.5}, {"surface.creep_smax", 0.9}, {"surface.lime_c_kg_m3", 0.1}, {"surface.lime_residue", 0.05},
+                     {"surface.rho_rock", 2700}, {"surface.lake_tol_m", 1e-3}, {"surface.route_eps_m", 1e-6}, {"surface.gs_iters", 6}, {"surface.gs_tol_m", 1e-4},
+                     {"surface.slide_return_yr", 0.0}, {"surface.slide_cohesion_kpa", 15.0}, {"surface.slide_friction_deg", 38.0}, {"surface.slide_max_km2", 2.0},
+                     {"surface.runout_a", 0.624}, {"surface.runout_b", 0.157}, {"surface.dbi_unstable", 3.08}, {"surface.breach_frac", 0.5}};
+            c.vec = {{"surface.tensile_mpa", {8.0, 2.0, 15.0, 10.0, 10.0}}, {"surface.fines", {0.3, 0.7, 0.2, 0.5, 0.2}}, {"surface.weather_cdf", {0.9, 0.5, 0.3, 0.3, 0.3}}};
+            return c;
+        };
+        GridD ro(M, M, 600.0), ra(M, M, 1200.0), pe(M, M, 700.0);
+        // 坡向 −x 的斜面（比降 3%），中间偏下游挖一个碗：上游的水沙都进碗、满了从下游的碗沿出去
+        GridD h(M, M, NaN);
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= n; ++j) {
+                const double r2 = (i - 15.5) * (i - 15.5) + (j - 10.0) * (j - 10.0);
+                h(i, j) = 100.0 + 3.0 * j - 30.0 * std::exp(-r2 / 8.0) + 0.3 * std::sin(1.7 * i) * std::cos(1.3 * j);
+            }
+        auto run = [&](const Config& c, const GridD& hin) {
+            island::SurfaceIn si;
+            si.h = &hin;
+            si.mk = &mk;
+            si.runoff_mm = &ro;
+            si.rain_mm = &ra;
+            si.pet_mm = &pe;
+            si.res_m = 100.0;
+            si.rim = 100.0;
+            Rng rr = entity_rng(42, 21, "surface:test");
+            return island::surface_window(rr, si, c);
+        };
+        auto closure = [](const island::SurfaceLedger& L) {
+            const double in = L.rock_fluvial + L.rock_weather + L.rock_slide;
+            const double outs = L.dissolved + L.fines_out + L.bed_out + (L.store1 - L.store0);
+            return std::fabs(in - outs) / std::max(1.0, in);
+        };
+        const Config c1 = cfg(20000.0, 500.0);
+        const island::SurfaceOut o1 = run(c1, h);
+        // 质量账闭合（固体按岩石当量）：基岩搬走的 = 溶解 + 冲泻质 + 床沙出岛 + 松散层库存的增量
+        CHECK(closure(o1.led) < 1e-9);
+        double st = 0;
+        for (size_t k = 0; k < NN; ++k)
+            if (mk.v[k]) st += o1.loose.v[k] * 1e4 * (1 - 0.35);
+        CHECK(std::fabs(st - o1.led.store1) < 1e-6 * std::max(1.0, st));
+        // 碗截住了上游来的床沙：截留 > 0，碗变浅但不淤过原来的溢口
+        const GridD pf0 = priority_fill(h, mk, 0.0);
+        double v0 = 0, v1 = 0;
+        const GridD pf1 = priority_fill(o1.h, mk, 0.0);
+        for (size_t k = 0; k < NN; ++k)
+            if (mk.v[k]) {
+                v0 += pf0.v[k] - h.v[k];
+                v1 += pf1.v[k] - o1.h.v[k];
+            }
+        CHECK(o1.led.lake_trap > 0.0);
+        CHECK(v1 < v0 && v1 >= 0.0);   // 两万年里上游的沙足够把碗淤满
+        CHECK(o1.h(16, 10) > h(16, 10) && o1.h(16, 10) <= pf0(16, 10) + 1e-9);
+        // 松散层处处非负；坡上的基岩被切低（出岛的、冲走的都来自那里）
+        bool nonneg = true;
+        for (size_t k = 0; k < NN; ++k)
+            if (mk.v[k]) nonneg = nonneg && o1.loose.v[k] >= 0.0;
+        CHECK(nonneg && o1.led.rock_fluvial > 0.0 && o1.led.bed_out > 0.0);
+        // 同样的输入同样的结果
+        const island::SurfaceOut o1b = run(c1, h);
+        bool same = true;
+        for (size_t k = 0; k < NN; ++k)
+            if (mk.v[k]) same = same && o1b.h.v[k] == o1.h.v[k] && o1b.loose.v[k] == o1.loose.v[k];
+        CHECK(same);
+        // 时间步收敛：步长减半，地面的变化量差在一成以内
+        const island::SurfaceOut o2 = run(cfg(20000.0, 250.0), h);
+        double dsum = 0, ddiff = 0;
+        for (size_t k = 0; k < NN; ++k)
+            if (mk.v[k]) {
+                dsum += std::fabs(o2.h.v[k] - h.v[k]);
+                ddiff += std::fabs(o2.h.v[k] - o1.h.v[k]);
+            }
+        CHECK(dsum > 0.0 && ddiff / dsum < 0.1);
+        CHECK(closure(o2.led) < 1e-9);
+        // 只有风化：平台上的土厚 = h0·ln(1 + κ·P0·t / h0)，κ = (1 − 亏损) / (1 − 孔隙率)（辉长岩）
+        Config cw = cfg(10000.0, 1000.0);
+        cw.num["surface.k_ref"] = 0.0;
+        cw.num["surface.creep_d_m2_yr"] = 0.0;
+        GridD flat(M, M, NaN);
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= n; ++j) flat(i, j) = 500.0;
+        const island::SurfaceOut ow = run(cw, flat);
+        const double kap = (1 - 0.3) / (1 - 0.35);
+        CHECK(std::fabs(ow.loose(10, 10) - 0.5 * std::log(1 + kap * 1e-4 * 10000.0 / 0.5)) < 1e-9);
+        CHECK(closure(ow.led) < 1e-9);
+        // 只有蠕移：松散层的堆摊开，总量不变、最高处变低
+        Config cc = cfg(5000.0, 500.0);
+        cc.num["surface.k_ref"] = 0.0;
+        cc.num["surface.soil_p0_m_yr"] = 0.0;
+        GridD mound(M, M, NaN), l0(M, M, 0.0);
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= n; ++j) {
+                l0(i, j) = 20.0 * std::exp(-((i - 15.5) * (i - 15.5) + (j - 15.5) * (j - 15.5)) / 18.0);
+                mound(i, j) = 500.0 + l0(i, j);
+            }
+        island::SurfaceIn sm;
+        sm.h = &mound;
+        sm.mk = &mk;
+        sm.runoff_mm = &ro;
+        sm.rain_mm = &ra;
+        sm.pet_mm = &pe;
+        sm.loose0 = &l0;
+        sm.res_m = 100.0;
+        sm.rim = 100.0;
+        Rng rm = entity_rng(42, 21, "surface:test");
+        const island::SurfaceOut om = island::surface_window(rm, sm, cc);
+        CHECK(std::fabs(om.led.store1 - om.led.store0) < 1e-6 * om.led.store0 && om.loose(15, 15) < l0(15, 15));
+        // 干的碗（蒸发远大于来水）闭流：碗里的水不往下游给
+        GridD ro2(M, M, 5.0), pe2(M, M, 2000.0), ra2(M, M, 100.0);
+        island::SurfaceIn sd;
+        sd.h = &h;
+        sd.mk = &mk;
+        sd.runoff_mm = &ro2;
+        sd.rain_mm = &ra2;
+        sd.pet_mm = &pe2;
+        sd.res_m = 100.0;
+        sd.rim = 100.0;
+        Rng rd = entity_rng(42, 21, "surface:test");
+        CHECK(island::surface_window(rd, sd, cfg(1000.0, 500.0)).led.closed_basins >= 1 && o1.led.closed_basins == 0);
+        // 崩塌：缓坡中间一道 250 m 高的崖（一格内，约 68°）——崩了、账照样闭合、崖脚以下有堆积、崖变缓
+        Config cs = cfg(5000.0, 500.0);
+        cs.num["surface.slide_return_yr"] = 1000.0;
+        GridD cliff(M, M, NaN);
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= n; ++j) cliff(i, j) = 100.0 + 0.5 * j + (j > 15 ? 250.0 : 0.0);
+        const island::SurfaceOut ocs = run(cs, cliff);
+        double dep = 0;
+        for (int i = 1; i <= n; ++i)
+            for (int j = 1; j <= 15; ++j) dep += ocs.slide(i, j);
+        double steep = 0;
+        for (int i = 2; i < n; ++i) steep = std::max(steep, ocs.h(i, 16) - ocs.h(i, 15));
+        CHECK(ocs.led.init_cut > 0.0);   // 一格 250 m 的崖 Hs ≫ Hc：窗口前先按必崩削掉
+        CHECK(ocs.led.slides > 0 && ocs.led.rock_slide > 0.0 && dep > 0.0);
+        CHECK(closure(ocs.led) < 1e-9);
+        CHECK(steep < 250.0);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

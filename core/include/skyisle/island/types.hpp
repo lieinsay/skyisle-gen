@@ -103,6 +103,25 @@ struct CoreRec {
     double peak = 0, load = 0, load_x = 0, load_y = 0, mean_above = 0;
 };
 
+// 近期地表过程窗口的账（surface.hpp；固体按岩石当量体积 m³，松散层体积 × (1 − 孔隙率)）：
+// rock_fluvial + rock_weather + rock_slide = dissolved + fines_out + bed_out + (store1 − store0)
+struct SurfaceLedger {
+    bool on = false;
+    double window_yr = 0;
+    int steps = 0;
+    double rock_fluvial = 0, rock_weather = 0, rock_slide = 0;   // 河流 / 风化与溶蚀 / 崩塌搬走的基岩
+    double dissolved = 0, fines_out = 0, bed_out = 0;            // 溶解出岛 / 细颗粒（冲泻质）出岛 / 床沙出岛
+    double store0 = 0, store1 = 0;                               // 松散层固体库存（窗口前 / 后）
+    double lake_trap = 0;                                        // 洼地截留的床沙（固体）
+    int64_t pumice_cells = 0;                                    // 窗口里露出浮石骨架、按 X2 不动的格（每步累计）
+    int slides = 0, dams = 0, dams_breached = 0;                 // 崩塌次数、堵河的、其中溃决的
+    double init_cut = 0;                                         // 窗口前按长期剥蚀削掉的必崩陡坡（固体 m³，不进上面的守恒式）
+    int64_t init_cut_cells = 0;
+    int closed_basins = 0;                                       // 最后一步闭流（不外排）的洼地数
+    double max_gs_dz_m = 0;                                      // 各步隐式迭代末两遍之间高程变化（m，全岛最大）的最大值
+    int64_t gs_passes = 0;                                       // 隐式迭代一共走了几遍（÷ 步数 = 每步平均）
+};
+
 struct IslandRec {
     int id = 0;
     std::vector<CoreRec> cores;          // 多核嵌合的岛才有（P4）
@@ -125,6 +144,7 @@ struct IslandRec {
     bool has_perennial = false, has_stream = false;
     bool cap_ran = false;               // 谷收拢跑过（P4）
     int captures = 0;                   // 袭夺了几条小沟
+    SurfaceLedger surf;                 // 近期地表过程窗口的账（没开时 on = false）
 };
 
 struct Link {                         // 短渡（飞船航线）；P5 起没有索桥
@@ -326,6 +346,8 @@ struct Group {
     // B2 岩层：构造顶面、骨架顶面（最终高程口径，虚空 NaN）；lith 在水系之后按最终高程出（strat.hpp 的 Lith）
     GridD strat_top, skel_top;
     Grid<uint8_t> lith;
+    // 近期地表过程窗口（surface.hpp；没开时都空）：窗口前 / 后的松散层厚（m，虚空 NaN / 0）
+    GridD loose0, loose, slide_dep;
     // B3 地貌：记录；崖层 rockwall_m（该格所在岩壁的落差，0 = 不是岩壁）与朝向 rockwall_dir（0–15，×22.5°、0 = 朝北、顺时针；255 = 无）
     std::vector<LandformRec> landforms;
     GridD rockwall_m;
