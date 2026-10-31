@@ -489,7 +489,7 @@ int main() {
         CHECK(max_turn(c1, 0, bend.size()) < 30.0);                                                  // 90° 摊成一串小转角
         CHECK(std::fabs((c1.fp_l[corner] + c1.fp_r[corner]) - 200.f) < 1e-3 && c1.fp_l[corner] > c1.fp_r[corner]);   // 往右（顺流看，西南）挪：右边的谷底让给左边
         const island::RiverCurves c0 = island::river_curves(make({bend}, {{-1, -1}}, 0.f));          // 谷底宽 0：照原折线
-        bool same = c0.bend_row.size() == c1.bend_row.size();
+        bool same = c0.bend_row.empty();   // 原折线每一步都是直的，弯点全被抽掉
         for (size_t k = 0; k < bend.size(); ++k) same = same && c0.row[k] == bend[k].first + 0.5 && c0.col[k] == bend[k].second + 0.5;
         CHECK(same && max_turn(c0, 0, bend.size()) > 89.0);
         // 只有一侧有谷底：弯里（顺流看右手）有就照样磨圆；弯里没有就不往弯里挪（左边的谷底宽不增）
@@ -519,8 +519,17 @@ int main() {
         for (int i = 12; i >= 6; --i) trib.push_back({i, 7});
         const island::RiverCurves ct = island::river_curves(make({bend, trib}, {{-1, -1}, {0, 5}}, 100.f));
         const size_t last = bend.size() + trib.size() - 1;
-        const int32_t tail = ct.bend_start[last + 1] - 1;   // 支流末点之后的最后一个弯点紧挨汇入点（干流第 5 个点平滑后的位置）
-        CHECK(tail >= ct.bend_start[last] && std::hypot(ct.bend_row[tail] - ct.row[5], ct.bend_col[tail] - ct.col[5]) < 0.3);
+        // 支流导出的最后一个顶点（末点之后有弯点就是最后一个弯点）离汇入点（干流第 5 个点平滑后的位置）不出一步半
+        double tr = ct.row[last], tc = ct.col[last];
+        if (ct.bend_start[last + 1] > ct.bend_start[last]) {
+            tr = ct.bend_row[ct.bend_start[last + 1] - 1];
+            tc = ct.bend_col[ct.bend_start[last + 1] - 1];
+        }
+        CHECK(std::hypot(tr - ct.row[5], tc - ct.col[5]) <= 1.5 + 1e-9);   // 一步加上干流那一点至多半格的横移
+        // 弯点抽稀：直河一个弯点也不留，直角弯磨圆后照样留着
+        std::vector<std::pair<int, int>> line;
+        for (int j = 2; j <= 20; ++j) line.push_back({8, j});
+        CHECK(island::river_curves(make({line}, {{-1, -1}}, 100.f)).bend_row.empty() && !c1.bend_row.empty());
         const island::RiverCurves again = island::river_curves(make({bend, trib}, {{-1, -1}, {0, 5}}, 100.f));
         CHECK(again.row == ct.row && again.col == ct.col && again.bend_row == ct.bend_row && again.bend_col == ct.bend_col);
     }

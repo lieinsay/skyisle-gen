@@ -11,6 +11,7 @@ namespace {
 constexpr double SUB_PER_CELL = 4.0;   // 原折线每格细分约 4 段（步长 ≈ 1/4 格）
 constexpr int MAX_ROUNDS = 64;         // 约束迭代：每轮把越界的顶点钉到约束圆上，直到没有新越界的
 constexpr double PIN = 1e8;            // 钉住的顶点的权（相对数据项的 1）
+constexpr double BEND_TOL_M = 0.25;    // 导出的弯点：抽稀到折线离平滑曲线不超过这么远（远小于河宽；直的地方只剩每格的点）
 
 struct Vert {
     double x = 0, z = 0;      // 解
@@ -139,6 +140,26 @@ void constrain(std::vector<Vert>& v, double half) {
     }
 }
 
+// Douglas–Peucker：v[lo] 与 v[hi] 之间留哪些顶点，折线离原顶点序列才不超过 tol（两端不动）
+void simplify(const std::vector<Vert>& v, size_t lo, size_t hi, double tol, std::vector<uint8_t>& keep) {
+    if (hi <= lo + 1) return;
+    const double ax = v[lo].x, az = v[lo].z, dx = v[hi].x - ax, dz = v[hi].z - az, len2 = dx * dx + dz * dz;
+    double worst = -1.0;
+    size_t at = lo;
+    for (size_t i = lo + 1; i < hi; ++i) {
+        const double t = len2 > 0.0 ? std::clamp(((v[i].x - ax) * dx + (v[i].z - az) * dz) / len2, 0.0, 1.0) : 0.0;
+        const double d = std::hypot(v[i].x - (ax + t * dx), v[i].z - (az + t * dz));
+        if (d > worst) {
+            worst = d;
+            at = i;
+        }
+    }
+    if (worst <= tol) return;
+    keep[at] = 1;
+    simplify(v, lo, at, tol, keep);
+    simplify(v, at, hi, tol, keep);
+}
+
 }  // namespace
 
 RiverCurves river_curves(const Group& g) {
@@ -210,6 +231,14 @@ RiverCurves river_curves(const Group& g) {
         }
         constrain(v, 0.5 * res);
         smooth(v, lambda);
+        // 弯点抽稀：锚点与汇入点都留，相邻两个之间按 BEND_TOL_M 留够的顶点
+        std::vector<uint8_t> keep(v.size(), 0);
+        for (size_t i = 0; i < v.size(); ++i) keep[i] = v[i].anchor >= 0 || v[i].fixed;
+        for (size_t i = 1, prev = 0; i < v.size(); ++i)
+            if (keep[i]) {
+                simplify(v, prev, i, BEND_TOL_M, keep);
+                prev = i;
+            }
         // 写回：锚点的位置与折算后的谷底宽，锚点之后的弯点
         for (size_t i = 0; i < v.size(); ++i) {
             const Vert& p = v[i];
@@ -228,6 +257,7 @@ RiverCurves river_curves(const Group& g) {
             out.fp_r[k] = static_cast<float>(std::max(0.0, R.fp_r[k] + delta));
             out.bend_start[k] = static_cast<int32_t>(out.bend_row.size());
             for (size_t j = i + 1; j < v.size() && v[j].anchor < 0 && !(joins && j + 1 == v.size()); ++j) {
+                if (!keep[j]) continue;
                 out.bend_row.push_back(v[j].z / res);
                 out.bend_col.push_back(v[j].x / res);
             }
