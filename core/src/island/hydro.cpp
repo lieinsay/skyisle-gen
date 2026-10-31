@@ -401,14 +401,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
         }
         R.lake = Grid<uint8_t>(h, w, 0);
         if (surf_on) {
-            // 窗口之后的洼地全是湖（按无落差填平量深，免得填平面的极小坡降把平地记成洼）；年均水位、闭流与否由 lakes.cpp 的水账给
-            const GridD hf0 = priority_fill(hh, mk, 0.0);
-            const double tol = c.get("surface.lake_tol_m");
-            Mask lm(h, w, 0);
-            for (size_t q = 0; q < n; ++q) lm.v[q] = (mk.v[q] && hf0.v[q] - hh.v[q] > tol) ? 1 : 0;
-            GridI lab;
-            R.n_lakes = label_components(lm, 8, lab);
-            for (size_t q = 0; q < n; ++q) R.lake.v[q] = lm.v[q];
+            // 窗口开着时湖要等年均流量算出来再判（见下面「湖：低于出口河槽床面」）
         } else if (any_pond) {
             GridI lab;
             const int nl = label_components(pond, 4, lab);
@@ -467,6 +460,39 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
         } else {
             for (size_t q = 0; q < n; ++q)
                 if (mk.v[q]) R.Racc.v[q] = R.Akm.v[q] * P_mm * runoff;
+        }
+        if (surf_on) {
+            // 湖：窗口之后的洼地里，只有低于出口河槽床面的部分常年积水——出水口会被流出的水切出河槽，水位最低落到槽底；
+            // 槽深按切河道同一套流量—水深关系（平岸，见 carve_channels）取出口的年均流量。比它浅的是季节漫水的滩，算「排不走」交给湿地。
+            // 洼地本身按无落差填平量深（lake_tol_m 只挡浮点误差）
+            const GridD hf0 = priority_fill(hh, mk, 0.0);
+            const double tol = c.get("surface.lake_tol_m");
+            const double dc = c.get("hydro.depth_c"), df = c.get("hydro.depth_f");
+            const double ch_d = np_pow(c.get("hydro.bf_ratio_channel", 5.0), c.get("hydro.at_station_depth_f", 0.40));
+            Mask dm(h, w, 0);
+            for (size_t q = 0; q < n; ++q) dm.v[q] = (mk.v[q] && hf0.v[q] - hh.v[q] > tol) ? 1 : 0;
+            GridI dlab;
+            const int nd = label_components(dm, 8, dlab);
+            std::vector<double> qout(static_cast<size_t>(nd) + 1, 0.0);
+            for (size_t q = 0; q < n; ++q) {
+                const int l = dlab.v[q];
+                if (l <= 0) continue;
+                const int64_t r = R.recv[q];
+                if (r >= 0 && dlab.v[r] == l) continue;   // 还在本片里
+                const double f = local_rain ? R.Q.v[q] : R.Racc.v[q] * 1000.0 / year_s;
+                qout[l] = std::max(qout[l], f);
+            }
+            Mask lm(h, w, 0);
+            for (size_t q = 0; q < n; ++q) {
+                const int l = dlab.v[q];
+                if (l > 0) lm.v[q] = hf0.v[q] - hh.v[q] > dc * np_pow(qout[l], df) * ch_d ? 1 : 0;
+            }
+            GridI lab;
+            R.n_lakes = label_components(lm, 8, lab);
+            for (size_t q = 0; q < n; ++q) {
+                R.lake.v[q] = lm.v[q];
+                R.pit.v[q] = (mk.v[q] && !lm.v[q]) ? std::max(R.hf.v[q] - hh.v[q], 0.0) : 0.0;
+            }
         }
         // 湖面：高程抬到填平面（窗口开着时湖底留着真实的高程，水位另由水账给）
         for (size_t q = 0; q < n; ++q) {
