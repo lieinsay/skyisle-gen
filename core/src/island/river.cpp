@@ -207,9 +207,9 @@ Channels carve_channels(const GridD& h, const GridD& hf, const Mask& mk, const M
             if (r >= 0 && seed.v[r] && bl[r] > bl[k] - 0.01) bl[r] = std::max(floor, bl[k] - 0.01);
         }
     }
-    // 支流接干流：溪涧河床从汇入处往上游按最大比降爬升（下游先算）
+    // 支流接干流：溪涧河床从汇入处往上游按最大比降爬升（下游先算）。为的是接到补切过的干流上；窗口开着时不补切，溪涧的纵剖面由窗口算，不再压
     const double rise = res_m * c.get("hydro.stream_grade_max");
-    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+    for (auto it = order.rbegin(); it != order.rend() && !surf_on; ++it) {
         const int32_t k = *it;
         const int64_t r = recv[k];
         if (center_s.v[k] && r >= 0 && seed.v[r] && bl[k] > bl[r] + rise) bl[k] = bl[r] + rise;
@@ -335,13 +335,14 @@ Channels carve_channels(const GridD& h, const GridD& hf, const Mask& mk, const M
         const bool has = p.present;
         const double bed_s = p.bed, dep_s = p.depth, fp_s = p.half_floor;
         // 溪涧的最后一格支撑连续退回原地面，不能在300m处凭候选消失立起断墙。
-        double hn = has ? p.height : h.v[k];
+        // 近期地表过程窗口开着时只切河槽（用户 10-31 定）：谷底与谷坡留给窗口的沉积与崩塌，不再按 C2 的几何剖面压谷底、削谷坡
+        double hn = has && !surf_on ? p.height : h.v[k];
         if (has && std::isnan(h.v[k])) hn = NaN;
         // 河道覆盖仍按原 masked source/距离判定；连续谷形不能把汇入干流的溪涧源格改记成河道。
         const bool wide = old.present && old.level > 0 && !center_r.v[k] && old.distance < old.width / 2.0;
         const bool chan = center_r.v[k] || wide;
         // 河道格记平岸水面（C1：= 滩面 = 河床 + 水深；河床另存 bed）
-        if (has && !chan && !seed.v[k] && old.present)
+        if (has && !surf_on && !chan && !seed.v[k] && old.present)
             hn = detail::bank_bounded_valley_height(source_surface, static_cast<double>(k / W), static_cast<double>(k % W), h.v[k], hn);
         if (chan) hn = std::isnan(hn) || std::isnan(old.bed) ? NaN : std::min(hn, old.bed + old.depth);
         if (seed.v[k]) hn = bed[k] + depth[k];

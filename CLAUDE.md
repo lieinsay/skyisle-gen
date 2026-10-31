@@ -121,7 +121,7 @@ skyisle_gen/
                  coast     （B4）带符号的亚格岸距 coast_dist_m（岛形连续场 f = τ 的 marching squares 线段 + 到线段的精确距离；陆正、虚空负，m）
                  surface   近期地表过程窗口（Zhouzhu 复核稿 8.4 第 1 步，PLAN-SURFACE，DESIGN-NOTES 2026-10-31；`[island.surface]`，**默认关**、旧模式逐位不变）：在旧成因地面上按地球速率演化 2e5 年——
                            SPACE 类基岩 + 松散层侵蚀沉积、洼地虚拟连通与按库容截留、风化成土、蠕移、HyLands 崩塌与堰塞；开着时 build_hydro 在水系之前调它，不收谷、不配额湖、不抬洼，
-                           carve_channels 不补切；terrain.npz 多 loose_m / slide_m、island.json 的 islands[k].surface 是质量账
+                           carve_channels 只切河槽（不补切、不压溪涧纵剖面、不按 C2 压谷底削谷坡）；产物的湖按「低于出口河槽床面」判；terrain.npz 多 loose_m / slide_m、island.json 的 islands[k].surface 是质量账
                  hydro     5.3 河（主岛按 has_river 调阈值，阈 = min(river_min_q_m3s 换算的面积, river_reach_frac×主岛最大汇流)）/ 溪涧（阈值 `stream_min_km2` = 侵蚀的 carve_a0_km2 = 0.3，四点五十二）/ 湖 / 河口盆地、地表 12 类、「上等地」按适宜度分位取到 arable_frac（g["arable"]，资源层避开它；
                            P5 起不是已垦）、宜垦 cultivable（farmland.cultivable_land 的钩子）；
                            流向在「路由面」上算（填平面 + 弯曲噪声 + 朝岸缘微倾：河在缓坡上蜿蜒、不贴崖边平行跑），湖与抬洼仍按原填平面；
