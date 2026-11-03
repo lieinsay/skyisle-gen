@@ -347,6 +347,7 @@ nb::dict hydro_dict(Group& g) {
     d["rain_mm"] = f32_np(g.rain);
     d["runoff_mm"] = f32_np(g.runoff);
     d["runoff_ratio"] = g.runoff_ratio;
+    if (g.annual_lakes) d["lake_runoff_adjustment_m3_yr"] = g.lake_runoff_adjustment_m3_yr;
     if (!g.lith.v.empty() && !g.strat_top.v.empty()) d["lith"] = grid_np(Grid<uint8_t>(g.lith));
     // C1 / C2：河床、谷底宽、限制度、记成水的河道格
     if (!g.bed_m.v.empty()) {
@@ -424,6 +425,8 @@ nb::dict hydro_dict(Group& g) {
             f["closed_basins"] = s.closed_basins;
             f["max_gs_dz_m"] = s.max_gs_dz_m;
             f["gs_passes"] = s.gs_passes;
+            f["gs_retries"] = s.gs_retries;
+            f["min_dt_yr"] = s.min_dt_yr;
             f["karst_cells"] = s.karst_cells;
             f["karst_springs"] = s.karst_springs;
             f["karst_sunk_m3_yr"] = s.karst_sunk;

@@ -4,9 +4,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
 
 #include "skyisle/flow.hpp"
+#include "skyisle/island/lakes.hpp"
 
 namespace skyisle::island {
 
@@ -102,15 +105,13 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
 
     // 状态：基岩面 R、松散层厚 S（体积厚）；掩膜外 NaN / 0
     GridD R(H, W, NaN), S(H, W, 0.0);
-    std::vector<double> qw(N, 0.0), lake_net(N, 0.0), rw(N, 0.0);
+    std::vector<double> rw(N, 0.0);
     for (size_t k = 0; k < N; ++k) {
         if (!mk.v[k]) continue;
         S.v[k] = in.loose0 && !in.loose0->v.empty() ? std::max(0.0, in.loose0->v[k]) : 0.0;
         R.v[k] = h0.v[k] - S.v[k];
         rw[k] = std::max(0.0, in.runoff_mm->v[k]) / 1000.0;   // m/年
-        qw[k] = rw[k] * Ac;
-        // 洼地淹着的格按开水面：降水 − 蒸发；这里记它与陆面径流的差（判满溢 / 闭流用）
-        lake_net[k] = ((in.rain_mm->v[k] - in.pet_mm->v[k]) / 1000.0 - rw[k]) * Ac;
+
     }
     // 本岛平均径流深 r̄（m/年）：可蚀性按它标、沉降速度 V = G·r̄
     double rsum = 0.0;
@@ -126,17 +127,24 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
         return strat ? lith_at(R.v[k], in.top->v[k], in.skel->v[k], *in.rec) : static_cast<uint8_t>(LI_GABBRO);
     };
 
+    if (!(P.window > 0.0) || !(P.dt > 0.0) || !std::isfinite(P.window) || !std::isfinite(P.dt)
+        || P.window / P.dt >= std::numeric_limits<int>::max())
+        throw std::invalid_argument("surface: invalid window or step duration");
     const int steps = std::max(1, static_cast<int>(std::ceil(P.window / P.dt - 1e-9)));
-    const double dt = P.window / steps;
-    L.steps = steps;
+    const double nominal_dt = P.window / steps;
+    // A rejected trial can halve its interval eight times. Integer ticks keep the
+    // requested window exact, including when the last interval was subdivided.
+    constexpr int ticks_per_step = 256;
+    int ticks_left = ticks_per_step, trial_ticks = ticks_per_step;
+    if (P.iters < 2 || !std::isfinite(P.gs_tol_m) || P.gs_tol_m <= 0.0)
+        throw std::invalid_argument("surface: need at least two iterations and a positive finite tolerance");
 
     GridD z(H, W, NaN);
     std::vector<int64_t> recv(N), rpos(N);
     std::vector<double> dist(N), Q(N), zn(N), Rn(N), Sn(N), qin(N), qin_prev(N, 0.0), qo(N), zprev(N);
     std::vector<int32_t> dbeg(N + 1), dpos(N), dlist;   // 落水格的送沙格（按格号分段）
-    std::vector<uint8_t> lake(N), ex(N), kst(N, 0);
+    std::vector<uint8_t> lake(N), kst(N, 0);
     std::vector<int64_t> spr(N, -1), dst(N, -1);
-    std::vector<double> sunk(N, 0.0);   // 岩溶格的出泉处（-2 = 走到岛缘、从崖壁出泉离岛）；泥沙与细颗粒的去处（岩溶落水格 = 出泉处，其余 = 下游）
     std::vector<double> fx(N), fy(N), outv(N);
     std::vector<int32_t> mark(N, 0);   // 崩塌找滑体时的访问标记（按崩塌序号）
     int32_t nfail = 0;
@@ -230,7 +238,8 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
     }
     for (size_t k = 0; k < N; ++k)
         if (mk.v[k]) L.store0 += S.v[k] * Ac / ip;
-    for (int step = 0; step < steps; ++step) {
+    for (int step = 0; step < steps;) {
+        const double dt = nominal_dt * trial_ticks / ticks_per_step;
         for (size_t k = 0; k < N; ++k) z.v[k] = mk.v[k] ? R.v[k] + S.v[k] : NaN;
         // 流向：优先泛洪的填平面只给连通（极小坡降过洼地），不写回地面
         const GridD hf = priority_fill(z, mk, P.route_eps);
@@ -244,26 +253,30 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                 dist[k] = res * ((ri >= 0 && ri != i && rj != j) ? SQRT2 : 1.0);
             }
         const std::vector<int32_t> order = downstream_first(rpos, mk);   // 先下游后上游
-        // 洼地：填平面高出地面 lake_tol 以上的格，8 连通成片；出口 = 下游不在本片的格
-        Mask lm(H, W, 0);
-        for (size_t k = 0; k < N; ++k) lm.v[k] = (mk.v[k] && hf.v[k] - z.v[k] > P.lake_tol) ? 1 : 0;
-        GridI lab;
-        const int nl = label_components(lm, 8, lab);
+        for (size_t k = 0; k < N; ++k) kst[k] = P.karst && mk.v[k] && lith(k) == LI_LIME;
+        const auto spr = karst_routes(recv, order, kst);
+        const auto water = route_annual_water(z, mk, *in.runoff_mm, *in.rain_mm, *in.pet_mm,
+                                              Ac, P.lake_tol, recv, spr, order);
+        Q = water.flow;
+        const auto& lab = water.basin_at;
+        const auto& basins = water.basins.lakes;
+        const size_t nl = basins.size();
+        std::vector<double> cap(nl, 0.0), trap(nl, 0.0);
+        std::vector<std::vector<int32_t>> cells(nl);
         for (size_t k = 0; k < N; ++k) {
-            lake[k] = lm.v[k];
-            ex[k] = lake[k] && (recv[k] < 0 || !lake[static_cast<size_t>(recv[k])]);
+            const int id = lab[k];
+            lake[k] = id >= 0 && z.v[k] < basins[id].level_z;
+            dst[k] = kst[k] ? spr[k] : recv[k];
+            if (!lake[k]) continue;
+            const LakeRec& basin = basins[id];
+            dst[k] = basin.status == LAKE_FULL ? recv[water.outlet[id]] : -1;
+            cap[id] += (basin.level_z - z.v[k]) * Ac;
+            cells[id].push_back(static_cast<int32_t>(k));
         }
-        // 岩溶：按基岩露出的岩性（薄的松散层盖着照样漏）；出泉处 = 顺流向下游第一处非石灰岩（先下游后上游递推）
-        for (size_t k = 0; k < N; ++k) kst[k] = P.karst && mk.v[k] && lith(k) == LI_LIME ? 1 : 0;
-        for (int32_t k : order) {
-            if (!kst[k]) continue;
-            const int64_t r = recv[k];
-            spr[k] = r < 0 ? -2 : (kst[r] ? spr[r] : r);
-        }
-        for (size_t k = 0; k < N; ++k) dst[k] = kst[k] && !lake[k] ? spr[k] : recv[k];
-        // 落水格的送沙格（来沙的去处是它）；没有送沙的格不沉
+        // Incoming bed load is collected once per wet cell; there is no
+        // downstream export from a closed lake during this interval.
         std::fill(dbeg.begin(), dbeg.end(), 0);
-        auto feeds_sink = [&](size_t k) { return mk.v[k] && dst[k] >= 0 && kst[dst[k]] && !lake[dst[k]]; };
+        auto feeds_sink = [&](size_t k) { return mk.v[k] && dst[k] >= 0 && kst[dst[k]]; };
         for (size_t k = 0; k < N; ++k)
             if (feeds_sink(k)) ++dbeg[dst[k] + 1];
         for (size_t k = 0; k < N; ++k) dbeg[k + 1] += dbeg[k];
@@ -271,39 +284,6 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
         std::copy(dbeg.begin(), dbeg.end() - 1, dpos.begin());
         for (size_t k = 0; k < N; ++k)
             if (feeds_sink(k)) dlist[dpos[dst[k]]++] = static_cast<int32_t>(k);
-        std::vector<double> cap(nl + 1, 0.0), net(nl + 1, 0.0), qex(nl + 1, 0.0), trap(nl + 1, 0.0);
-        std::vector<std::vector<int32_t>> cells(nl + 1);
-        for (size_t k = 0; k < N; ++k)
-            if (lake[k]) {
-                const int l = lab.v[k];
-                cap[l] += (hf.v[k] - z.v[k]) * Ac;
-                net[l] += lake_net[k];
-                cells[l].push_back(static_cast<int32_t>(k));
-            }
-        // 水：先上游后下游累计径流（m³/年）；洼地按满库时的年水账判闭流，闭流的出口不往下游给水（上游闭了会改下游的来水，迭代到不变）
-        std::vector<uint8_t> closed(nl + 1, 0);
-        for (int pass = 0; pass < 8; ++pass) {
-            for (size_t k = 0; k < N; ++k) Q[k] = mk.v[k] ? qw[k] : 0.0;
-            std::fill(qex.begin(), qex.end(), 0.0);
-            for (auto it = order.rbegin(); it != order.rend(); ++it) {
-                const int32_t k = *it;
-                if (kst[k]) {   // 落水：本格的地表水全部漏下，到出泉处冒出来（出泉处在下游，后算到）
-                    if (spr[k] >= 0) Q[spr[k]] += Q[k];
-                    sunk[k] = Q[k];
-                    Q[k] = 0.0;
-                    continue;
-                }
-                if (ex[k]) qex[lab.v[k]] += Q[k];
-                if (recv[k] >= 0 && !(ex[k] && closed[lab.v[k]])) Q[recv[k]] += Q[k];
-            }
-            bool same = true;
-            for (int l = 1; l <= nl; ++l) {
-                const uint8_t cl = qex[l] + net[l] <= 0.0 ? 1 : 0;
-                same = same && cl == closed[l];
-                closed[l] = cl;
-            }
-            if (same) break;
-        }
 
         // 河流侵蚀—沉积（SPACE 类）：下游先隐式解高程（上游来沙用上一遍的），上游先按实际变化重算来沙
         // 收敛看高程：两遍之间没有一格变得比 gs_tol_m 多就停（按来沙总量加权的相对变化会被干流主导，支沟没收敛就停了）
@@ -326,10 +306,10 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                 rk = R.v[k] - dt * ar * s;
                 sk = S.v[k] + dt * (cc * o - as * s) * ip;
                 if (sk < 0.0) {
-                    // 松散层冲光：基岩高过下游的按光基岩隐式下切；不高过的，松散层只冲到下游的高度
+                    // 本步覆盖因子由步初厚度给定。在 S_new=0 处解基岩，
+                    // 与有覆盖解连续；裸岩速率从下一步开始生效。
                     if (R.v[k] > zr) {
-                        const double a1 = P.kr[li] * qe;
-                        rk = R.v[k] - dt * a1 * (R.v[k] - zr) / (1.0 + dt * a1);
+                        rk = R.v[k] - dt * ar * (R.v[k] - zr) / (1.0 + dt * ar);
                         sk = 0.0;
                     } else {
                         rk = R.v[k];
@@ -361,7 +341,7 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                             const size_t d = static_cast<size_t>(dlist[q]);
                             if (lake[d]) {
                                 sum += qo[d];
-                                dmin = std::min(dmin, hf.v[d]);
+                                dmin = std::min(dmin, basins[lab[d]].level_z);
                                 continue;
                             }
                             double rd, sd;
@@ -387,7 +367,7 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                     continue;
                 }
                 // 下游是洼地时，侵蚀基准是水面（按溢口）；出岛的按岸缘
-                const double zr = r == -2 ? in.rim : (lake[r] ? hf.v[r] : zn[r]);
+                const double zr = r == -2 ? in.rim : (lake[r] ? basins[lab[r]].level_z : zn[r]);
                 double rk, sk;
                 cell(k, zr, qin_prev[k], rk, sk);
                 Rn[k] = rk;
@@ -400,14 +380,12 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                 const int32_t k = *it;
                 double o;
                 if (lake[k]) {
-                    o = qin[k];   // 洼地里不冲，床沙随水走到出口
-                    if (ex[k]) {
-                        const int l = lab.v[k];
-                        const double share = qex[l] > 0.0 ? Q[k] / qex[l] : 1.0;
-                        const double t = std::min(o * dt, std::max(0.0, cap[l] - trap[l] * ip) / ip * share);
-                        trap[l] += t;
-                        o -= t / dt;
-                    }
+                    const int l = lab[k];
+                    const double room = std::max(0.0, cap[l] / ip - trap[l]);
+                    const double t = basins[l].status == LAKE_CLOSED ? qin[k] * dt
+                                                                     : std::min(qin[k] * dt, room);
+                    trap[l] += t;
+                    o = qin[k] - t / dt;
                 } else if (recv[k] == -1) {
                     Sn[k] = S.v[k] + qin[k] * dt / Ac * ip;   // 无去处（不该有）：全沉在本格
                     zn[k] = Rn[k] + Sn[k];
@@ -425,12 +403,27 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
             }
             dzmax = 0.0;
             for (size_t k = 0; k < N; ++k)
-                if (mk.v[k] && !lake[k]) dzmax = std::max(dzmax, std::fabs(zn[k] - zprev[k]));
+                if (mk.v[k]) {
+                    const double dz = std::fabs(zn[k] - zprev[k]);
+                    dzmax = std::max(dzmax, std::isfinite(dz) ? dz : INF);
+                }
             std::copy(zn.begin(), zn.end(), zprev.begin());
             std::swap(qin, qin_prev);   // 下一遍（与下一步的头一遍）用这一遍的来沙
             ++L.gs_passes;
             if (it > 0 && dzmax < P.gs_tol_m) break;   // 头一遍的变化是这一步的高程变化，不是迭代差
         }
+        if (!(dzmax < P.gs_tol_m)) {
+            if (trial_ticks == 1)
+                throw std::runtime_error("surface: sediment solve failed at minimum step (years="
+                                         + std::to_string(dt) + ", residual m=" + std::to_string(dzmax) + ")");
+            ++L.gs_retries;
+            trial_ticks /= 2;
+            std::fill(qin_prev.begin(), qin_prev.end(), 0.0);
+            std::fill(qo.begin(), qo.end(), 0.0);
+            continue;
+        }
+        ++L.steps;
+        L.min_dt_yr = L.steps == 1 ? dt : std::min(L.min_dt_yr, dt);
         L.max_gs_dz_m = std::max(L.max_gs_dz_m, dzmax);
         // 冲泻质（细颗粒）不与床面交换，随水走：进洼地按截留率 1 − te/√τ 沉下（τ = 满库水量 / 年来水，闭流的全沉），余量出岛
         std::fill(qin.begin(), qin.end(), 0.0);
@@ -438,12 +431,14 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
             const int32_t k = *it;
             double f = qin[k];
             if (!lake[k] && recv[k] != -1) f += P.ff[lith(k)] * (R.v[k] - Rn[k]) * Ac / dt;
-            if (ex[k] && f > 0.0) {
-                const int l = lab.v[k];
-                const double tau = qex[l] > 0.0 ? cap[l] / qex[l] : INF;
-                const double te = closed[l] ? 1.0 : std::max(0.0, 1.0 - P.te / std::sqrt(tau));
-                const double share = qex[l] > 0.0 ? Q[k] / qex[l] : 1.0;
-                const double t = std::min(f * te * dt, std::max(0.0, cap[l] - trap[l] * ip) / ip * share);
+            if (lake[k] && f > 0.0) {
+                const int l = lab[k];
+                const LakeRec& basin = basins[l];
+                const double inflow = basin.q_catch + basin.q_up + basin.q_shore + basin.p_lake;
+                const double tau = inflow > 0.0 ? basin.volume_m3 / inflow : INF;
+                const double te = std::max(0.0, 1.0 - P.te / std::sqrt(tau));
+                const double room = std::max(0.0, cap[l] / ip - trap[l]);
+                const double t = basin.status == LAKE_CLOSED ? f * dt : std::min(f * te * dt, room);
                 trap[l] += t;
                 f -= t / dt;
             }
@@ -459,7 +454,7 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
             S.v[k] = Sn[k];
         }
         // 入洼地的床沙：在本片里从低处往上淤平（不过各格的填平面）
-        for (int l = 1; l <= nl; ++l) {
+        for (size_t l = 0; l < nl; ++l) {
             if (trap[l] <= 0.0) continue;
             L.lake_trap += trap[l];
             std::vector<int32_t>& cs = cells[l];
@@ -490,16 +485,16 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                 if (zq < lev) S.v[q] += lev - zq;
             }
         }
-        if (step == steps - 1) {
+        if (step == steps - 1 && trial_ticks == ticks_left) {
             L.closed_basins = 0;
-            for (int l = 1; l <= nl; ++l) L.closed_basins += closed[l];
+            for (const LakeRec& basin : basins) L.closed_basins += basin.status == LAKE_CLOSED;
             // 岩溶（最后一步）：落水格数、漏下的水（本格产流 + 上游来水，m³/年）、其中从崖壁出泉离岛的、出泉处个数
             std::vector<uint8_t> isspr(N, 0);
             for (size_t k = 0; k < N; ++k) {
                 if (!kst[k]) continue;
                 ++L.karst_cells;
-                L.karst_sunk += sunk[k];   // 上游岩溶格的地表水已在那里漏掉，不重复
-                if (spr[k] == -2) L.karst_cliff += sunk[k];
+                L.karst_sunk += water.sunk[k];   // 上游岩溶格的地表水已在那里漏掉，不重复
+                if (spr[k] == -2) L.karst_cliff += water.sunk[k];
                 else if (spr[k] >= 0) isspr[static_cast<size_t>(spr[k])] = 1;
             }
             for (uint8_t x : isspr) L.karst_springs += x;
@@ -697,6 +692,14 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
                     z.v[q] = R.v[q] + S.v[q];
                 }
             }
+        }
+        ticks_left -= trial_ticks;
+        if (ticks_left == 0) {
+            ++step;
+            ticks_left = ticks_per_step;
+            trial_ticks = ticks_per_step;
+        } else {
+            trial_ticks = std::min(trial_ticks, ticks_left);
         }
     }
 

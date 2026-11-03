@@ -14,6 +14,7 @@
 #include "skyisle/island/river.hpp"
 #include "skyisle/island/rivercurve.hpp"
 #include "skyisle/island/surface.hpp"
+#include "skyisle/island/lakes.hpp"
 #include "skyisle/rng.hpp"
 #include "skyisle/town/contour.hpp"
 #include "skyisle/town/geom.hpp"
@@ -43,7 +44,7 @@ static int fails = 0;
         }                                                                    \
     } while (0)
 
-int main() {
+int main() try {
     {
         // 从原生 chart 内的点直接验球面共同边，而非断言近似公式本身。
         const double R=6377.8,gap=3.;
@@ -547,7 +548,7 @@ int main() {
                      {"surface.k_sed_ratio", 2.0}, {"surface.h_star_m", 0.1}, {"surface.deposit_g", 1.0}, {"surface.trap_coef", 0.05}, {"surface.porosity", 0.35},
                      {"surface.soil_p0_m_yr", 1e-4}, {"surface.soil_h0_m", 0.5}, {"surface.creep_d_m2_yr", 0.01}, {"surface.creep_sc", 1.25},
                      {"surface.creep_h_m", 0.5}, {"surface.creep_smax", 0.9}, {"surface.lime_c_kg_m3", 0.1}, {"surface.lime_residue", 0.05},
-                     {"surface.rho_rock", 2700}, {"surface.lake_tol_m", 1e-3}, {"surface.route_eps_m", 1e-6}, {"surface.gs_iters", 6}, {"surface.gs_tol_m", 1e-4},
+                     {"surface.rho_rock", 2700}, {"surface.lake_tol_m", 1e-3}, {"surface.route_eps_m", 1e-6}, {"surface.gs_iters", 48}, {"surface.gs_tol_m", 1e-4},
                      {"surface.slide_return_yr", 0.0}, {"surface.slide_cohesion_kpa", 15.0}, {"surface.slide_friction_deg", 38.0}, {"surface.slide_max_km2", 2.0},
                      {"surface.runout_a", 0.624}, {"surface.runout_b", 0.157}, {"surface.dbi_unstable", 3.08}, {"surface.breach_frac", 0.5}};
             c.vec = {{"surface.tensile_mpa", {8.0, 2.0, 15.0, 10.0, 10.0}}, {"surface.fines", {0.3, 0.7, 0.2, 0.5, 0.2}}, {"surface.weather_cdf", {0.9, 0.5, 0.3, 0.3, 0.3}}};
@@ -737,10 +738,50 @@ int main() {
         CHECK(over <= 1e-9);
         CHECK(ok0.led.max_gs_dz_m < 0.05);
     }
+    {
+        // The spring supplies the first basin. Its surplus crosses a dry
+        // saddle into the second basin, while a separate sink exits the island.
+        const int w = 9;
+        Mask land(5, w, 1);
+        GridD h(5, w, 20.0), runoff(5, w, 0.0), rain(5, w, 0.0), pet(5, w, 1.0);
+        const int sink = 2 * w + 1, a = sink + 1, b = a + 2;
+        h.v[a] = h.v[b] = h.v[b + 4] = 0;
+        h.v[a + 1] = 4;
+        h.v[b + 1] = 2;
+        h.v[b + 2] = h.v[b + 3] = 1;
+        runoff.v[sink] = 4;
+        runoff.v[b] = 1.5;
+        runoff.v[0] = 2;
+        std::vector<int64_t> recv(h.size(), -2);
+        for (int k = sink; k < b + 4; ++k) recv[k] = k + 1;
+        const auto order = downstream_first(recv, land);
+        std::vector<uint8_t> sinks(h.size(), 0);
+        sinks[sink] = sinks[0] = 1;
+        const auto underground = island::karst_routes(recv, order, sinks);
+        const auto full = island::route_annual_water(h, land, runoff, rain, pet, 1e4, 1e-3, recv, underground, order);
+        CHECK(full.basins.lakes.size() == 2);
+        CHECK(full.basin_at[a] >= 0 && full.basin_at[b] >= 0);
+        CHECK(std::fabs(full.sunk[sink] - 40) < 1e-9 && std::fabs(full.sunk[0] - 20) < 1e-9);
+        CHECK(std::fabs(full.flow[a + 1] - 30) < 1e-9 && std::fabs(full.flow[b + 4] - 20) < 1e-9);
+        // The flooded second cell replaces its land runoff with lake rain and evaporation.
+        CHECK(std::fabs(full.runoff_adjustment_m3_yr + 35) < 1e-9);
+        pet.v[b] = 1000.0;
+        runoff.v[b + 2] = 1; // Independent runoff below the outlet of the closed basin.
+        const auto closed = island::route_annual_water(h, land, runoff, rain, pet, 1e4, 1e-3, recv, underground, order);
+        CHECK(closed.flow[b + 1] == 0 && std::fabs(closed.flow[b + 4] - 10) < 1e-9);
+        CHECK(std::fabs(closed.residual_m3_yr) < 1e-9);
+        runoff.v[sink] = runoff.v[b] = 0;
+        const auto dry = island::route_annual_water(h, land, runoff, rain, pet, 1e4, 1e-3, recv, underground, order);
+        CHECK(std::all_of(dry.basins.lakes.begin(), dry.basins.lakes.end(),
+                          [](const island::LakeRec& lake) { return lake.status == island::LAKE_DRY; }));
+    }
     if (fails) {
         std::printf("%d 项失败\n", fails);
         return 1;
     }
     std::printf("core_selftest 全过\n");
     return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "core_selftest: %s\n", e.what());
+    return 1;
 }

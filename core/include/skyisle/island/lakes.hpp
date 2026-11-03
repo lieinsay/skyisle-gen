@@ -49,4 +49,23 @@ struct LakeSet {
 // 要 g.height / island_id / rain / runoff / pet / recv_i / recv_j（水系之后）
 LakeSet lake_balance(const Group& g);
 
+// -1: surface route, -2: underground exit, otherwise the spring cell.
+std::vector<int64_t> karst_routes(const std::vector<int64_t>& recv,
+                                  const std::vector<int32_t>& downstream,
+                                  const std::vector<uint8_t>& sinks);
+
+struct AnnualWater {
+    LakeSet basins;
+    std::vector<double> flow, sunk;  // m³/yr at surface cells and underground links
+    std::vector<int32_t> basin_at;   // geometric basin, -1 outside
+    std::vector<int32_t> outlet;     // basin control cell, indexed by basin id
+    double residual_m3_yr = 0;
+    double runoff_adjustment_m3_yr = 0; // Net lake precipitation, evaporation and displaced land runoff.
+};
+
+AnnualWater route_annual_water(const GridD& height, const Mask& land, const GridD& runoff,
+                              const GridD& rain, const GridD& pet, double cell_m2, double tolerance_m,
+                              const std::vector<int64_t>& recv, const std::vector<int64_t>& underground,
+                              const std::vector<int32_t>& downstream);
+
 }  // namespace skyisle::island

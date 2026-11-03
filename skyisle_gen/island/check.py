@@ -525,10 +525,13 @@ def _water_budget(g: dict) -> dict:
     # 岩溶（地表窗口）：落水格的水在地下走，走到岛缘还在石灰岩里的从崖壁出泉离岛，记在 karst_out（地表的 runoff_acc 是 0）
     kout = float(g["karst_out"][land].sum()) if "karst_out" in g else 0.0
     out_ += kout
-    e_run = abs(out_ - tot) / max(1e-9, tot)
+    adjustment = float(g.get("lake_runoff_adjustment_m3_yr", 0.0)) / 1000
+    e_run = abs(out_ - tot - adjustment) / max(1e-9, tot)
     val = {"runoff_mm_km2": round(tot, 1), "outflow_mm_km2": round(out_, 1), "err": round(e_run, 7)}
     if "karst_out" in g:
         val["karst_cliff_mm_km2"] = round(kout, 1)
+    if "lake_runoff_adjustment_m3_yr" in g:
+        val["lake_adjustment_mm_km2"] = round(adjustment, 1)
     ok = e_run < 1e-4
     rain = g["rain_mm"].astype(np.float64)
     over_r = int((land & (run > rain + 1e-3)).sum())

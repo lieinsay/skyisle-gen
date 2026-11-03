@@ -260,7 +260,7 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
         if e.get("cap_ran"):
             Ji["captures"] = int(e["captures"])
         if e.get("surface"):              # 近期地表过程窗口的账（固体按岩石当量 m³）
-            Ji["surface"] = {k: (float(f"{v:.6g}") if k == "max_gs_dz_m" else round(float(v), 1) if isinstance(v, float) else v)
+            Ji["surface"] = {k: (float(f"{v:.9g}") if k in ("max_gs_dz_m", "min_dt_yr") else round(float(v), 1) if isinstance(v, float) else v)
                              for k, v in e["surface"].items()}
     dz = float(R["dz"])
     J0 = J["islands"][0]
@@ -308,6 +308,8 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
         g["karst"] = R["karst"]
     if "karst_out" in R:
         g["karst_out"] = R["karst_out"]
+    if "lake_runoff_adjustment_m3_yr" in R:
+        g["lake_runoff_adjustment_m3_yr"] = R["lake_runoff_adjustment_m3_yr"]
     g.update({"flowacc_km2": R["flowacc_km2"], "river": river, "stream": R["stream"], "lake": lake,
               "landcover": R["landcover"], "arable": R["arable"], "slope_deg": R["slope_deg"], "filled": R["filled"],
               "recv_i": R["recv_i"], "recv_j": R["recv_j"], "route_h": R["route_h"], "rain_mm": R["rain_mm"],

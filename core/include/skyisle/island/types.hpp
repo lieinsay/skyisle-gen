@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -120,6 +121,8 @@ struct SurfaceLedger {
     int closed_basins = 0;                                       // 最后一步闭流（不外排）的洼地数
     double max_gs_dz_m = 0;                                      // 各步隐式迭代末两遍之间高程变化（m，全岛最大）的最大值
     int64_t gs_passes = 0;                                       // 隐式迭代一共走了几遍（÷ 步数 = 每步平均）
+    int64_t gs_retries = 0;                                      // 超过残差阈值、缩短步长重算的次数
+    double min_dt_yr = 0;                                        // 最短接受步（年）
     int64_t karst_cells = 0, karst_springs = 0;                  // 岩溶（最后一步）：落水格数、出泉处个数
     double karst_sunk = 0, karst_cliff = 0;                      // 漏下的水（m³/年）、其中走到岛缘从崖壁出泉离岛的
 };
@@ -335,7 +338,10 @@ struct WeatherYear {                  // weather.simulate_year 的数组
 };
 
 // 群状态（Python 版的 g）
+struct LakeSet;
 struct Group {
+    std::shared_ptr<const LakeSet> annual_lakes; // Accepted surface-window lake state, also used by export.
+    double lake_runoff_adjustment_m3_yr = 0;
     NodeInputs inp;
     bool layout_changed=false;
     uint64_t layout_fingerprint=0,proposed_fingerprint=0;
