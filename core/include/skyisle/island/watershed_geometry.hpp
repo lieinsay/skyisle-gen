@@ -1,0 +1,23 @@
+#pragma once
+#include "skyisle/island/channel_shape.hpp"
+#include <unordered_map>
+namespace skyisle::island {
+struct WaterBedVertex {double x=0,z=0,bed=0,stage=0;};
+struct WaterBedFace {std::array<WaterBedVertex,3> v;int island=0,kind=1;};
+// Split an exported section loft at every source PL face. The resulting bed
+// is exactly source background + PL section residual inside each face.
+std::vector<WaterBedFace> watershed_strip_faces(const GridD& background,const Grid<int16_t>& ids,
+    double x0,double z0,double res,const std::vector<SourceShape>& sections,
+    const std::vector<std::array<int32_t,2>>& edges,const std::vector<double>& stages);
+std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces);
+class WatershedGeometry {
+    std::unordered_map<int64_t,std::vector<size_t>> buckets;
+public:
+    GridD background;Grid<int16_t> islands;
+    double x0=0,z0=0,res=100;
+    std::vector<WaterBedFace> faces;
+    void index();
+    double ground(double x,double z,int island) const;
+    double stage(double x,double z,int island) const;
+};
+}

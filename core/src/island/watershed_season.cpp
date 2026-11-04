@@ -52,6 +52,43 @@ WatershedSeason watershed_season(const Group& g,const LakeSet& basins,
         out.geometry.push_back(std::move(geometry));out.source_ids.push_back(b.id);
     }
     const size_t nl=out.geometry.size();out.outlets.assign(nl,-1);
+    // Reconstruct the same PL source bed consumed by the game. The lower-max
+    // diagonal preserves D8 spill connectivity; each face belongs to at most
+    // one accepted depression. Dry shore remains part of its finite volume.
+    out.lake_triangles.resize(nl);
+    std::vector<std::vector<std::pair<int,double>>> fractions(N);
+    std::vector<double> mapped_fraction(N);
+    for(int i=0;i+1<g.H;++i) for(int j=0;j+1<g.W;++j) {
+        const int32_t k[4]={i*g.W+j,i*g.W+j+1,(i+1)*g.W+j,(i+1)*g.W+j+1};
+        const int island=g.island_id.v[k[0]];
+        if(island<0 || g.island_id.v[k[1]]!=island || g.island_id.v[k[2]]!=island || g.island_id.v[k[3]]!=island) continue;
+        double z[4];for(int a=0;a<4;++a) z[a]=double(float(g.height.v[k[a]]));
+        const bool ad=std::max(z[0],z[3])<=std::max(z[1],z[2]);
+        const int faces[4][3]={{0,1,3},{0,3,2},{0,1,2},{1,3,2}};
+        const double cover[4][4]={{.125,.25,0,.125},{.125,0,.25,.125},{.25,.125,.125,0},{0,.125,.125,.25}};
+        for(int f=ad?0:2;f<(ad?2:4);++f) {
+            int lake=-1;
+            for(int a:faces[f]) if(out.basin_at[k[a]]>=0) {
+                if(lake>=0 && lake!=out.basin_at[k[a]]) throw std::invalid_argument("watershed season: adjacent distinct source basins");
+                lake=out.basin_at[k[a]];
+            }
+            if(lake<0) continue;
+            const auto* face=faces[f];
+            out.geometry[lake].triangles.push_back({{z[face[0]],z[face[1]],z[face[2]]},cell*.5});
+            out.lake_triangles[lake].push_back({k[face[0]],k[face[1]],k[face[2]]});
+            for(int a=0;a<4;++a) if(cover[f][a]>0) {
+                fractions[k[a]].push_back({lake,cover[f][a]});mapped_fraction[k[a]]+=cover[f][a];
+            }
+        }
+    }
+    // Degenerate one-row test grids have no faces; preserve the legacy finite
+    // cell contract there. Real two-dimensional exports require PL faces.
+    for(size_t l=0;l<nl;++l) if(out.geometry[l].triangles.empty()) {
+        if(g.H>1 && g.W>1) throw std::invalid_argument("watershed season: basin has no same-island source faces");
+        for(size_t k=0;k<N;++k) if(out.basin_at[k]==int(l)) {fractions[k].push_back({int(l),1});mapped_fraction[k]=1;}
+    }
+    for(double f:mapped_fraction) if(f>1+1e-12)
+        throw std::invalid_argument("watershed season: overlapping lake control volumes");
     std::vector<int32_t> owner(N,-1);
     for(int32_t k:order) {
         const int id=out.basin_at[k];const auto r=recv[k];
@@ -98,16 +135,17 @@ WatershedSeason watershed_season(const Group& g,const LakeSet& basins,
         }
     }
     std::vector<std::vector<double>> direct(nl,std::vector<double>(nb)),inside(nl,std::vector<double>(nb));
-    std::vector<double> rain(nl),pet(nl),height(nl),initial(nl);
+    std::vector<double> rain(nl),pet(nl),height(nl),initial(nl),mapped_cells(nl);
     for(int32_t k:order) {
-        const int id=out.basin_at[k];
-        if(id>=0) {
-            inside[id][bin[k]]+=annual[k];rain[id]+=g.rain.v[k];pet[id]+=g.pet.v[k];height[id]+=g.height.v[k];
-        } else if(owner[k]>=0) direct[owner[k]][bin[k]]+=annual[k];
+        for(const auto& [id,f]:fractions[k]) {
+            inside[id][bin[k]]+=annual[k]*f;rain[id]+=g.rain.v[k]*f;pet[id]+=g.pet.v[k]*f;
+            height[id]+=g.height.v[k]*f;mapped_cells[id]+=f;
+        }
+        if(owner[k]>=0) direct[owner[k]][bin[k]]+=annual[k]*(1-mapped_fraction[k]);
     }
     std::vector<LakeStorageForcing> forcing(nl);
     for(size_t l=0;l<nl;++l) {
-        auto& f=forcing[l];const double cells=out.geometry[l].floor_z.size(),area=cells*cell;
+        auto& f=forcing[l];const double cells=mapped_cells[l],area=cells*cell;
         f.inflow_m3.assign(nd,0);f.land_runoff_m.assign(nd,0);f.rain_m.resize(nd);f.pet_m.resize(nd);
         f.seep_m.assign(nd,seep[out.source_ids[l]]);
         const double delta=w.lapse_c_km*(w.reference_height_m-height[l]/cells)/1000;
@@ -120,9 +158,7 @@ WatershedSeason watershed_season(const Group& g,const LakeSet& basins,
             f.rain_m[d]=(rain[l]/cells)/1000*w.rain_mm[d]/w.climate_rain_mm;
             f.pet_m[d]=heat>0 ? (pet[l]/cells)/1000*std::pow(std::max(0.0,w.temp_c[d]+delta),1.514)/heat : 0;
         }
-        auto floors=out.geometry[l].floor_z;std::sort(floors.begin(),floors.end());floors.push_back(out.geometry[l].spill_z);
-        double capacity=0;for(size_t k=0;k+1<floors.size();++k) capacity+=(k+.5)*cell*(floors[k+1]-floors[k]);
-        initial[l]=capacity*initial_fraction;
+        initial[l]=lake_geometry_state(out.geometry[l],out.geometry[l].spill_z).volume_m3*initial_fraction;
     }
     out.storage=lake_storage_network(out.geometry,forcing,initial,w.day_seconds);
     out.station_flow_m3s.assign(stations.size()*nd,0);out.surface_exit_m3.assign(nd,0);out.underground_exit_m3.assign(nd,0);
@@ -131,8 +167,8 @@ WatershedSeason watershed_season(const Group& g,const LakeSet& basins,
     for(size_t s=0;s<stations.size();++s) at[stations[s]].push_back(s);
     for(size_t d=0;d<nd;++d) {
         std::fill(flux.begin(),flux.end(),0);
-        for(int32_t k:order) if(out.basin_at[k]<0) {
-            flux[k]=annual[k]*response[bin[k]][d];out.surface_input_m3+=flux[k];
+        for(int32_t k:order) {
+            flux[k]=annual[k]*(1-mapped_fraction[k])*response[bin[k]][d];out.surface_input_m3+=flux[k];
         }
         for(auto it=order.rbegin();it!=order.rend();++it) {
             const int32_t k=*it;const int l=out.basin_at[k];

@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import sys
 import numpy as np
 import pytest
@@ -46,3 +47,30 @@ def test_source_profile_refines_existing_erosion_without_new_rock_volume():
     assert max(abs(r['errors'][0,:2]))<1e-7
     assert np.all(r['bed']>=r['rock'])
     assert r['position'][0,0]==pytest.approx(15.)
+
+
+def test_real_bank_projection_retains_the_complete_source_erosion_budget():
+    fixture=json.loads((Path(__file__).parent/'fixtures/source-bank-projection.json').read_text(encoding='utf-8'))
+    flow=np.repeat(fixture['flow_bin_means'],fixture['flow_bin_counts']).tolist()
+    result=core.channel_shape_budget(fixture['params'],flow,128,61)
+    assert result['status']=='complete'
+    assert abs(result['rock_area_residual_m2'])<1e-7
+    assert abs(result['ground_area_residual_m2'])<1e-7
+    assert result['max_slope_excess']<1e-7
+
+
+def test_loft_and_game_sampler_preserve_a_measured_section_across_grid_faces():
+    h=np.array([[10.,10.,10.],[10.,11.,10.],[10.,10.,10.]])
+    ids=np.zeros(h.shape,dtype=np.int16)
+    x=[-4.,-2.,0.,2.,4.]
+    rows=[]
+    for cx in (4.,14.):
+        bg=core.source_grid_samples(h,ids,[(10.+v)/10. for v in x],[cx/10.]*5,[0]*5,True,True)
+        rows.append(dict(cell=3,cx=cx,cz=10.,nx=0.,nz=1.,x=x,background=bg,
+                         bed=(np.array(bg)+np.array([0.,0.,-2.,0.,0.])).tolist()))
+    f=core.watershed_geometry_faces(h,ids,0.,0.,10.,rows,[[0,1]],[10.,10.])
+    assert len(f)>0
+    probes=np.array([[cx,10.+v,0.] for cx in (4.,14.) for v in x])
+    r=core.watershed_geometry_probe(h,ids,0.,0.,10.,f,probes)
+    assert np.max(abs(r[:,0]-np.array([p['bed'] for p in rows]).ravel()))<1e-8
+    assert np.max(abs(r[:,1]-10.))<1e-8

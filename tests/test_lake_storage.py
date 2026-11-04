@@ -29,3 +29,22 @@ def test_no_arbitrary_water_in_a_dry_basin():
     result=core.lake_storage_network(g,f,[0.],86400.)
     assert max(result['lakes'][0]['volume_m3'])<1e-15
     assert abs(result['residual_m3'])<1e-10
+
+
+def test_exact_triangle_capacity_and_flat_bed_drying():
+    # Right triangle A=6, z=(0,1,2): below 1m the wet area is 3*h².
+    r=core.lake_geometry_state([[0.,1.,2.,6.]],3.,.5)
+    assert r['area_m2']==pytest.approx(.75)
+    assert r['volume_m3']==pytest.approx(.125)
+    assert core.lake_geometry_state([[0.,1.,2.,6.]],3.,3.)['volume_m3']==pytest.approx(12.)
+    r=core.lake_geometry_state([[0.,1.,2.,6.]],3.,1.5)
+    assert r['area_m2']==pytest.approx(5.25)
+    assert r['volume_m3']==pytest.approx(3.125)
+    g=[dict(floor_z=[],cell_m2=0.,spill_z=1.,outlet_width_m=1.,down=-1,
+            triangles=[[0.,0.,0.,100.]])]
+    f=[dict(inflow_m3=[0.]*10,rain_m=[0.]*10,pet_m=[1.]*10,
+            land_runoff_m=[0.]*10,seep_m=[1.]*10)]
+    dry=core.lake_storage_network(g,f,[.1],86400.)
+    assert max(dry['lakes'][0]['volume_m3'])==0
+    assert dry['evaporation_m3']+dry['seep_m3']==pytest.approx(.1)
+    assert abs(dry['residual_m3'])<1e-10

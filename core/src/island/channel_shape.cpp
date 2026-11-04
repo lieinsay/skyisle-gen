@@ -4,6 +4,29 @@
 #include <cmath>
 #include <stdexcept>
 namespace skyisle::island {
+double sample_source_grid(const GridD& field,const Grid<int16_t>& ids,double row,double col,
+    int island,bool triangulated,bool quantize) {
+    if(field.H!=ids.H || field.W!=ids.W || !std::isfinite(row+col))
+        throw std::invalid_argument("source grid sample: invalid source grid/query");
+    const int i=int(std::floor(row)),j=int(std::floor(col));const double y=row-i,x=col-j;
+    double z[4],w[4]={(1-y)*(1-x),(1-y)*x,y*(1-x),y*x};bool valid[4];
+    for(int k=0;k<4;++k) {
+        const int r=i+k/2,c=j+k%2;
+        valid[k]=field.in(r,c) && ids(r,c)==island && std::isfinite(field(r,c));
+        z[k]=valid[k] ? (quantize ? double(float(field(r,c))) : field(r,c)) : 1e100;
+    }
+    if(triangulated) {
+        std::fill(w,w+4,0);
+        if(std::max(z[0],z[3])<=std::max(z[1],z[2])) {
+            if(x>=y) {w[0]=1-x;w[1]=x-y;w[3]=y;}
+            else {w[0]=1-y;w[2]=y-x;w[3]=x;}
+        } else if(x+y<=1) {w[0]=1-x-y;w[1]=x;w[2]=y;}
+        else {w[1]=1-y;w[2]=1-x;w[3]=x+y-1;}
+    }
+    double value=0,sum=0;
+    for(int k=0;k<4;++k) if(valid[k]) {value+=z[k]*w[k];sum+=w[k];}
+    return sum>0 ? value/sum : std::numeric_limits<double>::quiet_NaN();
+}
 namespace {
 constexpr double gravity=9.81,pi=3.14159265358979323846;
 struct ShapeGeometry {double area=0,top=0,perimeter=0,pressure=0;};
@@ -139,7 +162,7 @@ BudgetSection channel_shape_budget(double ground,double erosion,double loose,dou
         for(int j=1;j+1<points;++j) cut[j]+=increment*(width-dx)*weight[j]/integral;
         const double target=increment*step;
         double excess=0;
-        for(int iteration=0;iteration<300;++iteration) {
+        for(int iteration=0;iteration<3000;++iteration) {
             for(int j=0;j<points;++j) effective[j]=cut[j]-base[j];
             const auto mm=std::minmax_element(effective.begin(),effective.end());
             const double limit=bank_gradient(*mm.second-*mm.first,cohesion,phi,density)*dx;
@@ -204,17 +227,10 @@ std::vector<SourceShape> channel_shapes_from_source(const Group& g,const std::ve
     std::vector<int32_t> donor(N,-1);
     for(size_t k=0;k<N;++k) if(recv[k]>=0 && (donor[recv[k]]<0 || g.acc_km2.v[k]>g.acc_km2.v[donor[recv[k]]])) donor[recv[k]]=int32_t(k);
     auto sample=[&](const GridD& field,double row,double col,int island,bool quantize,bool& boundary) {
-        const int i=int(std::floor(row)),j=int(std::floor(col));const double fy=row-i,fx=col-j;
-        double value=0,sum=0;
-        for(int a=0;a<2;++a) for(int b=0;b<2;++b) {
-            const int r=i+a,s=j+b;
-            if(!field.in(r,s) || g.island_id(r,s)!=island || !std::isfinite(field(r,s))) continue;
-            const double weight=(a ? fy : 1-fy)*(b ? fx : 1-fx);
-            value+=weight*(quantize ? double(float(field(r,s))) : field(r,s));sum+=weight;
-        }
-        if(sum<.999) boundary=true;
-        if(sum>0) return value/sum;
-        boundary=true;return std::numeric_limits<double>::quiet_NaN();
+        const int i=int(std::floor(row)),j=int(std::floor(col));
+        for(int a=0;a<2;++a) for(int b=0;b<2;++b)
+            if(!field.in(i+a,j+b) || g.island_id(i+a,j+b)!=island) boundary=true;
+        return sample_source_grid(field,g.island_id,row,col,island,true,quantize);
     };
     std::vector<SourceShape> out;out.reserve(cells.size());
     for(size_t index=0;index<cells.size();++index) {

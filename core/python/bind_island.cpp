@@ -4,6 +4,7 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/map.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -14,6 +15,7 @@
 #include "skyisle/island/lakes.hpp"
 #include "skyisle/island/watershed_season.hpp"
 #include "skyisle/island/channel_shape.hpp"
+#include "skyisle/island/watershed_geometry.hpp"
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/generate.hpp"
 #include "skyisle/island/landforms.hpp"
@@ -748,6 +750,44 @@ const Config& cfg_of(nb::handle h, Config& tmp) {
 }
 
 void bind_island(nb::module_& m) {
+    m.def("source_grid_samples", [](ArrD2 input,ArrS2 ids,const std::vector<double>& rows,
+            const std::vector<double>& cols,const std::vector<int>& islands,bool triangles,bool quantize) {
+        if(rows.size()!=cols.size() || rows.size()!=islands.size()) throw std::invalid_argument("source samples: query sizes differ");
+        auto h=grid_from(input);Grid<int16_t> land(int(ids.shape(0)),int(ids.shape(1)));
+        std::copy(ids.data(),ids.data()+ids.size(),land.v.begin());std::vector<double> values(rows.size());
+        {nb::gil_scoped_release release;for(size_t k=0;k<rows.size();++k) values[k]=sample_source_grid(h,land,rows[k],cols[k],islands[k],triangles,quantize);}
+        return values;
+    });
+    m.def("watershed_geometry_faces",[](ArrD2 background,ArrS2 ids,double x0,double z0,double res,
+            nb::list rows,const std::vector<std::array<int32_t,2>>& edges,const std::vector<double>& stages) {
+        auto h=grid_from(background);Grid<int16_t> land(int(ids.shape(0)),int(ids.shape(1)));
+        std::copy(ids.data(),ids.data()+ids.size(),land.v.begin());std::vector<SourceShape> sections;
+        for(auto row:rows) {
+            const auto d=nb::cast<nb::dict>(row);SourceShape s;s.cell=nb::cast<int32_t>(d["cell"]);
+            s.center_x=dget(d,"cx");s.center_z=dget(d,"cz");s.normal_x=dget(d,"nx");s.normal_z=dget(d,"nz");
+            s.x=nb::cast<std::vector<double>>(d["x"]);s.bed=nb::cast<std::vector<double>>(d["bed"]);
+            s.background=nb::cast<std::vector<double>>(d["background"]);sections.push_back(std::move(s));
+        }
+        std::vector<WaterBedFace> faces;
+        {nb::gil_scoped_release release;faces=watershed_strip_faces(h,land,x0,z0,res,sections,edges,stages);}
+        std::vector<double> raw;for(const auto& f:faces) {raw.insert(raw.end(),{double(f.island),double(f.kind)});for(const auto&v:f.v)raw.insert(raw.end(),{v.x,v.z,v.bed,v.stage});}
+        return to_np(std::move(raw),{faces.size(),14});
+    });
+    m.def("watershed_geometry_probe",[](ArrD2 background,ArrS2 ids,double x0,double z0,double res,ArrD2 raw,
+            ArrD2 queries) {
+        if(raw.shape(1)!=14 || queries.shape(1)!=3)throw std::invalid_argument("watershed probe: invalid face/query columns");
+        WatershedGeometry g;g.background=grid_from(background);g.islands=Grid<int16_t>(int(ids.shape(0)),int(ids.shape(1)));
+        std::copy(ids.data(),ids.data()+ids.size(),g.islands.v.begin());g.x0=x0;g.z0=z0;g.res=res;
+        for(size_t k=0;k<raw.shape(0);++k) {
+            const auto*p=raw.data()+k*14;WaterBedFace f;f.island=int(p[0]);f.kind=int(p[1]);
+            for(int j=0;j<3;++j)f.v[j]={p[2+j*4],p[3+j*4],p[4+j*4],p[5+j*4]};g.faces.push_back(f);
+        }
+        std::vector<double> out;
+        {nb::gil_scoped_release release;g.index();for(size_t k=0;k<queries.shape(0);++k) {
+            const auto*p=queries.data()+k*3;out.push_back(g.ground(p[0],p[1],int(p[2])));out.push_back(g.stage(p[0],p[1],int(p[2])));
+        }}
+        return to_np(std::move(out),{queries.shape(0),2});
+    });
     m.def("channel_shapes_from_source", [](nb::dict fields,const std::vector<int32_t>& cells,
             ArrD2 flow,const std::vector<double>& slopes,nb::handle config,nb::dict origin,int iterations,int points) {
         Group g;ArrAnyC shape=nb::cast<ArrAnyC>(fields["height"]);
@@ -848,6 +888,9 @@ void bind_island(nb::module_& m) {
             auto& l=r.storage.lakes[k];nb::dict d;
             d["source_id"]=r.source_ids[k];d["outlet_cell"]=r.outlets[k];
             d["down"]=r.geometry[k].down;d["outlet_width_m"]=r.geometry[k].outlet_width_m;
+            d["triangles"]=r.lake_triangles[k];
+            const auto full=lake_geometry_state(r.geometry[k],r.geometry[k].spill_z);
+            d["mapped_area_m2"]=full.mapped_area_m2;d["capacity_at_spill_m3"]=full.volume_m3;
             d["level_z"]=to_np(std::move(l.level_z),{days});d["volume_m3"]=to_np(std::move(l.volume_m3),{days});
             d["area_m2"]=to_np(std::move(l.area_m2),{days});d["outflow_m3"]=to_np(std::move(l.outflow_m3),{days});
             d["seepage_m3"]=to_np(std::move(l.seepage_m3),{days});
@@ -876,6 +919,11 @@ void bind_island(nb::module_& m) {
             const auto d=nb::cast<nb::dict>(item);
             geometry.push_back({nb::cast<std::vector<double>>(d["floor_z"]),dget(d,"cell_m2"),
                 dget(d,"spill_z"),dget(d,"outlet_width_m"),nb::cast<int>(d["down"])});
+            if(d.contains("triangles")) for(auto item:nb::cast<nb::list>(d["triangles"])) {
+                const auto a=nb::cast<std::vector<double>>(item);
+                if(a.size()!=4) throw std::invalid_argument("lake triangles: expected z0,z1,z2,area");
+                geometry.back().triangles.push_back({{a[0],a[1],a[2]},a[3]});
+            }
         }
         for(auto item:weather) {
             const auto d=nb::cast<nb::dict>(item);
@@ -900,6 +948,15 @@ void bind_island(nb::module_& m) {
         out["seep_m3"]=r.seep_m3;out["external_outlet_m3"]=r.external_outlet_m3;
         out["stored_change_m3"]=r.stored_change_m3;out["residual_m3"]=r.residual_m3;
         return out;
+    });
+    m.def("lake_geometry_state",[](const std::vector<std::vector<double>>& triangles,double spill,double level) {
+        LakeStorageGeometry g;g.spill_z=spill;g.outlet_width_m=1;
+        for(const auto& a:triangles) {
+            if(a.size()!=4) throw std::invalid_argument("lake triangles: expected z0,z1,z2,area");
+            g.triangles.push_back({{a[0],a[1],a[2]},a[3]});
+        }
+        const auto r=lake_geometry_state(g,level);nb::dict d;
+        d["area_m2"]=r.area_m2;d["volume_m3"]=r.volume_m3;d["mapped_area_m2"]=r.mapped_area_m2;return d;
     });
     m.def("next_rock_boundary", [](double h,double top,double skeleton,nb::dict d) {
         return next_rock_boundary(h,top,skeleton,channel_layers(d));

@@ -13,6 +13,7 @@ struct WatershedSeason {
     std::vector<int32_t> basin_at,outlets,station_cells;
     std::vector<int64_t> flow_receivers;
     std::vector<LakeStorageGeometry> geometry;
+    std::vector<std::vector<std::array<int32_t,3>>> lake_triangles;
     std::vector<double> station_flow_m3s; // station-major, then day
     std::vector<double> surface_exit_m3;
     std::vector<double> underground_exit_m3;

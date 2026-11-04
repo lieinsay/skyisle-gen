@@ -8,8 +8,45 @@ namespace skyisle::island {
 namespace {
 struct Hypsometry {
     std::vector<double> z,volume;
+    std::vector<double> area0,area1,area2;
+    bool triangles=false;
     double cell,spill,full_area,full_volume,width;
     explicit Hypsometry(const LakeStorageGeometry& g):z(g.floor_z),cell(g.cell_m2),spill(g.spill_z),width(g.outlet_width_m) {
+        if(!g.triangles.empty()) {
+            if(!(width>0) || !std::isfinite(spill+width)) throw std::invalid_argument("lake triangles: invalid outlet");
+            triangles=true;z.clear();full_area=0;
+            std::vector<LakeBedTriangle> sorted=g.triangles;
+            for(auto& t:sorted) {
+                if(!(t.area_m2>0) || !std::isfinite(t.area_m2+t.z[0]+t.z[1]+t.z[2]))
+                    throw std::invalid_argument("lake triangles: invalid mapped face");
+                std::sort(t.z.begin(),t.z.end());z.insert(z.end(),t.z.begin(),t.z.end());full_area+=t.area_m2;
+            }
+            std::sort(z.begin(),z.end());z.erase(std::unique(z.begin(),z.end()),z.end());
+            if(!(z.front()<spill)) throw std::invalid_argument("lake triangles: no basin below spill");
+            auto measure=[](const LakeBedTriangle& t,double level) {
+                const double a=t.z[0],b=t.z[1],c=t.z[2],A=t.area_m2;
+                if(level>=c) return std::array<double,4>{A,A*(level-(a+b+c)/3),0,0};
+                if(level<=a) return std::array<double,4>{0,0,0,0};
+                if(level<b) {
+                    const double d=level-a,k=A/((b-a)*(c-a));
+                    return std::array<double,4>{k*d*d,k*d*d*d/3,2*k*d,2*k};
+                }
+                const double ra=(level-a)/(c-a),rb=(level-b)/(c-b),wet=A*(rb+ra*(1-rb));
+                const double V=A*(rb*(2*level-a-b)+ra*(1-rb)*(level-a))/3;
+                const double k=A/((c-a)*(c-b));
+                return std::array<double,4>{wet,V,2*k*(c-level),-2*k};
+            };
+            for(size_t j=0;j<z.size();++j) {
+                double A=0,V=0,dA=0,d2A=0;
+                const double mid=j+1<z.size() ? (z[j]+z[j+1])*.5 : z[j]+1;
+                for(const auto& t:sorted) {
+                    const auto at=measure(t,z[j]),inside=measure(t,mid);
+                    A+=at[0];V+=at[1];dA+=inside[2];d2A+=inside[3];
+                }
+                volume.push_back(V);area0.push_back(A);area1.push_back(dA-d2A*(mid-z[j]));area2.push_back(d2A*.5);
+            }
+            full_volume=capacity(spill);return;
+        }
         if(z.empty() || !(cell>0 && width>0) || !std::isfinite(cell+spill+width))
             throw std::invalid_argument("lake storage: invalid mapped geometry");
         std::sort(z.begin(),z.end());
@@ -23,6 +60,10 @@ struct Hypsometry {
     // Same piecewise-linear area model as the annual lake contract.
     double area(double h) const {
         if(h<=z.front()) return 0;
+        if(triangles) {
+            const size_t j=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;
+            const double d=h-z[j];return std::clamp(area0[j]+area1[j]*d+area2[j]*d*d,0.0,full_area);
+        }
         if(h>=spill) return full_area;
         const size_t k=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;
         const double f=(h-z[k])/(z[k+1]-z[k]);
@@ -30,12 +71,19 @@ struct Hypsometry {
     }
     double capacity(double h) const {
         if(h<=z.front()) return 0;
+        if(triangles) {
+            const size_t j=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;
+            const double d=h-z[j];return std::max(0.0,volume[j]+area0[j]*d+.5*area1[j]*d*d+area2[j]*d*d*d/3);
+        }
         if(h>=spill) return full_volume+full_area*(h-spill);
         const size_t k=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;
         const double dh=h-z[k],slope=cell/(z[k+1]-z[k]);
         return volume[k]+k*cell*dh+.5*slope*dh*dh;
     }
 };
+}
+LakeGeometryState lake_geometry_state(const LakeStorageGeometry& geometry,double level) {
+    const Hypsometry h(geometry);return {h.area(level),h.capacity(level),h.full_area,h.z.front()};
 }
 LakeStorageNetwork lake_storage_network(const std::vector<LakeStorageGeometry>& geometry,
     const std::vector<LakeStorageForcing>& forcing,const std::vector<double>& initial,double day_seconds) {
@@ -104,8 +152,13 @@ LakeStorageNetwork lake_storage_network(const std::vector<LakeStorageGeometry>& 
                 const double mid=(low+high)*.5;
                 if(residual(mid)>0) high=mid; else low=mid;
             }
-            const double h=(low+high)*.5,v=c.capacity(h),a=c.area(h);
-            const double evap=f.pet_m[day]*a/substeps,seep=f.seep_m[day]*a/substeps,qout=spill(h);
+            double h=(low+high)*.5,v=c.capacity(h),a=c.area(h);
+            double evap=f.pet_m[day]*a/substeps,seep=f.seep_m[day]*a/substeps;
+            const double qout=spill(h),available=std::max(0.0,storage[k]+incoming+rain+land-v-qout);
+            // Flat bed terraces have a wet-area jump. Resolve drying by
+            // limiting actual losses to available water, never adding a deficit.
+            if(evap+seep>available && evap+seep>0) {const double factor=available/(evap+seep);evap*=factor;seep*=factor;}
+            if(v<1e-10 && h<c.z.front()+1e-9) {v=0;h=c.z.front();a=0;}
             stage[k]=h;area[k]=a;day_out[k]+=qout;day_seep[k]+=seep;
             r.max_stage_excess_m=std::max(r.max_stage_excess_m,h-c.spill);
             r.inflow_m3+=incoming+land; r.precipitation_m3+=rain;

@@ -1,8 +1,11 @@
 #pragma once
 #include "skyisle/island/channel_evolution.hpp"
+#include "skyisle/grid.hpp"
 #include <limits>
 namespace skyisle::island {
 struct Group;
+double sample_source_grid(const GridD& field,const Grid<int16_t>& island_id,
+    double row,double col,int island,bool triangulated=false,bool quantize=false);
 struct ShapeSection {
     double station=0,flow=0;
     std::vector<double> x,bed;
