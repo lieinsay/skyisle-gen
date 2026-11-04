@@ -10,6 +10,7 @@
 #include "skyisle/island/coast.hpp"
 #include "skyisle/island/lakes.hpp"
 #include "skyisle/island/channel_evolution.hpp"
+#include "skyisle/island/lake_storage.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
 #include "skyisle/island/river.hpp"
@@ -894,6 +895,35 @@ int main() try {
         const auto wave=island::channel_flow(lake,1e-9,initial,1,1e-9);
         CHECK(std::fabs(wave.depth[250]-4.0/9)<.05);
         CHECK(std::fabs(wave.residual_m3)<1e-7);
+    }
+    {
+        island::LakeStorageGeometry lake{{0},100,1,1,-1};
+        island::LakeStorageForcing f;
+        f.inflow_m3.assign(20,100);f.rain_m.assign(20,0);f.pet_m.assign(20,0);
+        f.land_runoff_m.assign(20,0);f.seep_m.assign(20,0);
+        const auto filled=island::lake_storage_network({lake},{f},{0},86400);
+        CHECK(std::fabs(filled.residual_m3)<1e-8);
+        const double head=std::pow(100/(86400*std::sqrt(9.81)*std::pow(2.0/3,1.5)),2.0/3);
+        CHECK(std::fabs(filled.lakes[0].level_z.back()-(1+head))<1e-8);
+        CHECK(filled.lakes[0].volume_m3.front()>0 && filled.lakes[0].outlet_m3>0);
+        auto second=lake;lake.down=1;
+        auto dry=f;std::fill(dry.inflow_m3.begin(),dry.inflow_m3.end(),0);
+        const auto chain=island::lake_storage_network({lake,second},{f,dry},{0,0},86400);
+        CHECK(std::fabs(chain.residual_m3)<1e-8);
+        CHECK(std::fabs(chain.lakes[0].outlet_m3-chain.lakes[1].inflow_m3)<1e-8);
+        lake.down=-1;
+        std::fill(dry.seep_m.begin(),dry.seep_m.end(),.1);
+        const auto drained=island::lake_storage_network({lake},{dry},{50},86400);
+        CHECK(std::fabs(drained.residual_m3)<1e-8);
+        CHECK(drained.lakes[0].final_m3<1 && drained.lakes[0].final_m3>=0);
+        std::fill(dry.rain_m.begin(),dry.rain_m.end(),.05);
+        std::fill(dry.land_runoff_m.begin(),dry.land_runoff_m.end(),.01);
+        const auto storm=island::lake_storage_network({lake},{dry},{0},86400);
+        CHECK(std::fabs(storm.residual_m3)<1e-8 && storm.lakes[0].final_m3>0);
+        bool cycle=false;lake.down=1;second.down=0;
+        try {island::lake_storage_network({lake,second},{f,f},{0,0},86400);}
+        catch(const std::invalid_argument&) {cycle=true;}
+        CHECK(cycle);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

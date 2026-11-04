@@ -187,3 +187,11 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 可选 `joints` 必须显式包含块体 `length/width/height/protrusion`、`sidewall_shear_pa/friction_deg`、`available_depth/clearance_seconds` 和 `downstream_free/export_verified`。没有该记录时返回 `missing_joints`，不从层厚补猜。力学阈值超限但缺清除或外排契约时停止。`channel_rock_source` 从源层序查询当前床底岩性、下一层界和岸坡是否跨层，不提供节理。
 
 新增固体台账 `abrasion_m3`、`plucked_m3`、`bank_eroded_m3`、`fines_export_m3`；`bank_eroded_bulk_m3` 另记含孔隙的岸坡几何体积。块石只有在显式外排边界成立时移除，外排块石量等于 `plucked_m3`，不混入 `export_m3`（床沙）。完整边界、材料假设及重现入口见 [岩床过程试验](CHANNEL-ROCK-20261104.md)。
+
+## 六、季节湖容与蓄排接口（版本16，样板开发中）
+
+`lake_storage.hpp` 提供小时子步的连通湖链蓄排；`lake_storage_network` 的输入为每个盆地的 `floor_z`、单格面积 `cell_m2`、溢口 `spill_z`、控制口宽 `outlet_width_m` 与下游盆地编号 `down`。逐日强迫显式给 `inflow_m3/rain_m/pet_m/land_runoff_m/seep_m`，另给初始储量和每日秒数。不凭空加初始水，不断开输入中的溢流环（有环报错），上游接受的出流只转交一次。
+
+库容采用与年均接口相同的分段线性面积积分。小时内按步初湿面积分配降水和露岸径流，蒸发/渗漏和临界能量得到的宽顶自由出流隐式联解，保证非负储量。输出每日水位、面积、体积、溢流、渗漏及完整收支。超出映射溢口的暂态储量暂用满库面积外推，`max_stage_excess_m` 必须用于核对该近似的适用范围，不能当作已生成盆地外的新岸线。渗漏强迫须由样板材料/地下水条件另行提供，不默认宣称不漏。
+
+原生 Python 捕获额外提供 float64 `pet_mm` 和开启地表窗口时的 `storage_basins`（当前接受盆地的库容来源、格号、上下游及直接年径流）。它们用于样板输入溯源；尚未把该接口宣称为完整岛级季节水系，也尚未接入正式游戏包。

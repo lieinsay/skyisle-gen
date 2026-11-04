@@ -10,6 +10,8 @@
 #include "bind_util.hpp"
 #include "skyisle/island/build.hpp"
 #include "skyisle/island/channel_evolution.hpp"
+#include "skyisle/island/lake_storage.hpp"
+#include "skyisle/island/lakes.hpp"
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/generate.hpp"
 #include "skyisle/island/landforms.hpp"
@@ -402,6 +404,23 @@ nb::dict hydro_dict(Group& g) {
     d["slope_deg"] = f32_np(g.slope);
     d["rain_mm"] = f32_np(g.rain);
     d["runoff_mm"] = f32_np(g.runoff);
+    d["pet_mm"] = grid_np(GridD(g.pet));
+    if(g.annual_lakes) {
+        nb::list basins;
+        for(const auto& l:g.annual_lakes->lakes) {
+            nb::dict b;
+            b["id"]=l.id;b["island"]=l.island;b["down"]=l.down;b["cells"]=l.cells;
+            b["spill_z"]=l.spill_z;b["bottom_z"]=l.bottom_z;
+            b["level_z"]=l.level_z;b["volume_m3"]=l.volume_m3;
+            b["area_m2"]=l.area_m2;b["catchment_km2"]=l.catchment_km2;
+            b["q_catch_m3_y"]=l.q_catch;b["q_up_m3_y"]=l.q_up;
+            b["q_out_m3_y"]=l.q_out;b["channel_cells"]=l.channel_cells;
+            std::vector<double> floor;
+            for(int32_t q:l.cells) floor.push_back(g.height.v[q]);
+            b["floor_z"]=floor;basins.append(b);
+        }
+        d["storage_basins"]=basins;
+    }
     d["runoff_ratio"] = g.runoff_ratio;
     if (g.annual_lakes) d["lake_runoff_adjustment_m3_yr"] = g.lake_runoff_adjustment_m3_yr;
     if (!g.lith.v.empty() && !g.strat_top.v.empty()) d["lith"] = grid_np(Grid<uint8_t>(g.lith));
@@ -720,6 +739,39 @@ const Config& cfg_of(nb::handle h, Config& tmp) {
 }
 
 void bind_island(nb::module_& m) {
+    m.def("lake_storage_network", [](nb::list basins,nb::list weather,
+                                     const std::vector<double>& initial,double day_seconds) {
+        std::vector<LakeStorageGeometry> geometry;
+        std::vector<LakeStorageForcing> forcing;
+        for(auto item:basins) {
+            const auto d=nb::cast<nb::dict>(item);
+            geometry.push_back({nb::cast<std::vector<double>>(d["floor_z"]),dget(d,"cell_m2"),
+                dget(d,"spill_z"),dget(d,"outlet_width_m"),nb::cast<int>(d["down"])});
+        }
+        for(auto item:weather) {
+            const auto d=nb::cast<nb::dict>(item);
+            forcing.push_back({nb::cast<std::vector<double>>(d["inflow_m3"]),
+                nb::cast<std::vector<double>>(d["rain_m"]),nb::cast<std::vector<double>>(d["pet_m"]),
+                nb::cast<std::vector<double>>(d["land_runoff_m"]),nb::cast<std::vector<double>>(d["seep_m"])});
+        }
+        LakeStorageNetwork r;
+        {nb::gil_scoped_release release;r=lake_storage_network(geometry,forcing,initial,day_seconds);}
+        nb::dict out;nb::list lakes;
+        for(const auto& l:r.lakes) {
+            nb::dict d;
+            d["level_z"]=l.level_z;d["volume_m3"]=l.volume_m3;d["area_m2"]=l.area_m2;
+            d["outflow_m3"]=l.outflow_m3;d["seepage_m3"]=l.seepage_m3;
+            d["initial_m3"]=l.initial_m3;d["final_m3"]=l.final_m3;d["inflow_m3"]=l.inflow_m3;
+            d["precipitation_m3"]=l.precipitation_m3;d["evaporation_m3"]=l.evaporation_m3;
+            d["seep_m3"]=l.seep_m3;d["outlet_m3"]=l.outlet_m3;d["residual_m3"]=l.residual_m3;
+            d["max_stage_excess_m"]=l.max_stage_excess_m;lakes.append(d);
+        }
+        out["lakes"]=lakes;out["external_inflow_m3"]=r.external_inflow_m3;
+        out["precipitation_m3"]=r.precipitation_m3;out["evaporation_m3"]=r.evaporation_m3;
+        out["seep_m3"]=r.seep_m3;out["external_outlet_m3"]=r.external_outlet_m3;
+        out["stored_change_m3"]=r.stored_change_m3;out["residual_m3"]=r.residual_m3;
+        return out;
+    });
     m.def("next_rock_boundary", [](double h,double top,double skeleton,nb::dict d) {
         return next_rock_boundary(h,top,skeleton,channel_layers(d));
     });
