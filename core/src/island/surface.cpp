@@ -706,9 +706,11 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
     out.h = GridD(H, W, NaN);
     out.loose = GridD(H, W, 0.0);
     out.slide = std::move(slide_dep);
+    out.bed_flux = GridD(H, W, 0.0);
     for (size_t k = 0; k < N; ++k)
         if (mk.v[k]) {
             out.h.v[k] = R.v[k] + S.v[k];
+            out.bed_flux.v[k] = qo[k];
             out.loose.v[k] = S.v[k];
             out.slide.v[k] = std::min(out.slide.v[k], S.v[k]);   // 堆下之后被河冲走的不算（崩积在上层，先冲它）
             L.store1 += S.v[k] * Ac / ip;

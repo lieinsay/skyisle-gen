@@ -9,6 +9,7 @@
 
 #include "bind_util.hpp"
 #include "skyisle/island/build.hpp"
+#include "skyisle/island/channel_evolution.hpp"
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/generate.hpp"
 #include "skyisle/island/landforms.hpp"
@@ -27,6 +28,15 @@ namespace {
 
 using ArrAny = nb::ndarray<const double, nb::c_contig, nb::device::cpu>;
 using ArrAnyI = nb::ndarray<const int32_t, nb::c_contig, nb::device::cpu>;
+
+std::vector<ChannelSection> channel_sections(const std::vector<std::vector<double>>& rows) {
+    std::vector<ChannelSection> sections;
+    for (const auto& r : rows) {
+        if (r.size() != 8) throw std::invalid_argument("channel: need eight source fields per section");
+        sections.push_back({r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]});
+    }
+    return sections;
+}
 
 double dget(const nb::dict& d, const char* k) { return nb::cast<double>(d[k]); }
 std::vector<double> vget(const nb::dict& d, const char* k) {
@@ -334,6 +344,7 @@ nb::dict hydro_dict(Group& g) {
     d["d_ch_m"] = f32_np(g.depth_m);        // 逐点、按真实平岸流量的宽深在 rivers.json 的 segments（w_bf_m / d_bf_m），年均水面宽是 w_mean_m
     d["cut_m"] = f32_np(g.cut_m);
     if (!g.loose.v.empty()) d["loose_m"] = f32_np(g.loose);   // 近期地表过程窗口之后的松散层厚（surface.hpp）
+    if (!g.surface_bed_flux.v.empty()) d["surface_bed_flux_m3_y"] = grid_np(GridD(g.surface_bed_flux));
     if (!g.slide_dep.v.empty()) d["slide_m"] = f32_np(g.slide_dep);   // 其中崩塌堆积的厚度
     if (!g.karst.v.empty()) d["karst"] = grid_np(Grid<uint8_t>(g.karst));   // 岩溶：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     if (!g.karst_out.v.empty()) d["karst_out"] = grid_np(GridD(g.karst_out));   // 岩溶：崖壁出泉离岛的年径流（mm·km²）
@@ -666,6 +677,45 @@ const Config& cfg_of(nb::handle h, Config& tmp) {
 void bind_island(nb::module_& m) {
     nb::class_<PlanetView>(m, "Planet", "行星层的网格与全体群（make_planet 转好，按 run 缓存）");
     nb::class_<Config>(m, "Config", "展平的配置：[island] 段或行星层的 shared / skeleton / s01–s04（make_config 转好）");
+    m.def("channel_flow", [](const std::vector<std::vector<double>>& rows, double n,
+                             const std::vector<double>& initial, double seconds, double tolerance) {
+        ChannelFlow r;
+        const auto s=channel_sections(rows);
+        { nb::gil_scoped_release release; r=channel_flow(s,n,initial,seconds,tolerance); }
+        nb::dict out;
+        out["depth"]=r.depth; out["discharge"]=r.discharge;
+        out["status"]=r.status; out["steps"]=r.steps; out["elapsed_seconds"]=r.elapsed_seconds;
+        out["residual_m3"]=r.residual_m3; out["storage_change_m3"]=r.storage_change_m3;
+        out["inflow_m3"]=r.inflow_m3; out["outflow_m3"]=r.outflow_m3;
+        out["lateral_m3"]=r.lateral_m3; out["max_stage_rate"]=r.max_stage_rate;
+        return out;
+    });
+    m.def("channel_profile", [](const std::vector<std::vector<double>>& rows, double n) {
+        const auto s = channel_sections(rows);
+        ChannelProfile p;
+        { nb::gil_scoped_release release; p = channel_profile(s, n); }
+        nb::dict out;
+        out["first"] = p.first; out["depth"] = p.depth;
+        out["area"] = p.area; out["friction"] = p.friction;
+        return out;
+    });
+    m.def("evolve_channel", [](const std::vector<std::vector<double>>& rows, double n, double porosity,
+                                double supply, double seconds, double max_step) {
+        const auto s = channel_sections(rows);
+        ChannelEvolution r;
+        { nb::gil_scoped_release release; r = evolve_channel(s, n, porosity, supply, seconds, max_step); }
+        nb::dict out;
+        std::vector<double> bed;
+        std::vector<double> width;
+        for (const auto& section : r.sections) bed.push_back(section.bed);
+        for (const auto& section : r.sections) width.push_back(section.width);
+        out["bed"] = bed; out["status"] = r.status;
+        out["width"] = width;
+        out["elapsed_seconds"] = r.elapsed_seconds; out["steps"] = r.steps;
+        out["supply_m3"] = r.supply_m3; out["export_m3"] = r.export_m3;
+        out["stored_change_m3"] = r.stored_change_m3; out["residual_m3"] = r.residual_m3;
+        return out;
+    });
     m.def("make_planet", [](nb::dict planet) { return planet_from(planet); });
     m.def("make_config", [](nb::dict cfg) { return cfg_from(cfg); });
 

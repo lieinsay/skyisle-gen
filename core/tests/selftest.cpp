@@ -9,6 +9,7 @@
 #include "skyisle/grid.hpp"
 #include "skyisle/island/coast.hpp"
 #include "skyisle/island/lakes.hpp"
+#include "skyisle/island/channel_evolution.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
 #include "skyisle/island/river.hpp"
@@ -774,6 +775,65 @@ int main() try {
         const auto dry = island::route_annual_water(h, land, runoff, rain, pet, 1e4, 1e-3, recv, underground, order);
         CHECK(std::all_of(dry.basins.lakes.begin(), dry.basins.lakes.end(),
                           [](const island::LakeRec& lake) { return lake.status == island::LAKE_DRY; }));
+    }
+    {
+        std::vector<island::ChannelSection> s;
+        for (int k = 0; k < 12; ++k) {
+            const double z = 10 - .02 * k;
+            s.push_back({20.0*k, z, z-.2, 5, z+1, 2, 5, .005});
+        }
+        const auto flow = island::channel_profile(s, .035);
+        CHECK(flow.first == 0);
+        const auto r = island::evolve_channel(s, .035, .35, .001, 1000, 50);
+        CHECK(r.status == "complete" && std::fabs(r.elapsed_seconds-1000) < 1e-8);
+        CHECK(std::fabs(r.residual_m3) < 1e-8);
+        for (const auto& x : r.sections) CHECK(x.bed >= x.rock - 1e-12);
+        const auto filled = island::evolve_channel(s, .035, .35, 100, 1000, 50);
+        CHECK(filled.status == "bank_deposition_requires_lateral_geometry"
+              || filled.status == "unsupported_flow_transition");
+        CHECK(filled.elapsed_seconds < 1000);
+        CHECK(std::fabs(filled.residual_m3) < 1e-7);
+        for (const auto& x : filled.sections) CHECK(x.bed <= x.bank_top);
+        for (auto& x : s) x.rock = x.bed;
+        const auto rock = island::evolve_channel(s, .035, .35, 0, 1000, 50);
+        CHECK(rock.status == "complete" && rock.export_m3 == 0);
+        for (size_t k = 0; k < s.size(); ++k) CHECK(rock.sections[k].bed == s[k].bed);
+        auto bad = s;
+        bad[2].station = bad[1].station;
+        bool rejected = false;
+        try { island::channel_profile(bad,.035); } catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
+        std::vector<island::ChannelSection> lake;
+        std::vector<double> initial;
+        for (int k=0;k<12;++k) {
+            const double bed=2+.1*std::sin(k);
+            lake.push_back({2.0*k,bed,bed,5+.05*k,10,.4,0,.005});
+            initial.push_back(5-bed);
+        }
+        const auto resting=island::channel_flow(lake,.035,initial,1000,1e-8,initial.back());
+        CHECK(resting.status=="steady");
+        for(size_t k=0;k<initial.size();++k) CHECK(std::fabs(resting.depth[k]-initial[k])<1e-9);
+        CHECK(std::fabs(resting.residual_m3)<1e-8);
+        const double area=5, radius=5.0/7, uniform_q=area*std::pow(radius,2.0/3)*std::sqrt(.001)/.035;
+        lake.clear(); initial.assign(12,1);
+        for(int k=0;k<12;++k) {
+            const double bed=10-.002*k;
+            lake.push_back({2.0*k,bed,bed,5,bed+2,0,uniform_q,.005});
+        }
+        const auto uniform=island::channel_flow(lake,.035,initial,10000,1e-7,1);
+        CHECK(uniform.status=="steady");
+        CHECK(std::fabs(uniform.residual_m3)<1e-6);
+        for(double d:uniform.depth) CHECK(std::fabs(d-1)<.01);
+        // Short dry-bed dam-break check. At the former dam location the
+        // frictionless Ritter solution has depth 4/9 of the initial depth.
+        lake.clear(); initial.clear();
+        for(int k=0;k<=500;++k) {
+            lake.push_back({.2*k,0,0,1,2,0,0,.005});
+            initial.push_back(k<250 ? 1.0 : 1e-6);
+        }
+        const auto wave=island::channel_flow(lake,1e-9,initial,1,1e-9);
+        CHECK(std::fabs(wave.depth[250]-4.0/9)<.05);
+        CHECK(std::fabs(wave.residual_m3)<1e-7);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

@@ -36,6 +36,7 @@ struct IslandHydro {
     Grid<uint8_t> karst;      // 岩溶（窗口开着且 surface.karst）：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     GridD kout;               // 岩溶：走到岛缘还在石灰岩里、从这一格下面的崖壁出泉离岛的年径流（mm·km²，同 Racc；地表是干的）
     SurfaceLedger surf;
+    GridD bed_flux;
     LakeSet annual_lakes;
     double lake_runoff_adjustment = 0;
     std::vector<int64_t> recv;
@@ -392,6 +393,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
             for (size_t q = 0; q < n; ++q)
                 if (mk.v[q]) hh.v[q] = so.h.v[q];
             R.loose = std::move(so.loose);
+            R.bed_flux = std::move(so.bed_flux);
             R.slide = std::move(so.slide);
             R.surf = so.led;
         }
@@ -591,6 +593,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     g.confine = Grid<uint8_t>(H, W, 0);
     g.chan_slope = GridD(H, W, NaN);
     g.loose = surf_on ? GridD(H, W, NaN) : GridD();
+    g.surface_bed_flux = surf_on ? GridD(H, W, 0.0) : GridD();
     g.slide_dep = surf_on ? GridD(H, W, 0.0) : GridD();
     g.karst = surf_on && c.get("surface.karst", 0.0) != 0.0 ? Grid<uint8_t>(H, W, 0) : Grid<uint8_t>();
     g.karst_out = surf_on ? GridD(H, W, 0.0) : GridD();
@@ -631,6 +634,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 g.cut_m(gi, gj) = R.cut.v[q];
                 g.height(gi, gj) = R.h_final.v[q];
                 if (!R.loose.v.empty()) g.loose(gi, gj) = std::max(0.0, R.loose.v[q] - R.cut.v[q]);   // 河槽切掉的先切松散层
+                if (!R.bed_flux.v.empty()) g.surface_bed_flux(gi, gj) = R.bed_flux.v[q];
                 if (!R.slide.v.empty()) g.slide_dep(gi, gj) = std::min(R.slide.v[q], g.loose(gi, gj));
                 if (!g.karst.v.empty() && !R.karst.v.empty()) g.karst(gi, gj) = R.karst.v[q];
                 if (!g.karst_out.v.empty() && !R.kout.v.empty()) g.karst_out(gi, gj) = R.kout.v[q];

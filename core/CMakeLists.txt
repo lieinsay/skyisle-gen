@@ -30,6 +30,7 @@ add_library(skyisle_core STATIC
   src/island/coast.cpp
   src/island/groundwater.cpp
   src/island/river.cpp
+  src/island/channel_evolution.cpp
   src/island/rivernet.cpp
   src/island/hydro.cpp
   src/island/lakes.cpp
