@@ -1,0 +1,48 @@
+from pathlib import Path
+import sys
+import numpy as np
+import pytest
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+core=pytest.importorskip('skyisle_gen._core')
+
+
+def config():
+    return core.make_config(dict(num={'rivers.bands':2,'rivers.snow_t_c':.5,
+        'rivers.melt_t_c':0.,'rivers.ddf_mm':3.,'rivers.quick_min_days':.5,
+        'hydro.reach_manning_n':.035,'surface.slide_cohesion_kpa':15.,
+        'surface.slide_friction_deg':38.,'surface.rho_rock':2700.},
+        vec={'water.recession_days':[60.,15.,30.,15.,30.]}))
+
+
+def source_fields():
+    shape=(1,4)
+    return dict(height=np.array([[0.,.2,1.,-.1]]),rain_mm=np.full(shape,1000.),
+        runoff_mm=np.full(shape,400.),pet_mm=np.full(shape,500.),bfi=np.full(shape,.3),
+        w_ch_m=np.ones(shape),island_id=np.zeros(shape,dtype=np.int16),
+        lith=np.full(shape,2,dtype=np.uint8),recv_i=np.array([[0,0,0,-1]],dtype=np.int32),
+        recv_j=np.array([[1,2,3,-1]],dtype=np.int32))
+
+
+def test_source_grid_routes_lake_outflow_and_keeps_a_surface_budget():
+    f=source_fields()
+    basins=[dict(id=0,cells=[0,1],spill_z=1.,volume_m3=130.,q_catch_m3_y=1.,q_up_m3_y=0.)]
+    weather=dict(rain_mm=[10.]*20,temp_c=[10.]*20,reference_temp_c=[10.]*336,
+        climate_rain_mm=1000.,reference_height_m=1.,lapse_c_km=6.5,day_seconds=86400.,res_m=10.)
+    r=core.watershed_season(f,basins,weather,config(),[3],[.001],0.)
+    assert len(r['lakes'])==1
+    assert np.allclose(r['surface_exit_m3'],r['station_flow_m3s'][0]*86400.,atol=1e-8)
+    assert r['flow_receivers'].shape==f['height'].shape
+    assert abs(r['residual_m3'])<1e-8
+
+
+def test_source_profile_refines_existing_erosion_without_new_rock_volume():
+    f=source_fields()
+    f.update(surface_ground_m=np.full((1,4),100.),surface_fluvial_cut_m=np.ones((1,4)),
+        surface_loose_m=np.full((1,4),.1),skel_top=np.zeros((1,4)),flowacc_km2=np.ones((1,4)))
+    r=core.channel_shapes_from_source(f,[1],np.array([[1.,10.,20.]]),[.002],config(),
+        dict(res_m=10.,x0_km=0.,y0_km=0.),64,61)
+    assert r['status']==['complete']
+    assert r['bed'].shape==(1,61)
+    assert max(abs(r['errors'][0,:2]))<1e-7
+    assert np.all(r['bed']>=r['rock'])
+    assert r['position'][0,0]==pytest.approx(15.)

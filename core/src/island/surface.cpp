@@ -99,6 +99,7 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
     const double ip = 1.0 / (1.0 - P.phi);
     const bool strat = in.rec && in.rec->on && in.top && in.skel && !in.top->v.empty();
     SurfaceOut out;
+    if(c.get("watershed.enabled",0.0)!=0) out.fluvial_cut=GridD(H,W,0.0);
     SurfaceLedger& L = out.led;
     L.on = true;
     L.window_yr = P.window;
@@ -448,7 +449,10 @@ SurfaceOut surface_window(Rng& rng, const SurfaceIn& in, const Config& c) {
         }
         for (size_t k = 0; k < N; ++k) {
             if (!mk.v[k]) continue;
-            if (!lake[k]) L.rock_fluvial += (R.v[k] - Rn[k]) * Ac;
+            if (!lake[k]) {
+                L.rock_fluvial += (R.v[k] - Rn[k]) * Ac;
+                if(!out.fluvial_cut.v.empty()) out.fluvial_cut.v[k]+=R.v[k]-Rn[k];
+            }
             if (dst[k] == -2) L.bed_out += qo[k] * dt;
             R.v[k] = Rn[k];
             S.v[k] = Sn[k];

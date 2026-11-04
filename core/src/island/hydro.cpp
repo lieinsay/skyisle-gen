@@ -37,6 +37,7 @@ struct IslandHydro {
     GridD kout;               // 岩溶：走到岛缘还在石灰岩里、从这一格下面的崖壁出泉离岛的年径流（mm·km²，同 Racc；地表是干的）
     SurfaceLedger surf;
     GridD bed_flux;
+    GridD fluvial_cut,surface_ground;
     LakeSet annual_lakes;
     double lake_runoff_adjustment = 0;
     std::vector<int64_t> recv;
@@ -394,6 +395,8 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 if (mk.v[q]) hh.v[q] = so.h.v[q];
             R.loose = std::move(so.loose);
             R.bed_flux = std::move(so.bed_flux);
+            R.fluvial_cut=std::move(so.fluvial_cut);
+            if(c.get("watershed.enabled",0.0)!=0) R.surface_ground=GridD(so.h);
             R.slide = std::move(so.slide);
             R.surf = so.led;
         }
@@ -497,6 +500,15 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 if (sinks[q]) R.karst.v[q] = 1;
                 const int id = water.basin_at[q];
                 R.lake.v[q] = id >= 0 && water.basins.lakes[id].level_z > hh.v[q];
+                if(R.lake.v[q] && c.get("watershed.enabled",0.0)!=0) {
+                    const auto& basin=water.basins.lakes[id];
+                    const double incoming=basin.q_catch+basin.q_up+basin.q_shore+basin.p_lake;
+                    // Fast, nearly filled depressions belong to the flowing
+                    // reach. Their geometry is retained; only the solver owner
+                    // changes. One hour matches the seasonal storage substep.
+                    if(incoming>0 && basin.volume_m3*year_s/incoming<3600)
+                        R.lake.v[q]=0;
+                }
                 if (R.lake.v[q]) R.pit.v[q] = 0.0;
             }
             for (int64_t spring : underground)
@@ -594,6 +606,9 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     g.chan_slope = GridD(H, W, NaN);
     g.loose = surf_on ? GridD(H, W, NaN) : GridD();
     g.surface_bed_flux = surf_on ? GridD(H, W, 0.0) : GridD();
+    if(c.get("watershed.enabled",0.0)!=0) {
+        g.surface_fluvial_cut=GridD(H,W,0);g.surface_ground=GridD(H,W,NaN);g.surface_loose=GridD(H,W,0);
+    }
     g.slide_dep = surf_on ? GridD(H, W, 0.0) : GridD();
     g.karst = surf_on && c.get("surface.karst", 0.0) != 0.0 ? Grid<uint8_t>(H, W, 0) : Grid<uint8_t>();
     g.karst_out = surf_on ? GridD(H, W, 0.0) : GridD();
@@ -635,6 +650,10 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
                 g.height(gi, gj) = R.h_final.v[q];
                 if (!R.loose.v.empty()) g.loose(gi, gj) = std::max(0.0, R.loose.v[q] - R.cut.v[q]);   // 河槽切掉的先切松散层
                 if (!R.bed_flux.v.empty()) g.surface_bed_flux(gi, gj) = R.bed_flux.v[q];
+                if(!R.fluvial_cut.v.empty()) {
+                    g.surface_fluvial_cut(gi,gj)=R.fluvial_cut.v[q];
+                    g.surface_ground(gi,gj)=R.surface_ground.v[q];g.surface_loose(gi,gj)=R.loose.v[q];
+                }
                 if (!R.slide.v.empty()) g.slide_dep(gi, gj) = std::min(R.slide.v[q], g.loose(gi, gj));
                 if (!g.karst.v.empty() && !R.karst.v.empty()) g.karst(gi, gj) = R.karst.v[q];
                 if (!g.karst_out.v.empty() && !R.kout.v.empty()) g.karst_out(gi, gj) = R.kout.v[q];
@@ -702,6 +721,7 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
         for (size_t k = 0; k < N; ++k)
             if (g.island_id.v[k] == 0) {
                 g.height.v[k] += g.dz;
+                if(!g.surface_ground.v.empty()) g.surface_ground.v[k]+=g.dz;
                 g.filled.v[k] += g.dz;
                 if (!std::isnan(g.bed_m.v[k])) g.bed_m.v[k] += g.dz;
                 if (st) {

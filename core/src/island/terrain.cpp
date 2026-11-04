@@ -1,5 +1,6 @@
 // 5.2 岛内地形（terrain.py 同式）。
 #include "skyisle/island/terrain.hpp"
+#include "skyisle/island/structural_basins.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -664,7 +665,7 @@ Sculpt sculpt_island(Rng& rng, const Shape& s, double age, double area_km2, doub
         if (s.mask.v[k]) out.h.v[k] = rim2 + R2 * u.v[k];
     // 近期地表过程窗口（Zhouzhu 复核稿 8.4）：旧侵蚀只下切不沉积，留下的浅坑（≤ pit_keep_m，经拟合放缩）不是盆地；
     // 按长期淤积填平，填入量记作窗口的初始松散层。之后的地貌（冰斗等）挖出的洼地不在这里
-    if (c.get("surface.enabled", 0.0) != 0.0) {
+    if (c.get("surface.enabled", 0.0) != 0.0 && c.get("watershed.enabled",0.0)==0) {
         const GridD pf = priority_fill(out.h, s.mask, 0.0);
         out.loose0 = GridD(n, n, NaN);
         for (size_t k = 0; k < N; ++k)
@@ -688,6 +689,14 @@ Sculpt sculpt_island(Rng& rng, const Shape& s, double age, double area_km2, doub
         out.dome = std::move(sf.dome);
         out.strat = sf.rec;
         out.strat.scale = a;
+    }
+    if(c.get("watershed.enabled",0.0)!=0) {
+        if(!strat || c.get("surface.enabled",0.0)==0)
+            throw std::invalid_argument("watershed: requires layers and finite surface evolution");
+        out.loose0=GridD(n,n,0.0);
+        if(c.get("watershed.extension_prior",1.0)!=0)
+            out.lf.push_back(distributed_extension(out,s,env->rng,Reff*1000,R2,
+                                                   c.get("surface.slide_friction_deg")));
     }
     if (has_fold) out.lf.push_back(std::move(fold_rec));
     if (tilt_dh > 0.0) {

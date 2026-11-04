@@ -357,6 +357,7 @@ struct Group {
     // 近期地表过程窗口（surface.hpp；没开时都空）：窗口前 / 后的松散层厚（m，虚空 NaN / 0）
     GridD loose0, loose, slide_dep;
     GridD surface_bed_flux; // 最后地表演化接受步的床沙通量，岩石当量 m³/年
+    GridD surface_fluvial_cut,surface_ground,surface_loose; // 样板：真实窗口预算/成槽前地面与松散层
     Grid<uint8_t> karst;      // 岩溶（窗口开着且 surface.karst）：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     GridD karst_out;          // 岩溶：从这一格下面的崖壁出泉离岛的年径流（mm·km²，同 runoff_acc；落水格的 runoff_acc 是 0）
     // B3 地貌：记录；崖层 rockwall_m（该格所在岩壁的落差，0 = 不是岩壁）与朝向 rockwall_dir（0–15，×22.5°、0 = 朝北、顺时针；255 = 无）

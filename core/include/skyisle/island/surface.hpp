@@ -39,6 +39,7 @@ struct SurfaceOut {
     GridD loose;   // 窗口后的松散层厚（m）
     GridD slide;   // 其中崩塌堆积的厚度（m）
     GridD bed_flux; // 最后接受步的床沙通量，岩石当量 m³/年，坡面更新前
+    GridD fluvial_cut; // 样板：同一窗口累计河流基岩剥蚀厚度，供亚格断面体积闭合
     SurfaceLedger led;
 };
 

@@ -306,6 +306,9 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
         g["slide_m"] = R["slide_m"]
     if "surface_bed_flux_m3_y" in R:
         g["surface_bed_flux_m3_y"] = R["surface_bed_flux_m3_y"]
+    for key in ("surface_fluvial_cut_m", "surface_ground_m", "surface_loose_m"):
+        if key in R:
+            g[key] = R[key]
     if "pet_mm" in R:
         g["pet_mm"] = R["pet_mm"]
     if "storage_basins" in R:

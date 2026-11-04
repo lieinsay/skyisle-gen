@@ -14,6 +14,7 @@ LITH_NAMES = ["虚空", "石灰岩", "泥灰岩", "辉长岩", "蛇纹岩", "浮
 LITH_PALETTE = [(20, 24, 40), (225, 222, 205), (190, 170, 120), (60, 70, 70), (110, 150, 110), (190, 150, 230)]
 
 LANDFORM_NAMES = {
+    "distributed_extension_prior": "分散断块初态（运动学先验）",
     "fold_ridges": "平行岭谷",
     "tilted_block": "掀斜断块山",
     "tower_karst": "峰林",

@@ -184,14 +184,15 @@ Channels carve_channels(const GridD& h, const GridD& hf, const Mask& mk, const M
     for (int32_t k : order) {
         const int64_t r = recv[k];
         if (r >= 0 && seed.v[r]) {
-            if (bl[r] > bl[k] - 0.01) bl[r] = std::max(floor, bl[k] - 0.01);
+            if (c.get("watershed.enabled",0.0)==0 && bl[r] > bl[k] - 0.01)
+                bl[r] = std::max(floor, bl[k] - 0.01);
             if (center_r.v[k] && center_r.v[r]) Lkm[r] = std::max(Lkm[r], Lkm[k] + step);
         }
     }
     // 下游段不压平（C3）：到河口的河道长 L 上，河床至少高出豁口 min_grade × L（分级河流搬得动泥沙的最小比降；
     // 旧的下切到豁口以下的河段一路按每格 1 cm 压在豁口上，两三成的河道比降 ≈ 0）。抬高不超过本格地面 − 水深，之后再把单调补一遍
     const double smin = c.get("hydro.min_grade");
-    if (smin > 0.0) {
+    if (smin > 0.0 && c.get("watershed.enabled",0.0)==0) {
         std::vector<double> Ld(N, 0.0);
         for (auto it = order.rbegin(); it != order.rend(); ++it) {
             const int32_t k = *it;

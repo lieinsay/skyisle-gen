@@ -11,6 +11,9 @@
 #include "skyisle/island/lakes.hpp"
 #include "skyisle/island/channel_evolution.hpp"
 #include "skyisle/island/lake_storage.hpp"
+#include "skyisle/island/structural_basins.hpp"
+#include "skyisle/island/watershed_season.hpp"
+#include "skyisle/island/channel_shape.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
 #include "skyisle/island/river.hpp"
@@ -924,6 +927,82 @@ int main() try {
         try {island::lake_storage_network({lake,second},{f,f},{0,0},86400);}
         catch(const std::invalid_argument&) {cycle=true;}
         CHECK(cycle);
+    }
+    {
+        CHECK(island::dome_extension(10000,0)==0);
+        CHECK(island::dome_extension(10000,2000)>island::dome_extension(10000,1000));
+        island::Shape shape;shape.mask=Mask(21,21,1);
+        for(int j=0;j<21;++j) shape.xs.push_back((j-10)*.5);
+        island::Sculpt terrain;terrain.h=GridD(21,21,100);
+        terrain.top=GridD(21,21,200);terrain.skel=GridD(21,21,-100);
+        terrain.strat.on=true;terrain.strat.t_sed=500;terrain.strat.t_gab=1000;
+        Rng rng=entity_rng(42,21,"structure-test");
+        island::distributed_extension(terrain,shape,rng,6000,2000,38);
+        double mean=0;
+        for(size_t k=0;k<terrain.h.size();++k) {
+            mean+=terrain.h.v[k]-100;
+            CHECK(std::fabs(terrain.top.v[k]-terrain.h.v[k]-100)<1e-10);
+            CHECK(std::fabs(terrain.h.v[k]-terrain.skel.v[k]-200)<1e-10);
+        }
+        CHECK(std::fabs(mean)<1e-8);
+    }
+    {
+        island::Group g;g.H=1;g.W=4;g.res_km=.01;g.year_s=336*86400;
+        g.height=GridD(1,4,0);g.height.v={0,.2,1,-.1};
+        g.island_id=Grid<int16_t>(1,4,0);g.lith=Grid<uint8_t>(1,4,island::LI_MARL);
+        g.rain=GridD(1,4,1000);g.runoff=GridD(1,4,400);g.pet=GridD(1,4,500);
+        g.bfi=GridD(1,4,.3);g.width_m=GridD(1,4,1);
+        g.recv_i=GridI(1,4,0);g.recv_j=GridI(1,4,0);
+        g.recv_j.v={1,2,3,-1};g.recv_i.v.back()=-1;
+        island::LakeSet basins;island::LakeRec l;l.cells={0,1};l.spill_z=1;l.volume_m3=130;
+        l.q_catch=1;basins.lakes.push_back(l);
+        island::WatershedWeather w;
+        w.rain_mm.assign(20,10);w.temp_c.assign(20,10);w.reference_temp_c.assign(336,10);
+        w.climate_rain_mm=1000;w.reference_height_m=1;w.lapse_c_km=6.5;
+        Config cfg;cfg.num={{"rivers.bands",2},{"rivers.snow_t_c",.5},{"rivers.melt_t_c",0},
+            {"rivers.ddf_mm",3},{"rivers.quick_min_days",.5}};
+        cfg.vec["water.recession_days"]={60,15,30,15,30};
+        const auto r=island::watershed_season(g,basins,w,cfg,{3},{.001});
+        CHECK(r.storage.lakes.size()==1 && r.station_flow_m3s.size()==20);
+        CHECK(std::fabs(r.residual_m3)<1e-8 && std::fabs(r.storage.residual_m3)<1e-8);
+        for(size_t d=0;d<20;++d) CHECK(std::fabs(r.station_flow_m3s[d]*86400-r.surface_exit_m3[d])<1e-8);
+        const auto wet=island::watershed_season(g,basins,w,cfg,{3},{.001},1);
+        CHECK(std::fabs(wet.residual_m3)<1e-8 && wet.storage.seep_m3>0);
+        g.karst=Grid<uint8_t>(1,4,0);g.karst.v.back()=1;
+        const auto sunk=island::watershed_season(g,basins,w,cfg,{3},{.001});
+        CHECK(std::fabs(sunk.residual_m3)<1e-8 && sunk.surface_exit_m3.back()==0);
+        CHECK(sunk.station_flow_m3s.back()==0 && sunk.underground_exit_m3.back()>0);
+    }
+    {
+        const auto shape=island::channel_shape_budget(100,10,.5,100,-100,{10,20,100,200},.002,.035,15000,38,2700,64,61);
+        CHECK(shape.status=="complete");
+        CHECK(std::fabs(shape.rock_area_residual_m2)<1e-7);
+        CHECK(std::fabs(shape.ground_area_residual_m2)<1e-7);
+        CHECK(shape.max_slope_excess<1e-5);
+        CHECK(std::fabs(shape.bed.front()-100)<1e-8 && std::fabs(shape.bed.back()-100)<1e-8);
+        for(size_t k=0;k<shape.x.size();++k) CHECK(shape.bed[k]>=shape.rock[k] && shape.rock[k]>=-100);
+        auto background=shape.x;for(double& x:background) x=100+.2*x;
+        const auto tilted=island::channel_shape_budget(100,10,.5,100,-100,{10,20,100,200},.002,.035,15000,38,2700,64,61,background);
+        CHECK(tilted.status=="complete" && std::fabs(tilted.ground_area_residual_m2)<1e-7);
+        std::vector<island::ShapeSection> sections;
+        std::vector<double> initial;
+        for(int k=0;k<12;++k) {
+            island::ShapeSection s;s.station=2*k;s.flow=0;s.x={-3,-2,-1,0,1,2,3};
+            for(double x:s.x) s.bed.push_back(2+.2*std::sin(k)+.2*x*x);
+            initial.push_back(5-*std::min_element(s.bed.begin(),s.bed.end()));sections.push_back(s);
+        }
+        const auto still=island::channel_shape_flow(sections,.035,initial,1000,1e-8,5);
+        CHECK(still.status=="steady" && std::fabs(still.residual_m3)<1e-7);
+        for(double stage:still.stage_z) CHECK(std::fabs(stage-5)<1e-8);
+        sections.clear();initial.assign(12,1);
+        const double q=5*std::pow(5.0/7,2.0/3)*std::sqrt(.001)/.035;
+        for(int k=0;k<12;++k) {
+            island::ShapeSection s;s.station=2*k;s.flow=q;s.x={-2.5,-1.25,0,1.25,2.5};
+            s.bed.assign(5,10-.002*k);sections.push_back(s);
+        }
+        const auto uniform=island::channel_shape_flow(sections,.035,initial,10000,1e-7,sections.back().bed[0]+1);
+        CHECK(uniform.status=="steady" && std::fabs(uniform.residual_m3)<1e-6);
+        for(double depth:uniform.depth) CHECK(std::fabs(depth-1)<.01);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

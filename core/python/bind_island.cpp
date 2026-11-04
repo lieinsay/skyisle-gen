@@ -12,6 +12,8 @@
 #include "skyisle/island/channel_evolution.hpp"
 #include "skyisle/island/lake_storage.hpp"
 #include "skyisle/island/lakes.hpp"
+#include "skyisle/island/watershed_season.hpp"
+#include "skyisle/island/channel_shape.hpp"
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/generate.hpp"
 #include "skyisle/island/landforms.hpp"
@@ -392,6 +394,11 @@ nb::dict hydro_dict(Group& g) {
     d["cut_m"] = f32_np(g.cut_m);
     if (!g.loose.v.empty()) d["loose_m"] = f32_np(g.loose);   // 近期地表过程窗口之后的松散层厚（surface.hpp）
     if (!g.surface_bed_flux.v.empty()) d["surface_bed_flux_m3_y"] = grid_np(GridD(g.surface_bed_flux));
+    if(!g.surface_fluvial_cut.v.empty()) {
+        d["surface_fluvial_cut_m"]=grid_np(GridD(g.surface_fluvial_cut));
+        d["surface_ground_m"]=grid_np(GridD(g.surface_ground));
+        d["surface_loose_m"]=grid_np(GridD(g.surface_loose));
+    }
     if (!g.slide_dep.v.empty()) d["slide_m"] = f32_np(g.slide_dep);   // 其中崩塌堆积的厚度
     if (!g.karst.v.empty()) d["karst"] = grid_np(Grid<uint8_t>(g.karst));   // 岩溶：1 落水（干）/ 2 泉口 / 3 岩溶洼地
     if (!g.karst_out.v.empty()) d["karst_out"] = grid_np(GridD(g.karst_out));   // 岩溶：崖壁出泉离岛的年径流（mm·km²）
@@ -415,6 +422,8 @@ nb::dict hydro_dict(Group& g) {
             b["area_m2"]=l.area_m2;b["catchment_km2"]=l.catchment_km2;
             b["q_catch_m3_y"]=l.q_catch;b["q_up_m3_y"]=l.q_up;
             b["q_out_m3_y"]=l.q_out;b["channel_cells"]=l.channel_cells;
+            b["q_shore_m3_y"]=l.q_shore;b["p_lake_m3_y"]=l.p_lake;
+            b["e_lake_m3_y"]=l.e_lake;b["volume_full_m3"]=l.volume_full_m3;
             std::vector<double> floor;
             for(int32_t q:l.cells) floor.push_back(g.height.v[q]);
             b["floor_z"]=floor;basins.append(b);
@@ -739,6 +748,126 @@ const Config& cfg_of(nb::handle h, Config& tmp) {
 }
 
 void bind_island(nb::module_& m) {
+    m.def("channel_shapes_from_source", [](nb::dict fields,const std::vector<int32_t>& cells,
+            ArrD2 flow,const std::vector<double>& slopes,nb::handle config,nb::dict origin,int iterations,int points) {
+        Group g;ArrAnyC shape=nb::cast<ArrAnyC>(fields["height"]);
+        if(shape.ndim()!=2 || flow.shape(0)!=cells.size()) throw std::invalid_argument("source shapes: invalid matrix shape");
+        g.H=int(shape.shape(0));g.W=int(shape.shape(1));
+        auto grid=[&](const char* key) {GridD v(g.H,g.W);v.v=dv(fields,key);return v;};
+        g.height=grid("height");g.surface_ground=grid("surface_ground_m");g.surface_loose=grid("surface_loose_m");
+        g.surface_fluvial_cut=grid("surface_fluvial_cut_m");g.skel_top=grid("skel_top");g.acc_km2=grid("flowacc_km2");
+        g.island_id=Grid<int16_t>(g.H,g.W);g.island_id.v=anyvec<int16_t>(fields["island_id"]);
+        g.recv_i=GridI(g.H,g.W);g.recv_j=GridI(g.H,g.W);
+        g.recv_i.v=anyvec<int32_t>(fields["recv_i"]);g.recv_j.v=anyvec<int32_t>(fields["recv_j"]);
+        g.res_km=dget(origin,"res_m")/1000;g.x0=dget(origin,"x0_km");g.y0=dget(origin,"y0_km");
+        std::vector<double> values(flow.data(),flow.data()+flow.size());Config temp;
+        const auto& cfg=cfg_of(config,temp);std::vector<SourceShape> sections;
+        {nb::gil_scoped_release release;sections=channel_shapes_from_source(g,cells,values,flow.shape(1),slopes,cfg,iterations,points);}
+        std::vector<double> xx,bed,rock,background,position,budget,errors;nb::list status;
+        for(const auto& s:sections) {
+            xx.insert(xx.end(),s.x.begin(),s.x.end());bed.insert(bed.end(),s.bed.begin(),s.bed.end());
+            rock.insert(rock.end(),s.rock.begin(),s.rock.end());background.insert(background.end(),s.background.begin(),s.background.end());
+            position.insert(position.end(),{s.center_x,s.center_z,s.normal_x,s.normal_z});
+            budget.insert(budget.end(),{s.source_ground_m,s.source_cut_m,s.source_loose_m,s.background_mean_m});
+            errors.insert(errors.end(),{s.rock_area_residual_m2,s.ground_area_residual_m2,s.max_slope_excess,double(s.boundary_samples)});
+            status.append(s.status);
+        }
+        nb::dict out;const size_t count=sections.size();
+        out["x"]=to_np(std::move(xx),{count,size_t(points)});out["bed"]=to_np(std::move(bed),{count,size_t(points)});
+        out["rock"]=to_np(std::move(rock),{count,size_t(points)});out["background"]=to_np(std::move(background),{count,size_t(points)});
+        out["position"]=to_np(std::move(position),{count,4});out["budget"]=to_np(std::move(budget),{count,4});
+        out["errors"]=to_np(std::move(errors),{count,4});out["status"]=status;return out;
+    });
+    m.def("channel_shape_budget", [](nb::dict p,const std::vector<double>& discharge,int iterations,int points) {
+        const auto background=p.contains("background") ? nb::cast<std::vector<double>>(p["background"]) : std::vector<double>{};
+        const double ground=dget(p,"ground"),cut=dget(p,"fluvial_cut"),loose=dget(p,"loose"),width=dget(p,"width");
+        const double floor=dget(p,"rock_floor"),slope=dget(p,"slope"),rough=dget(p,"manning");
+        const double cohesion=dget(p,"cohesion_pa"),friction=dget(p,"friction_deg"),density=dget(p,"rock_density");
+        BudgetSection r;
+        {nb::gil_scoped_release release;r=channel_shape_budget(ground,cut,loose,width,floor,discharge,slope,rough,
+            cohesion,friction,density,iterations,points,background);}
+        nb::dict out;out["x"]=r.x;out["bed"]=r.bed;out["rock"]=r.rock;out["status"]=r.status;
+        out["rock_area_residual_m2"]=r.rock_area_residual_m2;
+        out["ground_area_residual_m2"]=r.ground_area_residual_m2;out["max_slope_excess"]=r.max_slope_excess;return out;
+    });
+    m.def("channel_shape_flow", [](nb::list rows,double n,const std::vector<double>& initial,
+            double seconds,double tolerance,double outlet) {
+        std::vector<ShapeSection> sections;
+        for(auto item:rows) {
+            const auto d=nb::cast<nb::dict>(item);ShapeSection s;
+            s.station=dget(d,"station");s.flow=dget(d,"flow");
+            s.x=nb::cast<std::vector<double>>(d["x"]);s.bed=nb::cast<std::vector<double>>(d["bed"]);sections.push_back(std::move(s));
+        }
+        ShapeFlow r;{nb::gil_scoped_release release;r=channel_shape_flow(sections,n,initial,seconds,tolerance,outlet);}
+        nb::dict out;out["stage_z"]=r.stage_z;out["depth"]=r.depth;
+        out["area_m2"]=r.area_m2;out["top_width_m"]=r.top_width_m;out["discharge"]=r.discharge;
+        out["status"]=r.status;out["steps"]=r.steps;out["elapsed_seconds"]=r.elapsed_seconds;
+        out["inflow_m3"]=r.inflow_m3;out["outflow_m3"]=r.outflow_m3;out["lateral_m3"]=r.lateral_m3;
+        out["storage_change_m3"]=r.storage_change_m3;out["residual_m3"]=r.residual_m3;
+        out["max_stage_rate"]=r.max_stage_rate;return out;
+    });
+    m.def("watershed_season", [](nb::dict fields,nb::list source_basins,nb::dict weather,
+            nb::handle config,const std::vector<int32_t>& stations,const std::vector<double>& seep,double initial) {
+        Group g;
+        ArrAnyC shape=nb::cast<ArrAnyC>(fields["height"]);
+        if(shape.ndim()!=2) throw std::invalid_argument("watershed season: need 2-D source grids");
+        g.H=int(shape.shape(0));g.W=int(shape.shape(1));
+        auto grid=[&](const char* key) {GridD v(g.H,g.W);v.v=dv(fields,key);return v;};
+        g.height=grid("height");g.rain=grid("rain_mm");g.runoff=grid("runoff_mm");
+        g.pet=grid("pet_mm");g.bfi=grid("bfi");g.width_m=grid("w_ch_m");
+        g.island_id=Grid<int16_t>(g.H,g.W);g.island_id.v=anyvec<int16_t>(fields["island_id"]);
+        g.lith=Grid<uint8_t>(g.H,g.W);g.lith.v=anyvec<uint8_t>(fields["lith"]);
+        g.recv_i=GridI(g.H,g.W);g.recv_j=GridI(g.H,g.W);
+        g.recv_i.v=anyvec<int32_t>(fields["recv_i"]);g.recv_j.v=anyvec<int32_t>(fields["recv_j"]);
+        if(fields.contains("karst")) {g.karst=Grid<uint8_t>(g.H,g.W);g.karst.v=anyvec<uint8_t>(fields["karst"]);}
+        g.res_km=dget(weather,"res_m")/1000;
+        WatershedWeather w;
+        w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);
+        w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);
+        w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);
+        w.climate_rain_mm=dget(weather,"climate_rain_mm");
+        w.reference_height_m=dget(weather,"reference_height_m");
+        w.lapse_c_km=dget(weather,"lapse_c_km");w.day_seconds=dget(weather,"day_seconds");
+        if(weather.contains("evaluation_start_day")) w.evaluation_start_day=nb::cast<size_t>(weather["evaluation_start_day"]);
+        g.year_s=w.day_seconds*w.reference_temp_c.size();
+        LakeSet basins;
+        for(auto item:source_basins) {
+            const auto b=nb::cast<nb::dict>(item);LakeRec l;
+            l.id=nb::cast<int>(b["id"]);l.cells=nb::cast<std::vector<int32_t>>(b["cells"]);
+            l.spill_z=dget(b,"spill_z");l.volume_m3=dget(b,"volume_m3");
+            l.q_catch=dget(b,"q_catch_m3_y");l.q_up=dget(b,"q_up_m3_y");
+            if(b.contains("q_shore_m3_y")) l.q_shore=dget(b,"q_shore_m3_y");
+            if(b.contains("p_lake_m3_y")) l.p_lake=dget(b,"p_lake_m3_y");
+            basins.lakes.push_back(std::move(l));
+        }
+        Config temp;const auto& cfg=cfg_of(config,temp);WatershedSeason r;
+        {nb::gil_scoped_release release;r=watershed_season(g,basins,w,cfg,stations,seep,initial);}
+        nb::dict out;nb::list lakes;
+        const size_t days=w.rain_mm.size();
+        for(size_t k=0;k<r.storage.lakes.size();++k) {
+            auto& l=r.storage.lakes[k];nb::dict d;
+            d["source_id"]=r.source_ids[k];d["outlet_cell"]=r.outlets[k];
+            d["down"]=r.geometry[k].down;d["outlet_width_m"]=r.geometry[k].outlet_width_m;
+            d["level_z"]=to_np(std::move(l.level_z),{days});d["volume_m3"]=to_np(std::move(l.volume_m3),{days});
+            d["area_m2"]=to_np(std::move(l.area_m2),{days});d["outflow_m3"]=to_np(std::move(l.outflow_m3),{days});
+            d["seepage_m3"]=to_np(std::move(l.seepage_m3),{days});
+            d["initial_m3"]=l.initial_m3;d["final_m3"]=l.final_m3;
+            d["inflow_m3"]=l.inflow_m3;d["precipitation_m3"]=l.precipitation_m3;
+            d["evaporation_m3"]=l.evaporation_m3;d["seep_m3"]=l.seep_m3;
+            d["outlet_m3"]=l.outlet_m3;d["residual_m3"]=l.residual_m3;
+            d["max_stage_excess_m"]=l.max_stage_excess_m;lakes.append(d);
+        }
+        out["lakes"]=lakes;out["basin_at"]=to_np(std::move(r.basin_at),{size_t(g.H),size_t(g.W)});
+        out["station_flow_m3s"]=to_np(std::move(r.station_flow_m3s),{stations.size(),days});
+        out["surface_exit_m3"]=to_np(std::move(r.surface_exit_m3),{days});
+        out["underground_exit_m3"]=to_np(std::move(r.underground_exit_m3),{days});
+        out["flow_receivers"]=to_np(std::move(r.flow_receivers),{size_t(g.H),size_t(g.W)});
+        out["mean_transfer_m3s"]=to_np(std::move(r.mean_transfer_m3s),{size_t(g.H),size_t(g.W)});
+        out["surface_input_m3"]=r.surface_input_m3;out["shore_input_m3"]=r.shore_input_m3;
+        out["precipitation_m3"]=r.storage.precipitation_m3;out["evaporation_m3"]=r.storage.evaporation_m3;
+        out["seep_m3"]=r.storage.seep_m3;out["stored_change_m3"]=r.storage.stored_change_m3;
+        out["residual_m3"]=r.residual_m3;return out;
+    });
     m.def("lake_storage_network", [](nb::list basins,nb::list weather,
                                      const std::vector<double>& initial,double day_seconds) {
         std::vector<LakeStorageGeometry> geometry;

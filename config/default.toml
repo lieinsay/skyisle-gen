@@ -766,6 +766,10 @@ down_scale_m = 450.0          # 往下的斜率（往下的中位 ≈ 260 m）
 rim_floor_m = 20.0            # 岸缘 + δ 不低于此（m，高程零点 = Zhouzhu 的 y = 0；游戏里 y < 0 的气温取 y = 0，生成器按直减率会更暖，两边对不上）：
                               # 往下的 δ 按余量缩 —— δ × min(1, (岸缘 − rim_floor_m) / down_max_m)，低台面的群往下挪得少、岸缘不在下限上堆一摞
 
+[island.watershed]
+enabled = false               # 完整流域样板：分散伸展初态 + 有限地表演化；不按湖面积/水深反推参数。
+extension_prior = true        # 显式运动学初态；关闭只用于同样板成因消融，不按结果调断距。
+
 [island.surface]              # 近期地表过程窗口（Zhouzhu 复核稿 8.4 第 1 步；docs/PLAN-SURFACE.md 第四节逐条出处；surface.cpp）：在旧成因的大尺度地面上按地球速率演化一段时间——
 # 基岩 + 松散层的 SPACE 类侵蚀与沉积、风化成土、坡面蠕移；洼地只作虚拟连通、入湖泥沙按库容淤积。开着时 sculpt_island 把旧侵蚀的浅坑淤平记作初始松散层、水系不收谷不配额湖不抬洼
 enabled = false               # 默认关：旧链逐位不变；用户看过 6068 的新旧对照再定换不换
