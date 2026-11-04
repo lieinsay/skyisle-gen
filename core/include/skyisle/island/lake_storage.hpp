@@ -4,6 +4,7 @@
 
 namespace skyisle::island {
 struct LakeBedTriangle { std::array<double,3> z; double area_m2=0; };
+struct LakeOutletEdge {double z0=0,z1=0,length_m=0;};
 // A level-pool reservoir. floor_z and cell_m2 define finite basin hypsometry;
 // above the mapped spill level only the full mapped plan area is retained.
 struct LakeStorageGeometry {
@@ -11,6 +12,7 @@ struct LakeStorageGeometry {
     double cell_m2=0, spill_z=0, outlet_width_m=0;
     int down=-1;
     std::vector<LakeBedTriangle> triangles; // Optional exact PL bed, replaces the coarse floor list.
+    std::vector<LakeOutletEdge> outlet_edges; // Optional actual PL control perimeter.
 };
 struct LakeGeometryState {double area_m2=0,volume_m3=0,mapped_area_m2=0,bottom_z=0;};
 LakeGeometryState lake_geometry_state(const LakeStorageGeometry& geometry,double level_z);

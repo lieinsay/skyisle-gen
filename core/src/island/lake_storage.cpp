@@ -12,6 +12,8 @@ struct Hypsometry {
     bool triangles=false;
     double cell,spill,full_area,full_volume,width;
     explicit Hypsometry(const LakeStorageGeometry& g):z(g.floor_z),cell(g.cell_m2),spill(g.spill_z),width(g.outlet_width_m) {
+        for(const auto&e:g.outlet_edges)if(!(e.length_m>0) || !std::isfinite(e.z0+e.z1+e.length_m))
+            throw std::invalid_argument("lake storage: invalid PL outlet edge");
         if(!g.triangles.empty()) {
             if(!(width>0) || !std::isfinite(spill+width)) throw std::invalid_argument("lake triangles: invalid outlet");
             triangles=true;z.clear();full_area=0;
@@ -138,6 +140,15 @@ LakeStorageNetwork lake_storage_network(const std::vector<LakeStorageGeometry>& 
             const double land=f.land_runoff_m[day]*(c.full_area-area[k])/substeps;
             auto loss=[&](double h) {return (f.pet_m[day]+f.seep_m[day])*c.area(h)/substeps;};
             auto spill=[&](double h) {
+                double opening=0;
+                if(!geometry[k].outlet_edges.empty()) {
+                    for(const auto& e:geometry[k].outlet_edges) {
+                        const double a=std::max(0.0,h-e.z0),b=std::max(0.0,h-e.z1);
+                        if(std::fabs(e.z1-e.z0)<1e-10)opening+=e.length_m*std::pow(a,1.5);
+                        else opening+=2*e.length_m*(std::pow(a,2.5)-std::pow(b,2.5))/(5*(e.z1-e.z0));
+                    }
+                    return std::sqrt(9.81)*std::pow(2.0/3,1.5)*opening*day_seconds/substeps;
+                }
                 // Free broad-crested control from critical specific energy.
                 return std::sqrt(9.81)*std::pow(2.0/3,1.5)*c.width
                      *std::pow(std::max(0.0,h-c.spill),1.5)*day_seconds/substeps;

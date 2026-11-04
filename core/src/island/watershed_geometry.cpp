@@ -16,7 +16,7 @@ bool weights(const WaterBedFace& f,double x,double z,std::array<double,3>& w) {
 WaterBedVertex mix(const WaterBedVertex&a,const WaterBedVertex&b,double t) {
     return {a.x+(b.x-a.x)*t,a.z+(b.z-a.z)*t,a.bed+(b.bed-a.bed)*t,a.stage+(b.stage-a.stage)*t};
 }
-int64_t key(int x,int z) {return (int64_t(x)<<32)^int64_t(uint32_t(z));}
+int64_t key(int x,int z) {return int64_t((uint64_t(uint32_t(x))<<32)|uint32_t(z));}
 }
 std::vector<WaterBedFace> watershed_strip_faces(const GridD& h,const Grid<int16_t>& ids,
     double x0,double z0,double res,const std::vector<SourceShape>& s,
@@ -81,6 +81,43 @@ std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces) {
     }
     return out;
 }
+std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>& faces) {
+    std::vector<const WaterBedFace*> lakes;for(const auto&f:faces)if(f.kind==2)lakes.push_back(&f);
+    std::vector<WaterBedFace> out;
+    for(const auto&f:faces) {
+        if(f.kind==2) {out.push_back(f);continue;}
+        std::vector<std::vector<WaterBedVertex>> pieces{{f.v.begin(),f.v.end()}};
+        double xmin=1e100,xmax=-1e100,zmin=1e100,zmax=-1e100;
+        for(const auto&v:f.v) {xmin=std::min(xmin,v.x);xmax=std::max(xmax,v.x);zmin=std::min(zmin,v.z);zmax=std::max(zmax,v.z);}
+        for(const auto* lake:lakes) {
+            if(lake->island!=f.island)continue;
+            double a=1e100,b=-1e100,c=1e100,d=-1e100;
+            for(const auto&v:lake->v) {a=std::min(a,v.x);b=std::max(b,v.x);c=std::min(c,v.z);d=std::max(d,v.z);}
+            if(b<=xmin || a>=xmax || d<=zmin || c>=zmax)continue;
+            const auto&v0=lake->v[0];const auto&v1=lake->v[1];const auto&v2=lake->v[2];
+            const double sign=cross(v1.x-v0.x,v1.z-v0.z,v2.x-v0.x,v2.z-v0.z)>=0 ? 1:-1;
+            std::vector<std::vector<WaterBedVertex>> next;
+            for(auto poly:pieces) {
+                for(int e=0;e<3 && !poly.empty();++e) {
+                    const auto&u=lake->v[e];const auto&v=lake->v[(e+1)%3];std::vector<WaterBedVertex> inside,outside;
+                    auto side=[&](const WaterBedVertex&p){return sign*cross(v.x-u.x,v.z-u.z,p.x-u.x,p.z-u.z);};
+                    for(size_t j=0;j<poly.size();++j) {
+                        const auto&p=poly[j];const auto&q=poly[(j+1)%poly.size()];const double sp=side(p),sq=side(q);
+                        if(sp>=0)inside.push_back(p);if(sp<=0)outside.push_back(p);
+                        if((sp<0 && sq>0)||(sp>0 && sq<0)) {const auto r=mix(p,q,sp/(sp-sq));inside.push_back(r);outside.push_back(r);}
+                    }
+                    if(outside.size()>=3)next.push_back(std::move(outside));poly=std::move(inside);
+                }
+            }
+            pieces=std::move(next);
+        }
+        for(const auto&poly:pieces)for(size_t j=1;j+1<poly.size();++j) {
+            const auto&a=poly[0];const auto&b=poly[j];const auto&c=poly[j+1];
+            if(std::fabs(cross(b.x-a.x,b.z-a.z,c.x-a.x,c.z-a.z))>1e-8)out.push_back({{a,b,c},f.island,f.kind});
+        }
+    }
+    return out;
+}
 void WatershedGeometry::index() {
     buckets.clear();
     for(size_t n=0;n<faces.size();++n) {
@@ -90,7 +127,8 @@ void WatershedGeometry::index() {
     }
 }
 double WatershedGeometry::ground(double x,double z,int island) const {
-    double y=sample_source_grid(background,islands,(z-z0)/res,(x-x0)/res,island,true,true);
+    const double r=std::clamp((z-z0)/res,0.0,double(background.H-1)),c=std::clamp((x-x0)/res,0.0,double(background.W-1));
+    double y=sample_source_grid(background,islands,r,c,island,true,true);
     bool found=false;const auto it=buckets.find(key(int(std::floor(x/res)),int(std::floor(z/res))));
     if(it!=buckets.end())for(size_t n:it->second) {
         const auto&f=faces[n];if(f.island!=island)continue;std::array<double,3>w;

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <map>
 #include <stdexcept>
 namespace skyisle::island {
 WatershedSeason watershed_season(const Group& g,const LakeSet& basins,
@@ -89,6 +90,20 @@ WatershedSeason watershed_season(const Group& g,const LakeSet& basins,
     }
     for(double f:mapped_fraction) if(f>1+1e-12)
         throw std::invalid_argument("watershed season: overlapping lake control volumes");
+    for(size_t l=0;l<nl;++l) if(!out.lake_triangles[l].empty()) {
+        std::map<std::pair<int32_t,int32_t>,int> count;
+        for(const auto&t:out.lake_triangles[l])for(int e=0;e<3;++e)++count[std::minmax(t[e],t[(e+1)%3])];
+        double lip=1e100;
+        for(const auto& [edge,n]:count) if(n==1) {
+            const auto [a,b]=edge;
+            const double za=double(float(g.height.v[a])),zb=double(float(g.height.v[b]));
+            const double length=std::sqrt(cell)*std::hypot(double(a/g.W-b/g.W),double(a%g.W-b%g.W));
+            out.geometry[l].outlet_edges.push_back({za,zb,length});lip=std::min({lip,za,zb});
+        }
+        if(std::fabs(lip-out.geometry[l].spill_z)>.001)
+            throw std::invalid_argument("watershed season: reconstructed lake control lip differs from source spill");
+        out.geometry[l].spill_z=lip;
+    }
     std::vector<int32_t> owner(N,-1);
     for(int32_t k:order) {
         const int id=out.basin_at[k];const auto r=recv[k];

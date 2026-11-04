@@ -788,6 +788,28 @@ void bind_island(nb::module_& m) {
         }}
         return to_np(std::move(out),{queries.shape(0),2});
     });
+    m.def("watershed_protect_lakes",[](ArrD2 raw) {
+        if(raw.shape(1)!=14)throw std::invalid_argument("watershed lakes: invalid face columns");
+        std::vector<WaterBedFace> faces;
+        for(size_t k=0;k<raw.shape(0);++k) {
+            const auto*p=raw.data()+k*14;WaterBedFace f;f.island=int(p[0]);f.kind=int(p[1]);
+            for(int j=0;j<3;++j)f.v[j]={p[2+j*4],p[3+j*4],p[4+j*4],p[5+j*4]};faces.push_back(f);
+        }
+        {nb::gil_scoped_release release;faces=protect_lake_geometry(faces);}
+        std::vector<double> values;for(const auto&f:faces) {values.insert(values.end(),{double(f.island),double(f.kind)});for(const auto&v:f.v)values.insert(values.end(),{v.x,v.z,v.bed,v.stage});}
+        return to_np(std::move(values),{faces.size(),14});
+    });
+    m.def("watershed_wet_faces",[](ArrD2 raw) {
+        if(raw.shape(1)!=14)throw std::invalid_argument("watershed wet faces: invalid columns");
+        std::vector<WaterBedFace> faces;
+        for(size_t k=0;k<raw.shape(0);++k) {
+            const auto*p=raw.data()+k*14;WaterBedFace f;f.island=int(p[0]);f.kind=int(p[1]);
+            for(int j=0;j<3;++j)f.v[j]={p[2+j*4],p[3+j*4],p[4+j*4],p[5+j*4]};faces.push_back(f);
+        }
+        {nb::gil_scoped_release release;faces=wet_faces(faces);}
+        std::vector<double> values;for(const auto&f:faces) {values.insert(values.end(),{double(f.island),double(f.kind)});for(const auto&v:f.v)values.insert(values.end(),{v.x,v.z,v.bed,v.stage});}
+        return to_np(std::move(values),{faces.size(),14});
+    });
     m.def("channel_shapes_from_source", [](nb::dict fields,const std::vector<int32_t>& cells,
             ArrD2 flow,const std::vector<double>& slopes,nb::handle config,nb::dict origin,int iterations,int points) {
         Group g;ArrAnyC shape=nb::cast<ArrAnyC>(fields["height"]);
@@ -889,6 +911,7 @@ void bind_island(nb::module_& m) {
             d["source_id"]=r.source_ids[k];d["outlet_cell"]=r.outlets[k];
             d["down"]=r.geometry[k].down;d["outlet_width_m"]=r.geometry[k].outlet_width_m;
             d["triangles"]=r.lake_triangles[k];
+            d["geometry_spill_z"]=r.geometry[k].spill_z;
             const auto full=lake_geometry_state(r.geometry[k],r.geometry[k].spill_z);
             d["mapped_area_m2"]=full.mapped_area_m2;d["capacity_at_spill_m3"]=full.volume_m3;
             d["level_z"]=to_np(std::move(l.level_z),{days});d["volume_m3"]=to_np(std::move(l.volume_m3),{days});
@@ -923,6 +946,11 @@ void bind_island(nb::module_& m) {
                 const auto a=nb::cast<std::vector<double>>(item);
                 if(a.size()!=4) throw std::invalid_argument("lake triangles: expected z0,z1,z2,area");
                 geometry.back().triangles.push_back({{a[0],a[1],a[2]},a[3]});
+            }
+            if(d.contains("outlet_edges")) for(auto item:nb::cast<nb::list>(d["outlet_edges"])) {
+                const auto a=nb::cast<std::vector<double>>(item);
+                if(a.size()!=3 || a[2]<=0) throw std::invalid_argument("lake outlet edges: expected z0,z1,length");
+                geometry.back().outlet_edges.push_back({a[0],a[1],a[2]});
             }
         }
         for(auto item:weather) {

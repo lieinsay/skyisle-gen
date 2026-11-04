@@ -108,7 +108,7 @@ double bank_gradient(double height,double cohesion,double phi,double density) {
 BudgetSection channel_shape_budget(double ground,double erosion,double loose,double width,double floor,
     const std::vector<double>& discharge,double slope,double n,double cohesion,double phi,double density,int iterations,int points,
     const std::vector<double>& background,const std::vector<double>& rock_floors) {
-    if(!(erosion>=0 && loose>=0 && width>0 && slope>0 && n>0 && cohesion>=0 && phi>0 && phi<89
+    if(!(erosion>=0 && loose>=0 && width>0 && slope>=0 && n>0 && cohesion>=0 && phi>0 && phi<89
          && density>0 && iterations>0 && points>=5) || discharge.empty()
        || !std::isfinite(ground+erosion+loose+width+floor+slope+n+cohesion+phi+density))
         throw std::invalid_argument("channel shape budget: invalid source budget/material");
@@ -139,6 +139,12 @@ BudgetSection channel_shape_budget(double ground,double erosion,double loose,dou
     w.front()=w.back()=dx*.5;
     for(int j=0;j<points;++j) {out.x.push_back(-width*.5+j*dx);taper[j]=std::pow(std::sin(pi*j/(points-1)),2);}
     for(int step=1;step<=iterations && erosion>0;++step) {
+        if(slope==0) {
+            // A flat/adverse source bed supplies no local normal-flow shear
+            // estimate. Retain its accepted coarse geometry and historical
+            // budget until energy-slope coupling is available; no slope floor.
+            std::fill(cut.begin(),cut.end(),erosion);out.status="uniform_historical_budget_no_positive_slope";break;
+        }
         for(int j=0;j<points;++j) z[j]=base[j]-ground-cut[j];
         const Curve curve(out.x,z);std::fill(weight.begin(),weight.end(),0);
         for(size_t b=0;b<Q.size();++b) if(Q[b]>0) {
@@ -193,7 +199,7 @@ BudgetSection channel_shape_budget(double ground,double erosion,double loose,dou
     }
     out.rock.resize(points);out.bed.resize(points);
     for(int j=0;j<points;++j) out.rock[j]=base[j]-loose+erosion-cut[j];
-    if(out.status=="uniform_historical_budget_no_current_flow") {
+    if(out.status=="uniform_historical_budget_no_current_flow" || out.status=="uniform_historical_budget_no_positive_slope") {
         out.bed=base;
         for(int j=0;j<points;++j) out.rock[j]=base[j]-loose;
         return out;

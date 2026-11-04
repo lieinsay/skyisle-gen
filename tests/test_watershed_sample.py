@@ -74,3 +74,27 @@ def test_loft_and_game_sampler_preserve_a_measured_section_across_grid_faces():
     r=core.watershed_geometry_probe(h,ids,0.,0.,10.,f,probes)
     assert np.max(abs(r[:,0]-np.array([p['bed'] for p in rows]).ravel()))<1e-8
     assert np.max(abs(r[:,1]-10.))<1e-8
+
+
+def test_loft_cannot_cut_the_accepted_lake_control_volume():
+    h=np.full((3,3),10.);ids=np.zeros(h.shape,dtype=np.int16)
+    river=[0.,1.,0.,0.,0.,20.,10.,0.,0.,20.,0.,10.,0.,20.]
+    lake=[0.,2.,2.,2.,10.,12.,8.,2.,10.,12.,2.,8.,10.,12.]
+    raw=np.array([river,lake]);protected=core.watershed_protect_lakes(raw)
+    q=np.array([[3.,3.,0.],[1.,1.,0.]])
+    result=core.watershed_geometry_probe(h,ids,0.,0.,10.,protected,q)
+    assert result[0,0]==pytest.approx(10.)
+    assert result[0,1]==pytest.approx(12.)
+    assert result[1,0]==pytest.approx(0.)
+    vertices=protected[:,2:].reshape(-1,3,4)
+    area=abs((vertices[:,1,0]-vertices[:,0,0])*(vertices[:,2,1]-vertices[:,0,1])-
+             (vertices[:,1,1]-vertices[:,0,1])*(vertices[:,2,0]-vertices[:,0,0]))/2
+    assert sum(area)==pytest.approx(50.)
+
+
+def test_no_concentrated_slot_from_a_zero_normal_flow_slope():
+    fixture=json.loads((Path(__file__).parent/'fixtures/source-bank-projection.json').read_text(encoding='utf-8'))
+    params=dict(fixture['params'],slope=0.)
+    result=core.channel_shape_budget(params,[1.]*10,128,61)
+    assert result['status']=='uniform_historical_budget_no_positive_slope'
+    assert result['bed']==pytest.approx(params['background'])

@@ -48,3 +48,17 @@ def test_exact_triangle_capacity_and_flat_bed_drying():
     assert max(dry['lakes'][0]['volume_m3'])==0
     assert dry['evaporation_m3']+dry['seep_m3']==pytest.approx(.1)
     assert abs(dry['residual_m3'])<1e-10
+
+
+def test_irregular_source_lip_uses_its_actual_opening_not_a_cell_width():
+    # Two sloping 10m edges with z=1..2. The exact free-overflow integral
+    # is 2*10*(2/5)*head**2.5, rather than a rectangular 100m opening.
+    head=.25
+    q=np.sqrt(9.81)*(2/3)**1.5*8*head**2.5
+    geometry=[dict(floor_z=[],cell_m2=0.,spill_z=1.,outlet_width_m=100.,down=-1,
+                   triangles=[[0.,0.,0.,100.]],outlet_edges=[[1.,2.,10.],[1.,2.,10.]])]
+    forcing=[dict(inflow_m3=[q*86400.]*10,rain_m=[0.]*10,pet_m=[0.]*10,
+                  land_runoff_m=[0.]*10,seep_m=[0.]*10)]
+    result=core.lake_storage_network(geometry,forcing,[125.],86400.)
+    assert result['lakes'][0]['level_z']==pytest.approx([1.25]*10,abs=1e-9)
+    assert abs(result['residual_m3'])<1e-6

@@ -10,6 +10,7 @@ std::vector<WaterBedFace> watershed_strip_faces(const GridD& background,const Gr
     double x0,double z0,double res,const std::vector<SourceShape>& sections,
     const std::vector<std::array<int32_t,2>>& edges,const std::vector<double>& stages);
 std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces);
+std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>& faces);
 class WatershedGeometry {
     std::unordered_map<int64_t,std::vector<size_t>> buckets;
 public:
