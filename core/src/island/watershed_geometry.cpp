@@ -119,17 +119,29 @@ std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>&
     return out;
 }
 void WatershedGeometry::index() {
-    buckets.clear();
+    buckets.clear();bucket_m=std::max(1.0,res/10);
     for(size_t n=0;n<faces.size();++n) {
         const auto&f=faces[n];double a=1e100,b=-1e100,c=1e100,d=-1e100;
         for(const auto&p:f.v) {a=std::min(a,p.x);b=std::max(b,p.x);c=std::min(c,p.z);d=std::max(d,p.z);}
-        for(int i=int(std::floor(c/res));i<=int(std::floor(d/res));++i)for(int j=int(std::floor(a/res));j<=int(std::floor(b/res));++j)buckets[key(j,i)].push_back(n);
+        const auto&v0=f.v[0];const auto&v1=f.v[1];const auto&v2=f.v[2];
+        const double sign=cross(v1.x-v0.x,v1.z-v0.z,v2.x-v0.x,v2.z-v0.z)>=0?1:-1;
+        for(int i=int(std::floor(c/bucket_m));i<=int(std::floor(d/bucket_m));++i)
+        for(int j=int(std::floor(a/bucket_m));j<=int(std::floor(b/bucket_m));++j) {
+            const double x=j*bucket_m,z=i*bucket_m;bool intersects=true;
+            for(int e=0;e<3;++e) {
+                const auto&u=f.v[e];const auto&v=f.v[(e+1)%3];
+                const double A=-sign*(v.z-u.z),B=sign*(v.x-u.x);
+                const double high=A*(x+(A>=0?bucket_m:0)-u.x)+B*(z+(B>=0?bucket_m:0)-u.z);
+                if(high<-1e-8) {intersects=false;break;}
+            }
+            if(intersects)buckets[key(j,i)].push_back(n);
+        }
     }
 }
 double WatershedGeometry::ground(double x,double z,int island) const {
     const double r=std::clamp((z-z0)/res,0.0,double(background.H-1)),c=std::clamp((x-x0)/res,0.0,double(background.W-1));
     double y=sample_source_grid(background,islands,r,c,island,true,true);
-    bool found=false;const auto it=buckets.find(key(int(std::floor(x/res)),int(std::floor(z/res))));
+    bool found=false;const auto it=buckets.find(key(int(std::floor(x/bucket_m)),int(std::floor(z/bucket_m))));
     if(it!=buckets.end())for(size_t n:it->second) {
         const auto&f=faces[n];if(f.island!=island)continue;std::array<double,3>w;
         if(!weights(f,x,z,w))continue;double value=0;for(int k=0;k<3;++k)value+=w[k]*f.v[k].bed;
@@ -138,7 +150,7 @@ double WatershedGeometry::ground(double x,double z,int island) const {
     return y;
 }
 double WatershedGeometry::stage(double x,double z,int island) const {
-    double y=-1e100;const auto it=buckets.find(key(int(std::floor(x/res)),int(std::floor(z/res))));
+    double y=-1e100;const auto it=buckets.find(key(int(std::floor(x/bucket_m)),int(std::floor(z/bucket_m))));
     if(it!=buckets.end())for(size_t n:it->second) {
         const auto&f=faces[n];if(f.island!=island)continue;std::array<double,3>w;
         if(weights(f,x,z,w)) {double value=0;for(int k=0;k<3;++k)value+=w[k]*f.v[k].stage;y=std::max(y,value);}

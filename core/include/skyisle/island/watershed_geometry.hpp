@@ -13,6 +13,7 @@ std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces);
 std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>& faces);
 class WatershedGeometry {
     std::unordered_map<int64_t,std::vector<size_t>> buckets;
+    double bucket_m=10;
 public:
     GridD background;Grid<int16_t> islands;
     double x0=0,z0=0,res=100;
