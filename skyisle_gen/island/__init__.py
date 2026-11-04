@@ -15,7 +15,7 @@ import numpy as np
 from ..config import CONFIG_DIR, _deep_merge, apply_sets
 
 ISLAND_STREAM = 21   # 与十步管线的流号 1–10 错开
-ISLAND_VERSION = "14"  # 地表窗口提供末步床沙通量，供局部成槽试验核对有限物料。
+ISLAND_VERSION = "15"  # 局部岩床磨蚀、显式节理拔蚀与下切后的岸坡响应；不改世界默认。
                      # 9 = 连续河段水沙试验及独立材料输出；默认河槽算法不变。
                      # 2 = 水位面（B+A，四点四十九）：流向按潜水面、泉线分弥散渗出 / 泉 / 崖瀑、terrain.npz 多 wt_m / wt_depth_m
                      # 3 = 河宽口径分开（四点五十）：rivers.json 的 w_bf_m / d_bf_m 改成真平岸（代 q_bf）、新增 w_mean_m / d_mean_m；

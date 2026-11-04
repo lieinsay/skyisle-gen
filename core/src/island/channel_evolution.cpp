@@ -96,13 +96,28 @@ ChannelProfile channel_profile(const std::vector<ChannelSection>& s, double n) {
 }
 
 ChannelEvolution evolve_channel(const std::vector<ChannelSection>& initial, double n,
-                                double porosity, double supply, double seconds, double max_step) {
+                                double porosity, double supply, double seconds, double max_step,
+                                const std::vector<RockSection>& rock) {
     validate(initial, n);
     if (!(porosity >= 0 && porosity < 1 && supply >= 0 && seconds >= 0 && max_step > 0)
         || !std::isfinite(seconds + max_step + supply))
         throw std::invalid_argument("channel: invalid duration, sediment supply or porosity");
     ChannelEvolution out;
     out.sections = initial;
+    if (!rock.empty() && rock.size()!=initial.size())
+        throw std::invalid_argument("channel rock: material count differs from sections");
+    auto materials=rock;
+    for(size_t k=0;k<rock.size();++k) {
+        const auto& r=rock[k]; const auto& s=initial[k];
+        const double top=s.width+2*s.side_slope*(s.bank_top-s.bed);
+        if (!(r.minimum_rock_z<=s.rock && r.max_top_width>=top-1e-8
+              && r.bank_coarse_fraction>=0 && r.bank_coarse_fraction<=1 && r.bank_loose_depth>=0)
+            || !std::isfinite(r.minimum_rock_z+r.max_top_width+r.bank_coarse_fraction+r.bank_loose_depth))
+            throw std::invalid_argument("channel rock: invalid material or bank boundary");
+        saltation_abrasion(0,s.grain,0,0,r.abrasion); // Validate SI material even without tools.
+        if(k>0 && k+1<rock.size() && !r.joints.geometry_known) ++out.missing_joints;
+        if(r.joints.geometry_known) plucking_check(0,1,0,r.joints);
+    }
     const auto dx = cells(initial);
     std::vector<double> volumes(initial.size()), floors(initial.size()), floor_width(initial.size());
     const double solid = 1 - porosity;
@@ -132,23 +147,83 @@ ChannelEvolution evolve_channel(const std::vector<ChannelSection>& initial, doub
         if (out.steps >= 1000000) { out.status = "step_budget_exceeded"; break; }
         auto trial = out.sections;
         auto trial_volumes = volumes;
+        auto trial_floors=floors, trial_width=floor_width;
+        auto trial_materials=materials;
+        double abrasion=0, plucked=0, bank=0, bank_bulk=0, fines=0;
         double incoming = 0;
         bool accepted = false;
         std::string failure = "step_budget_exceeded";
         for (int attempt = 0; attempt < 32 && dt >= 1e-6; ++attempt) {
             trial = out.sections;
             trial_volumes = volumes;
+            trial_floors=floors; trial_width=floor_width; trial_materials=materials;
+            abrasion=plucked=bank=bank_bulk=fines=0;
             incoming = supply;
             double factor = 1;
             for (size_t k = 1; k+1 < initial.size(); ++k) {
                 const double outgoing = std::min(capacity[k], incoming + volumes[k] / dt);
                 trial_volumes[k] += (incoming - outgoing) * dt;
+                // Rock is exposed only after the pre-existing mobile inventory
+                // has gone. Newly failed bank debris becomes next-step bedload.
+                if (!materials.empty() && volumes[k]<1e-10 && trial_volumes[k]<1e-10
+                    && std::fabs(out.sections[k].bed-out.sections[k].rock)<1e-8) {
+                    const auto& s=out.sections[k]; const auto& r=materials[k];
+                    const double shear=1000*gravity*water.radius[k]*water.friction[k];
+                    const double wear=s.width>0 ? saltation_abrasion(shear,s.grain,
+                        outgoing/s.width,capacity[k]/s.width,r.abrasion) : 0;
+                    double pluck_rate=0;
+                    const double angle=std::atan((out.sections[k-1].bed-out.sections[k+1].bed)
+                        /(out.sections[k+1].station-out.sections[k-1].station));
+                    const auto check=plucking_check(shear,water.depth[k],angle,r.joints);
+                    if(check.supported && (check.lifting||check.sliding) && r.joints.available_depth>0) {
+                        if(!r.joints.export_verified || !(r.joints.clearance_seconds>0)) {
+                            failure="plucking_requires_block_clearance"; factor=0; break;
+                        }
+                        pluck_rate=std::min(r.joints.height/r.joints.clearance_seconds,
+                                           r.joints.available_depth/dt);
+                    }
+                    double room=std::max(0.0,s.rock-r.minimum_rock_z);
+                    if(r.relax_banks && s.side_slope>0) {
+                        const double top=s.width+2*s.side_slope*(s.bank_top-s.bed);
+                        room=std::min(room,std::max(0.0,(r.max_top_width-top)/(2*s.side_slope)));
+                    } else if(s.side_slope>0) room=std::min(room,s.width/(2*s.side_slope));
+                    const double requested=(wear+pluck_rate)*dt;
+                    if(requested>room+1e-10) {
+                        failure="rock_or_bank_boundary_requires_refresh";
+                        factor=std::min(factor,.9*room/requested);
+                    }
+                    const double cut=std::min(requested,room);
+                    const double rock_allowance=.1*std::max(.1,water.depth[k]);
+                    if(cut>rock_allowance) factor=std::min(factor,.9*rock_allowance/cut);
+                    const double top_depth=s.bank_top-s.bed;
+                    // Fixed edges narrow the floor. Relaxed banks retreat at
+                    // the supplied stable slope, preserving the floor width.
+                    const double footprint=r.relax_banks ? s.width*cut
+                        : s.width*cut-s.side_slope*cut*cut;
+                    const double rock_volume=std::max(0.0,footprint)*dx[k];
+                    const double wear_fraction=requested>0 ? wear*dt/requested : 0;
+                    abrasion+=rock_volume*wear_fraction;
+                    plucked+=rock_volume*(1-wear_fraction);
+                    fines+=rock_volume*wear_fraction;
+                    const double wedge=r.relax_banks
+                        ? (2*s.side_slope*top_depth*cut+s.side_slope*cut*cut)*dx[k] : 0;
+                    const double loose_wedge=r.relax_banks
+                        ? 2*s.side_slope*std::min(top_depth,r.bank_loose_depth)*cut*dx[k] : 0;
+                    const double bank_solid=wedge-porosity*loose_wedge;
+                    bank_bulk+=wedge; bank+=bank_solid;
+                    fines+=bank_solid*(1-r.bank_coarse_fraction);
+                    trial_volumes[k]+=bank_solid*r.bank_coarse_fraction;
+                    trial[k].rock=s.rock-cut;
+                    trial_floors[k]=trial[k].rock;
+                    trial_width[k]=r.relax_banks ? s.width : std::max(0.0,s.width-2*s.side_slope*cut);
+                    trial_materials[k].joints.available_depth=std::max(0.0,r.joints.available_depth-cut);
+                }
                 const double area = std::max(0.0, trial_volumes[k]) / (dx[k]*solid);
                 const double thickness = area > 0
-                    ? 2*area/(floor_width[k] + std::sqrt(floor_width[k]*floor_width[k] + 4*trial[k].side_slope*area))
+                    ? 2*area/(trial_width[k] + std::sqrt(trial_width[k]*trial_width[k] + 4*trial[k].side_slope*area))
                     : 0;
-                trial[k].bed = floors[k] + thickness;
-                trial[k].width = floor_width[k] + 2*trial[k].side_slope*thickness;
+                trial[k].bed = trial_floors[k] + thickness;
+                trial[k].width = trial_width[k] + 2*trial[k].side_slope*thickness;
                 const double change = trial[k].bed - out.sections[k].bed;
                 const double allowance = .1 * std::max(.1, water.depth[k]);
                 if (std::fabs(change) > allowance)
@@ -174,13 +249,21 @@ ChannelEvolution evolve_channel(const std::vector<ChannelSection>& initial, doub
         if (!accepted) { out.status = failure; break; }
         out.sections = std::move(trial);
         volumes = std::move(trial_volumes);
+        floors=std::move(trial_floors); floor_width=std::move(trial_width);
+        materials=std::move(trial_materials);
+        out.abrasion_m3+=abrasion; out.plucked_m3+=plucked;
+        out.bank_eroded_m3+=bank; out.fines_export_m3+=fines;
+        out.bank_eroded_bulk_m3+=bank_bulk;
         out.supply_m3 += supply * dt;
         out.export_m3 += incoming * dt;
         out.elapsed_seconds += dt;
         ++out.steps;
     }
     for (size_t k = 0; k < volumes.size(); ++k) out.stored_change_m3 += volumes[k] - start_volumes[k];
-    out.residual_m3 = out.supply_m3 - out.export_m3 - out.stored_change_m3;
+    out.residual_m3 = out.supply_m3+out.abrasion_m3+out.bank_eroded_m3
+                   -out.export_m3-out.fines_export_m3-out.stored_change_m3;
+    // Detached blocks leave only under the explicitly verified export boundary;
+    // they cancel the plucked rock source and are recorded separately above.
     return out;
 }
 ChannelFlow channel_flow(const std::vector<ChannelSection>& s, double n,

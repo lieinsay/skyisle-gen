@@ -39,6 +39,51 @@ std::vector<ChannelSection> channel_sections(const std::vector<std::vector<doubl
 }
 
 double dget(const nb::dict& d, const char* k) { return nb::cast<double>(d[k]); }
+StratRec channel_layers(const nb::dict& d) {
+    StratRec s; s.on=true;
+    s.t_cap=dget(d,"t_cap"); s.t_sed=dget(d,"t_sed"); s.t_gab=dget(d,"t_gab");
+    s.bed_lime=dget(d,"bed_lime"); s.bed_marl=dget(d,"bed_marl");
+    s.bed_phase=dget(d,"bed_phase"); s.scale=dget(d,"scale");
+    return s;
+}
+std::vector<RockSection> rock_sections(const nb::list& rows) {
+    std::vector<RockSection> out;
+    for(auto item:rows) {
+        const auto d=nb::cast<nb::dict>(item);
+        RockSection r;
+        r.abrasion={dget(d,"young_pa"),dget(d,"tensile_pa"),dget(d,"wear_coefficient")};
+        r.minimum_rock_z=dget(d,"minimum_rock_z"); r.max_top_width=dget(d,"max_top_width");
+        r.bank_coarse_fraction=dget(d,"bank_coarse_fraction");
+        if(d.contains("bank_loose_depth")) r.bank_loose_depth=dget(d,"bank_loose_depth");
+        r.relax_banks=nb::cast<bool>(d["relax_banks"]);
+        if(d.contains("joints")) {
+            const auto b=nb::cast<nb::dict>(d["joints"]);
+            auto& j=r.joints; j.geometry_known=true;
+            j.length=dget(b,"length"); j.width=dget(b,"width"); j.height=dget(b,"height");
+            j.protrusion=dget(b,"protrusion"); j.sidewall_shear_pa=dget(b,"sidewall_shear_pa");
+            j.friction_deg=dget(b,"friction_deg"); j.available_depth=dget(b,"available_depth");
+            j.clearance_seconds=dget(b,"clearance_seconds");
+            j.downstream_free=nb::cast<bool>(b["downstream_free"]);
+            j.export_verified=nb::cast<bool>(b["export_verified"]);
+        }
+        out.push_back(r);
+    }
+    return out;
+}
+nb::dict evolution_dict(const ChannelEvolution& r) {
+    nb::dict out;
+    std::vector<double> bed,width,rock;
+    for(const auto& s:r.sections) {bed.push_back(s.bed); width.push_back(s.width); rock.push_back(s.rock);}
+    out["bed"]=bed; out["width"]=width; out["rock"]=rock;
+    out["status"]=r.status; out["steps"]=r.steps; out["elapsed_seconds"]=r.elapsed_seconds;
+    out["supply_m3"]=r.supply_m3; out["export_m3"]=r.export_m3;
+    out["abrasion_m3"]=r.abrasion_m3; out["plucked_m3"]=r.plucked_m3;
+    out["bank_eroded_m3"]=r.bank_eroded_m3; out["fines_export_m3"]=r.fines_export_m3;
+    out["bank_eroded_bulk_m3"]=r.bank_eroded_bulk_m3;
+    out["missing_joints"]=r.missing_joints;
+    out["stored_change_m3"]=r.stored_change_m3; out["residual_m3"]=r.residual_m3;
+    return out;
+}
 std::vector<double> vget(const nb::dict& d, const char* k) {
     ArrAny a = nb::cast<ArrAny>(d[k]);
     return std::vector<double>(a.data(), a.data() + a.size());
@@ -675,6 +720,25 @@ const Config& cfg_of(nb::handle h, Config& tmp) {
 }
 
 void bind_island(nb::module_& m) {
+    m.def("next_rock_boundary", [](double h,double top,double skeleton,nb::dict d) {
+        return next_rock_boundary(h,top,skeleton,channel_layers(d));
+    });
+    m.def("channel_rock_source", [](double h,double bank,double top,double skeleton,nb::dict d) {
+        const auto s=channel_layers(d);
+        nb::dict out;
+        out["minimum_rock_z"]=next_rock_boundary(h,top,skeleton,s);
+        out["lith"]=int(lith_at(h,top,skeleton,s));
+        out["homogeneous_bank"]=next_rock_boundary(bank,top,skeleton,s)<=h;
+        return out;
+    });
+    m.def("evolve_rock_channel", [](const std::vector<std::vector<double>>& rows, double n,
+              double porosity,double supply,double seconds,double max_step,nb::list material) {
+        const auto s=channel_sections(rows); const auto rock=rock_sections(material);
+        if(rock.size()!=s.size()) throw std::invalid_argument("channel rock: explicit materials required");
+        ChannelEvolution r;
+        { nb::gil_scoped_release release; r=evolve_channel(s,n,porosity,supply,seconds,max_step,rock); }
+        return evolution_dict(r);
+    });
     nb::class_<PlanetView>(m, "Planet", "行星层的网格与全体群（make_planet 转好，按 run 缓存）");
     nb::class_<Config>(m, "Config", "展平的配置：[island] 段或行星层的 shared / skeleton / s01–s04（make_config 转好）");
     m.def("channel_flow", [](const std::vector<std::vector<double>>& rows, double n,
@@ -704,17 +768,7 @@ void bind_island(nb::module_& m) {
         const auto s = channel_sections(rows);
         ChannelEvolution r;
         { nb::gil_scoped_release release; r = evolve_channel(s, n, porosity, supply, seconds, max_step); }
-        nb::dict out;
-        std::vector<double> bed;
-        std::vector<double> width;
-        for (const auto& section : r.sections) bed.push_back(section.bed);
-        for (const auto& section : r.sections) width.push_back(section.width);
-        out["bed"] = bed; out["status"] = r.status;
-        out["width"] = width;
-        out["elapsed_seconds"] = r.elapsed_seconds; out["steps"] = r.steps;
-        out["supply_m3"] = r.supply_m3; out["export_m3"] = r.export_m3;
-        out["stored_change_m3"] = r.stored_change_m3; out["residual_m3"] = r.residual_m3;
-        return out;
+        return evolution_dict(r);
     });
     m.def("make_planet", [](nb::dict planet) { return planet_from(planet); });
     m.def("make_config", [](nb::dict cfg) { return cfg_from(cfg); });

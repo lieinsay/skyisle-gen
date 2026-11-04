@@ -798,6 +798,66 @@ int main() try {
         const auto rock = island::evolve_channel(s, .035, .35, 0, 1000, 50);
         CHECK(rock.status == "complete" && rock.export_m3 == 0);
         for (size_t k = 0; k < s.size(); ++k) CHECK(rock.sections[k].bed == s[k].bed);
+        const island::AbrasionMaterial material{5e10,7e6,3.3e6};
+        const double wear=island::saltation_abrasion(54,.06,.0004,.001,material);
+        CHECK(wear>0 && wear<1e-6);
+        CHECK(island::saltation_abrasion(54,.06,0,.001,material)==0);
+        CHECK(island::saltation_abrasion(54,.06,.001,.001,material)==0);
+        CHECK(island::saltation_abrasion(1,.06,.0004,.001,material)==0);
+        CHECK(island::saltation_abrasion(1e5,.06,.0004,.001,material)==0);
+        auto weaker=material; weaker.tensile_pa*=.5;
+        CHECK(std::fabs(island::saltation_abrasion(54,.06,.0004,.001,weaker)/wear-4)<1e-12);
+        const double fall=island::grain_fall_velocity(.001);
+        CHECK(fall>.1 && fall<.15); // Natural 1 mm grain in water.
+        island::JointBlock block;
+        CHECK(!island::plucking_check(100,1,0,block).supported);
+        block.geometry_known=true; block.length=block.width=block.height=.01;
+        block.protrusion=.005; block.friction_deg=30;
+        auto force=island::plucking_check(100,1,0,block);
+        CHECK(force.supported && force.lifting && !force.sliding);
+        block.sidewall_shear_pa=1e6;
+        force=island::plucking_check(100,1,0,block);
+        CHECK(force.supported && !force.lifting && !force.sliding);
+        CHECK(!island::plucking_check(100,.005,0,block).supported);
+        island::StratRec layers;
+        layers.on=true; layers.scale=2; layers.t_cap=5; layers.t_sed=30;
+        layers.t_gab=20; layers.bed_lime=3; layers.bed_marl=2;
+        CHECK(island::next_rock_boundary(100,100,0,layers)==90);
+        CHECK(std::fabs(island::next_rock_boundary(90,100,0,layers)-84)<1e-12);
+        CHECK(std::fabs(island::next_rock_boundary(84,100,0,layers)-80)<1e-12);
+        CHECK(island::next_rock_boundary(40,100,0,layers)==0);
+        std::vector<island::RockSection> materials(s.size());
+        for(size_t k=0;k<s.size();++k) {
+            auto& a=materials[k]; a.abrasion={5e10,2e6,3.3e6};
+            a.minimum_rock_z=s[k].rock-5; a.max_top_width=100;
+            a.bank_coarse_fraction=.5; a.relax_banks=true;
+        }
+        const auto worn=island::evolve_channel(s,.035,.35,.00001,10000,100,materials);
+        CHECK(worn.status=="complete" && worn.abrasion_m3>0 && worn.bank_eroded_m3>0);
+        CHECK(worn.plucked_m3==0 && worn.missing_joints==10);
+        CHECK(std::fabs(worn.residual_m3)<1e-8);
+        CHECK(worn.fines_export_m3>worn.abrasion_m3);
+        bool retreat=false;
+        for(size_t k=1;k+1<s.size();++k) {
+            const auto& a=s[k]; const auto& b=worn.sections[k];
+            retreat|=b.width+2*b.side_slope*(b.bank_top-b.bed)
+                     >a.width+2*a.side_slope*(a.bank_top-a.bed)+1e-10;
+            CHECK(b.rock>=materials[k].minimum_rock_z && b.bed>=b.rock);
+        }
+        CHECK(retreat);
+        // Unverified block export must stop without accepting the failed step.
+        for(auto& a:materials) {
+            a.joints.geometry_known=true; a.joints.length=a.joints.width=a.joints.height=.002;
+            a.joints.protrusion=.001; a.joints.friction_deg=30;
+            a.joints.available_depth=.002;
+        }
+        const auto blocked=island::evolve_channel(s,.035,.35,.00001,10000,100,materials);
+        CHECK(blocked.status=="plucking_requires_block_clearance" && blocked.steps==0);
+        CHECK(blocked.abrasion_m3==0 && blocked.bank_eroded_m3==0 && blocked.residual_m3==0);
+        for(auto& a:materials) { a.joints.export_verified=true; a.joints.clearance_seconds=1000; }
+        const auto plucked=island::evolve_channel(s,.035,.35,.00001,10000,100,materials);
+        CHECK(plucked.plucked_m3>0 && plucked.missing_joints==0);
+        CHECK(std::fabs(plucked.residual_m3)<1e-8);
         auto bad = s;
         bad[2].station = bad[1].station;
         bool rejected = false;

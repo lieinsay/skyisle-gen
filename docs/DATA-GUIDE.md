@@ -181,3 +181,9 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 `channel_evolution.hpp` 的断面输入顺序为站距、床面、岩底下界、底宽、岸顶高程、边坡水平/垂直比、流量和代表粒径。长度、高程和粒径用米，流量用 m³/s。接口要求有限值、正向流量和递增站距。静水校核允许零流量。
 
 局部试验的固定岸界、库存和洪水情景限制，以及 4398 / 6068 的结果见 [局部成槽试验](CHANNEL-FORMATION-20261103.md)。
+
+版本 15 增加显式的局部岩床接口 `evolve_rock_channel`，不接入世界默认链。八列断面之外，每个断面必须提供 `young_pa`、`tensile_pa`、`wear_coefficient`（SI）、`minimum_rock_z`、`max_top_width`、`bank_coarse_fraction`、`relax_banks`；`bank_loose_depth` 为岸顶向下的松散层厚度，默认 0。孔隙率同时约束可动层和松散岸料，裸岩按岩石固体体积计量。
+
+可选 `joints` 必须显式包含块体 `length/width/height/protrusion`、`sidewall_shear_pa/friction_deg`、`available_depth/clearance_seconds` 和 `downstream_free/export_verified`。没有该记录时返回 `missing_joints`，不从层厚补猜。力学阈值超限但缺清除或外排契约时停止。`channel_rock_source` 从源层序查询当前床底岩性、下一层界和岸坡是否跨层，不提供节理。
+
+新增固体台账 `abrasion_m3`、`plucked_m3`、`bank_eroded_m3`、`fines_export_m3`；`bank_eroded_bulk_m3` 另记含孔隙的岸坡几何体积。块石只有在显式外排边界成立时移除，外排块石量等于 `plucked_m3`，不混入 `export_m3`（床沙）。完整边界、材料假设及重现入口见 [岩床过程试验](CHANNEL-ROCK-20261104.md)。
