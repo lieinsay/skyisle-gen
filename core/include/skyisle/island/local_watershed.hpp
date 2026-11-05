@@ -3,7 +3,7 @@
 #include "skyisle/island/watershed_geometry.hpp"
 #include <functional>
 namespace skyisle::island {
-inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v3-connected-storage";
+inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v4-backed-up-surface-storage";
 struct LocalNode {
     double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
     double runoff_mm=0,rain_mm=0,pet_mm=0,bfi=0;
@@ -68,6 +68,13 @@ struct LocalWaterResult {
     std::vector<double> mean_transfer_m3s;
     std::vector<double> mean_absolute_transfer_m3s;
     std::vector<int> face_from,face_to;
+    std::vector<int> conduit_return,ground_from,ground_to;
+    std::vector<double> mean_ground_transfer_m3s;
+    std::vector<double> ground_external_m3,direct_runoff_outlet_m3;
+    std::vector<double> minimum_volume,minimum_stage,minimum_low;
+    int minimum_sampled_states=0,spring_mode_changes=0;
+    double max_surface_balance_error=0,max_junction_balance_error=0;
+    double max_spring_head_violation=0,max_storage_scatter_error=0;
     std::vector<int> model_cells,selected_basins;
     double modeled_area_m2=0,full_domain_area_m2=0,minimum_divide_freeboard_m=1e100;
     int divide_tests=0;

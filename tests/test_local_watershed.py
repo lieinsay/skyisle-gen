@@ -158,6 +158,96 @@ def test_small_return_springs_own_storage_below_the_stream_threshold():
     assert abs(r['residual'])<1e-6
 
 
+def backed_up_limestone_fixture():
+    m=fixture(1);s=m.state();nodes=s['nodes'];nodes[:,2]=140.;nodes[:,3]=0;nodes[:,7:10]=0
+    nodes[:,4]=nodes[:,2]+15.
+    cell=21;vertices=np.unique(s['triangles'][s['triangles'][:,3]==cell,:3]);center=int(s['triangles'][s['triangles'][:,3]==cell][0,0])
+    nodes[vertices,2]=120.;nodes[center,2]=100.;nodes[vertices,4]=nodes[vertices,2]+5.
+    s['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.)
+    return _core.local_mesh_restore(s).hydraulic_mesh(),vertices,cell
+
+
+def geometry_volume(faces):
+    wet=_core.watershed_wet_faces(np.ascontiguousarray(faces))[:,2:].reshape(-1,3,4)
+    a,b,c=wet[:,0],wet[:,1],wet[:,2]
+    area=abs((b[:,0]-a[:,0])*(c[:,1]-a[:,1])-(b[:,1]-a[:,1])*(c[:,0]-a[:,0]))*.5
+    return float(np.sum(area*np.mean(wet[:,:,3]-wet[:,:,2],axis=1)))
+
+
+def test_return_pressure_counts_the_flooded_limestone_surface_volume():
+    m,_,cell=backed_up_limestone_fixture();w=forcing(1);w.update(rain_mm=[0.],initial_level_z=130.,day_seconds=1.)
+    r=m.water(w,water_config(),[0],max_step_seconds=1.)
+    expected=geometry_volume(m.geometry([130.]*len(m.state()['cell_metrics'])))
+    assert r['conduit_return'][cell]>=0
+    assert r['initial']==pytest.approx(expected,abs=1e-6)
+    assert r['volumes'][0][cell]>100000.
+    assert r['final']==pytest.approx(r['initial'],abs=1e-6)
+    assert geometry_volume(m.geometry(r['stages'][0]))==pytest.approx(r['final'],abs=1e-6)
+    assert r['max_surface_balance_error']<1e-6
+    assert r['max_junction_balance_error']<1e-6
+
+
+def test_a_blocked_spring_does_not_drain_surface_water_back_into_its_conduit():
+    m,_,cell=backed_up_limestone_fixture();w=forcing(1);w.update(rain_mm=[0.],initial_level_z=130.,day_seconds=1.)
+    saved={}
+    def save(day,hi,volume,active,step,low,seconds):
+        if seconds==1.:saved.update(active=active.tolist(),step=step)
+    base=m.water(w,water_config(),[0],max_step_seconds=1.,day_frame=save)
+    spring=int(base['conduit_return'][cell]);hi=np.array(base['stages'][0]);low=np.array(base['stages_low'][0]);vol=np.array(base['volumes'][0])
+    hi[spring]=135.;low[spring]=0.
+    faces=m.geometry(hi.tolist());owner=m.state()['triangles'][:,3];vol[spring]=geometry_volume(faces[owner==spring])
+    w.pop('initial_level_z');w.update(initial_volumes=vol,initial_head_hi=hi,initial_head_lo=low,initial_active=saved['active'],initial_step_seconds=saved['step'])
+    r=m.water(w,water_config(),[0],max_step_seconds=1.)
+    is_spring=(r['ground_from']>=len(vol))&(r['ground_to']==spring)
+    assert np.count_nonzero(is_spring)==1
+    assert np.all(r['mean_ground_transfer_m3s'][is_spring]>=0)
+    assert np.max(abs(r['mean_ground_transfer_m3s'][is_spring]))<1e-6
+    assert r['stages'][0][cell]<r['stages'][0][spring]
+    assert abs(r['residual'])<1e-6
+
+
+def test_conduit_checkpoint_and_accepted_substep_minima_preserve_surface_inventory():
+    m,vertices,cell=backed_up_limestone_fixture();s=m.state();s['nodes'][vertices,8]=1000.;m=_core.local_mesh_restore(s)
+    w=forcing(3);w.update(rain_mm=[15.,30.,5.],initial_level_z=130.);saved={}
+    def save(day,hi,volume,active,step,low,seconds):
+        if day==0 and seconds==86400.:saved.update(active=active.tolist(),step=step)
+    full=m.water(w,water_config(),[0,2],max_step_seconds=21600.,day_frame=save)
+    assert full['minimum_sampled_states']>3
+    for volume in full['volumes']:assert np.all(full['minimum_volume']<=np.asarray(volume)+1e-7)
+    assert geometry_volume(m.geometry(full['minimum_stage']))==pytest.approx(float(sum(full['minimum_volume'])),abs=1e-5)
+    w.pop('initial_level_z');w.update(start_day=1,initial_volumes=np.array(full['volumes'][0]),initial_head_hi=np.array(full['stages'][0]),initial_head_lo=np.array(full['stages_low'][0]),initial_active=saved['active'],initial_step_seconds=saved['step'])
+    resumed=m.water(w,water_config(),[2],max_step_seconds=21600.)
+    assert resumed['final']==pytest.approx(full['final'],rel=1e-7,abs=1e-6)
+    assert geometry_volume(m.geometry(resumed['stages'][0]))==pytest.approx(resumed['final'],abs=1e-5)
+    assert abs(resumed['residual'])<1e-5
+
+
+def test_unresolved_coastal_runoff_is_an_explicit_zero_stock_boundary():
+    m=fixture(1)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['hydro']['stream_min_km2']=1000.
+    r=m.water(forcing(2),_core.make_config(flat_config(c)),[1],max_step_seconds=21600.)
+    assert r['input']>0
+    assert r['final']==0.
+    assert float(sum(r['direct_runoff_outlet_m3']))==pytest.approx(r['input'],abs=1e-6)
+    assert r['outlet']==pytest.approx(r['input'],abs=1e-6)
+
+
+def test_inactive_hillslope_supply_and_conduit_exports_do_not_duplicate_water():
+    m=fixture(1);s=m.state();s['nodes'][:,3]=0;s['nodes'][:,4]=s['nodes'][:,2]+5.
+    s['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.)
+    center=int(s['triangles'][s['triangles'][:,3]==21][0,0]);s['nodes'][center,4]=s['nodes'][center,2]+15.
+    m=_core.local_mesh_restore(s)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['hydro']['stream_min_km2']=1000.
+    r=m.water(forcing(4),_core.make_config(flat_config(c)),[3],max_step_seconds=21600.)
+    assert r['input']>0 and float(sum(r['ground_external_m3']))>0
+    assert abs(r['residual'])<1e-5
+    assert r['max_surface_balance_error']<1e-5
+    assert r['max_junction_balance_error']<1e-5
+    assert geometry_volume(m.geometry(r['stages'][0]))==pytest.approx(r['final'],abs=1e-5)
+
+
 def test_flooded_study_divide_requests_expansion_instead_of_blocking_water():
     m=fixture(1);s=m.state();s['nodes'][:,2]=100.;s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
     m=_core.local_mesh_restore(s);w=forcing(1);w.update(rain_mm=[0.],day_seconds=1.,initial_level_z=110.,study_points=s['cell_metrics'][0,:2].tolist())
