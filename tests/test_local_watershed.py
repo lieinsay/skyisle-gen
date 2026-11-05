@@ -21,7 +21,7 @@ def config():
     return _core.make_config(flat_config(c))
 
 def test_refinement_preserves_initial_surface_and_solid_inventory():
-    for refinement in (1,2,3,4):
+    for refinement in (1,2,3,4,8,16):
         m=fixture(refinement);s=m.state();nodes=s['nodes'];area=nodes[:,6]
         assert sum(area)==pytest.approx(600.*600.,abs=1e-6)
         assert np.dot(area,nodes[:,2]+nodes[:,3])==pytest.approx(600.*600.*103.,abs=1e-6)
@@ -35,7 +35,7 @@ def test_nonplanar_initial_surface_is_identical_across_local_refinement():
     r,c=np.indices((7,7));height=100.+3*c-2*r+8*np.sin(.7*r)*np.cos(.9*c)
     q=np.array([[x,z,0.] for x in np.linspace(55.,645.,11) for z in np.linspace(55.,645.,11)],dtype=np.float64)
     samples=[];inventories=[]
-    for refinement in (1,2,3,4):
+    for refinement in (1,2,3,4,8,16):
         mesh=fixture(refinement,height);state=mesh.state();nodes=state['nodes']
         samples.append(_core.watershed_geometry_probe(np.ascontiguousarray(height),np.zeros((7,7),dtype=np.int16),50.,50.,100.,mesh.geometry([]),q)[:,0])
         inventories.append(np.dot(nodes[:,6],nodes[:,2]+(1-state['porosity'])*nodes[:,3]))
