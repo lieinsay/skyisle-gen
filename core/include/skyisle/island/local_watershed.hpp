@@ -1,0 +1,67 @@
+#pragma once
+#include "skyisle/island/types.hpp"
+#include "skyisle/island/watershed_geometry.hpp"
+#include <functional>
+namespace skyisle::island {
+struct LocalNode {
+    double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
+    double runoff_mm=0,rain_mm=0,pet_mm=0,bfi=0;
+    int source_cell=-1;bool boundary=false;
+};
+struct LocalTriangle {int a=0,b=0,c=0,cell=0;double area=0;};
+struct LocalEdge {int a=0,b=0;double length=0,width=0;};
+struct LocalCell {std::vector<int> vertices,triangles;double x=0,z=0,area=0;int source_cell=-1;};
+struct LocalFace {int a=-1,b=-1,u=0,v=0;double length=0,distance=0;};
+struct LocalMesh {
+    int island=0,refinement=1;
+    double source_res=100,porosity=.3;
+    StratRec strat;
+    std::vector<LocalNode> nodes;
+    std::vector<LocalTriangle> triangles;
+    std::vector<LocalEdge> edges;
+    std::vector<int> offsets,adjacent,edge_index;
+    std::vector<LocalCell> cells;
+    std::vector<LocalFace> faces;
+};
+// Numerical mesh selection uses pilot rivers/basins only. All elevations and
+// inventories are prolonged from the pre-window source, then evolved directly.
+LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement);
+struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
+LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
+struct LocalSolidLedger {
+    double years=0,rock0=0,rock1=0,soil0=0,soil1=0;
+    double fluvial=0,weather=0,failed=0,bed_out=0,fines_out=0,dissolved=0,residual=0;
+    double geometry_rock_error=0,geometry_soil_error=0,max_iteration_error=0;
+    double max_local_fluvial_residual_m3=0,max_step_solid_residual_m3=0;
+    int steps=0,retries=0,bank_events=0;
+};
+LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,
+    const std::function<void(int,double)>& progress={});
+double local_coefficient_bound(const LocalMesh& mesh,const Config& cfg,double dt);
+struct LocalWaterForcing {
+    std::vector<double> rain_mm,temp_c,reference_temp_c;
+    double climate_rain_mm=0,reference_height_m=0,lapse_c_km=0,day_seconds=86400;
+    int evaluation_start_day=0;
+    int start_day=0;
+    double initial_level_z=std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> initial_volumes;
+    std::vector<double> seep_m_day;
+};
+struct LocalWaterResult {
+    std::vector<int> snapshot_days;
+    std::vector<std::vector<double>> stages,volumes;
+    std::vector<double> total_storage,exit_m3,input_m3,evap_m3,seep_m3;
+    std::vector<std::vector<int>> outlet_faces;
+    std::vector<std::vector<double>> outlet_volumes;
+    std::vector<double> mean_transfer_m3s;
+    std::vector<int> face_from,face_to;
+    double initial=0,final=0,input=0,evap=0,seep=0,outlet=0,residual=0;
+    double max_local_residual=0,max_surface_jump=0;
+    int substeps=0,retries=0,iterations=0;
+};
+LocalWaterResult local_water(const LocalMesh& mesh,const LocalWaterForcing& forcing,
+    const Config& cfg,const std::vector<int>& snapshot_days,double initial_depth=0,
+    double max_step_seconds=3600,const std::function<void(int,double)>& progress={},
+    const std::function<void(int,const std::vector<double>&,const std::vector<double>&)>& day_frame={});
+std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
+}

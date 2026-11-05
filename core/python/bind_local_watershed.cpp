@@ -1,0 +1,98 @@
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/vector.h>
+#include <algorithm>
+#include <numeric>
+#include "bind_util.hpp"
+#include "skyisle/island/local_watershed.hpp"
+namespace nb=nanobind;
+using namespace skyisle;using namespace skyisle::island;
+namespace {
+StratRec strat(const nb::dict&d) {
+    StratRec s;s.on=true;
+    s.t_cap=num(d,"t_cap");s.t_sed=num(d,"t_sed");s.t_gab=num(d,"t_gab");
+    s.bed_lime=num(d,"bed_lime");s.bed_marl=num(d,"bed_marl");s.bed_phase=num(d,"bed_phase");
+    s.scale=num(d,"scale");if(d.contains("exhume"))s.exhume=num(d,"exhume");return s;
+}
+nb::dict strat_dict(const StratRec&s) {
+    nb::dict d;d["t_cap"]=s.t_cap;d["t_sed"]=s.t_sed;d["t_gab"]=s.t_gab;d["bed_lime"]=s.bed_lime;d["bed_marl"]=s.bed_marl;d["bed_phase"]=s.bed_phase;d["scale"]=s.scale;d["exhume"]=s.exhume;return d;
+}
+nb::dict state(const LocalMesh&m) {
+    std::vector<double>nodes,ta,edge_metrics,cell_metrics,face_metrics;std::vector<int32_t>triangles,edges,cell_offsets{0},cell_vertices,faces;
+    for(const auto&v:m.nodes)nodes.insert(nodes.end(),{v.x,v.z,v.rock,v.soil,v.top,v.floor,v.area,v.runoff_mm,v.rain_mm,v.pet_mm,v.bfi,double(v.source_cell),double(v.boundary)});
+    for(const auto&t:m.triangles){triangles.insert(triangles.end(),{t.a,t.b,t.c,t.cell});ta.push_back(t.area);}
+    for(const auto&e:m.edges){edges.insert(edges.end(),{e.a,e.b});edge_metrics.insert(edge_metrics.end(),{e.length,e.width});}
+    for(const auto&c:m.cells){cell_metrics.insert(cell_metrics.end(),{c.x,c.z,c.area,double(c.source_cell)});cell_vertices.insert(cell_vertices.end(),c.vertices.begin(),c.vertices.end());cell_offsets.push_back(int(cell_vertices.size()));}
+    for(const auto&f:m.faces){faces.insert(faces.end(),{f.a,f.b,f.u,f.v});face_metrics.insert(face_metrics.end(),{f.length,f.distance});}
+    nb::dict d;d["nodes"]=to_np(std::move(nodes),{m.nodes.size(),13});d["triangles"]=to_np(std::move(triangles),{m.triangles.size(),4});d["triangle_area"]=arr(ta);
+    d["edges"]=to_np(std::move(edges),{m.edges.size(),2});d["edge_metrics"]=to_np(std::move(edge_metrics),{m.edges.size(),2});
+    d["cell_metrics"]=to_np(std::move(cell_metrics),{m.cells.size(),4});d["cell_offsets"]=arr(cell_offsets);d["cell_vertices"]=arr(cell_vertices);
+    d["faces"]=to_np(std::move(faces),{m.faces.size(),4});d["face_metrics"]=to_np(std::move(face_metrics),{m.faces.size(),2});
+    d["island"]=m.island;d["refinement"]=m.refinement;d["source_res"]=m.source_res;d["porosity"]=m.porosity;d["strat"]=strat_dict(m.strat);return d;
+}
+LocalMesh restore(const nb::dict&d) {
+    LocalMesh m;m.island=nb::cast<int>(d["island"]);m.refinement=nb::cast<int>(d["refinement"]);m.source_res=num(d,"source_res");m.porosity=num(d,"porosity");m.strat=strat(nb::cast<nb::dict>(d["strat"]));
+    auto nodes=dv(d,"nodes"),areas=dv(d,"triangle_area"),em=dv(d,"edge_metrics"),cm=dv(d,"cell_metrics"),fm=dv(d,"face_metrics");
+    auto triangles=anyvec<int32_t>(d["triangles"]),edges=anyvec<int32_t>(d["edges"]),offset=anyvec<int32_t>(d["cell_offsets"]),vertices=anyvec<int32_t>(d["cell_vertices"]),faces=anyvec<int32_t>(d["faces"]);
+    if(nodes.size()%13 || triangles.size()%4 || edges.size()%2 || cm.size()%4 || faces.size()%4 || areas.size()*4!=triangles.size() || edges.size()!=em.size() || faces.size()!=fm.size()*2 || offset.size()!=cm.size()/4+1)
+        throw std::invalid_argument("local state: invalid array sizes");
+    for(size_t j=0;j<nodes.size();j+=13){const auto*p=nodes.data()+j;LocalNode n;n.x=p[0];n.z=p[1];n.rock=p[2];n.soil=p[3];n.top=p[4];n.floor=p[5];n.area=p[6];n.runoff_mm=p[7];n.rain_mm=p[8];n.pet_mm=p[9];n.bfi=p[10];n.source_cell=int(p[11]);n.boundary=p[12]!=0;m.nodes.push_back(n);}
+    for(size_t j=0;j<cm.size();j+=4){LocalCell c;c.x=cm[j];c.z=cm[j+1];c.area=cm[j+2];c.source_cell=int(cm[j+3]);const int k=int(j/4);if(offset[k]<0 || offset[k+1]>int(vertices.size()))throw std::invalid_argument("local state: invalid cell offsets");c.vertices.assign(vertices.begin()+offset[k],vertices.begin()+offset[k+1]);m.cells.push_back(std::move(c));}
+    for(size_t j=0;j<triangles.size();j+=4){const int cell=triangles[j+3];if(cell<0 || cell>=int(m.cells.size()))throw std::invalid_argument("local state: invalid triangle cell");m.cells[cell].triangles.push_back(int(m.triangles.size()));m.triangles.push_back({triangles[j],triangles[j+1],triangles[j+2],cell,areas[j/4]});}
+    m.offsets.assign(m.nodes.size()+1,0);
+    for(size_t j=0;j<edges.size();j+=2){const int a=edges[j],b=edges[j+1];if(a<0 || b<0 || a>=int(m.nodes.size()) || b>=int(m.nodes.size()))throw std::invalid_argument("local state: invalid edge");m.edges.push_back({a,b,em[j],em[j+1]});++m.offsets[a+1];++m.offsets[b+1];}
+    std::partial_sum(m.offsets.begin(),m.offsets.end(),m.offsets.begin());auto cursor=m.offsets;m.adjacent.resize(m.offsets.back());m.edge_index.resize(m.offsets.back());
+    for(size_t j=0;j<m.edges.size();++j){const auto&e=m.edges[j];for(auto p:{std::pair<int,int>{e.a,e.b},{e.b,e.a}}){const int at=cursor[p.first]++;m.adjacent[at]=p.second;m.edge_index[at]=int(j);}}
+    for(size_t j=0;j<faces.size();j+=4)m.faces.push_back({faces[j],faces[j+1],faces[j+2],faces[j+3],fm[j/2],fm[j/2+1]});
+    return m;
+}
+}
+void bind_local_watershed(nb::module_& module) {
+    nb::class_<LocalMesh>(module,"LocalWatershed")
+        .def("state",[](const LocalMesh&m){return state(m);})
+        .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
+        .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){
+            Config tmp;const auto&c=cfg_of(config,tmp);LocalSolidLedger l;
+            {nb::gil_scoped_release release;l=local_evolve(m,c,seed,[&](int step,double time){if(!callback.is_none()){nb::gil_scoped_acquire acquire;callback(step,time);}});}
+            nb::dict d;
+#define LEDGER_FIELD(x) d[#x]=l.x
+            LEDGER_FIELD(years);LEDGER_FIELD(rock0);LEDGER_FIELD(rock1);LEDGER_FIELD(soil0);LEDGER_FIELD(soil1);LEDGER_FIELD(fluvial);LEDGER_FIELD(weather);LEDGER_FIELD(failed);LEDGER_FIELD(bed_out);LEDGER_FIELD(fines_out);LEDGER_FIELD(dissolved);LEDGER_FIELD(residual);LEDGER_FIELD(geometry_rock_error);LEDGER_FIELD(geometry_soil_error);LEDGER_FIELD(max_iteration_error);LEDGER_FIELD(steps);LEDGER_FIELD(retries);LEDGER_FIELD(bank_events);
+            LEDGER_FIELD(max_local_fluvial_residual_m3);LEDGER_FIELD(max_step_solid_residual_m3);
+#undef LEDGER_FIELD
+            return d;
+        },nb::arg("config"),nb::arg("seed"),nb::arg("callback").none()=nb::none())
+        .def("geometry",[](const LocalMesh&m,const std::vector<double>&stage){
+            std::vector<WaterBedFace>faces;{nb::gil_scoped_release release;faces=local_faces(m,stage);}std::vector<double>v;
+            for(const auto&f:faces){v.insert(v.end(),{double(f.island),double(f.kind)});for(const auto&p:f.v)v.insert(v.end(),{p.x,p.z,p.bed,p.stage});}return to_np(std::move(v),{faces.size(),14});
+        })
+        .def("dry_levels",[](const LocalMesh&m){std::vector<double>h(m.cells.size(),1e100);for(const auto&t:m.triangles)for(int k:{t.a,t.b,t.c})h[t.cell]=std::min(h[t.cell],m.nodes[k].rock+m.nodes[k].soil);return arr(h);})
+        .def("water",[](const LocalMesh&m,nb::dict weather,nb::handle config,const std::vector<int>&snapshots,double initial,double max_step,nb::object progress,nb::object frame){
+            LocalWaterForcing w;w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);
+            w.climate_rain_mm=num(weather,"climate_rain_mm");w.reference_height_m=num(weather,"reference_height_m");w.lapse_c_km=num(weather,"lapse_c_km");w.day_seconds=num(weather,"day_seconds");w.evaluation_start_day=nb::cast<int>(weather["evaluation_start_day"]);w.seep_m_day=nb::cast<std::vector<double>>(weather["seep_m_day"]);
+            if(weather.contains("initial_level_z"))w.initial_level_z=num(weather,"initial_level_z");
+            if(weather.contains("start_day"))w.start_day=nb::cast<int>(weather["start_day"]);
+            if(weather.contains("initial_volumes"))w.initial_volumes=dv(weather,"initial_volumes");
+            Config tmp;const auto&c=cfg_of(config,tmp);LocalWaterResult r;
+            {nb::gil_scoped_release release;r=local_water(m,w,c,snapshots,initial,max_step,
+                [&](int day,double volume){if(!progress.is_none()){nb::gil_scoped_acquire acquire;progress(day,volume);}},
+                [&](int day,const std::vector<double>&h,const std::vector<double>&v){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v));}});}
+            nb::dict d;d["snapshot_days"]=r.snapshot_days;d["stages"]=r.stages;d["volumes"]=r.volumes;
+            d["total_storage"]=arr(r.total_storage);d["exit_m3"]=arr(r.exit_m3);d["input_m3"]=arr(r.input_m3);d["evap_m3"]=arr(r.evap_m3);d["seep_m3"]=arr(r.seep_m3);d["outlet_faces"]=r.outlet_faces;d["outlet_volumes"]=r.outlet_volumes;
+            d["mean_transfer_m3s"]=arr(r.mean_transfer_m3s);d["face_from"]=arr(r.face_from);d["face_to"]=arr(r.face_to);
+#define WATER_FIELD(x) d[#x]=r.x
+            WATER_FIELD(initial);WATER_FIELD(final);WATER_FIELD(input);WATER_FIELD(evap);WATER_FIELD(seep);WATER_FIELD(outlet);WATER_FIELD(residual);WATER_FIELD(max_local_residual);WATER_FIELD(max_surface_jump);WATER_FIELD(substeps);WATER_FIELD(retries);WATER_FIELD(iterations);
+#undef WATER_FIELD
+            return d;
+        },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
+    module.def("local_mesh_restore",[](nb::dict d){return restore(d);});
+    module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){
+        Group g,p;const ArrAnyC shape=nb::cast<ArrAnyC>(initial["height"]);g.H=p.H=int(shape.shape(0));g.W=p.W=int(shape.shape(1));
+        auto field=[&](const char*name){GridD out(g.H,g.W);out.v=dv(initial,name);return out;};
+        g.height=field("height");g.strat_top=field("strat_top");g.skel_top=field("skel_top");
+        if(initial.contains("loose0_m"))g.loose0=field("loose0_m");g.runoff=field("runoff_mm");g.rain=field("rain_mm");g.pet=field("pet_mm");g.bfi=field("bfi");
+        g.island_id=Grid<int16_t>(g.H,g.W);g.island_id.v=anyvec<int16_t>(initial["island_id"]);
+        p.river=Grid<uint8_t>(g.H,g.W);p.river.v=anyvec<uint8_t>(pilot["refine"]);p.lake=Grid<uint8_t>(g.H,g.W,0);
+        g.res_km=num(origin,"res_m")/1000;g.x0=num(origin,"x0_km");g.y0=num(origin,"y0_km");g.islands.resize(island+1);g.islands[island].strat=strat(layer);
+        LocalMesh out;{nb::gil_scoped_release release;out=local_mesh(g,p,island,refinement);}return out;
+    });
+}

@@ -37,6 +37,8 @@ add_library(skyisle_core STATIC
     src/island/watershed_season.cpp
     src/island/channel_shape.cpp
     src/island/watershed_geometry.cpp
+    src/island/local_watershed.cpp
+    src/island/local_water.cpp
   src/island/rivernet.cpp
   src/island/hydro.cpp
   src/island/lakes.cpp
@@ -113,7 +115,7 @@ if(SKYISLE_PYTHON)
                     OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE nanobind_DIR)
   endif()
   find_package(nanobind CONFIG REQUIRED)
-  nanobind_add_module(_core NB_STATIC python/module.cpp python/bind_island.cpp python/bind_planet.cpp python/bind_civ.cpp python/bind_town.cpp)
+  nanobind_add_module(_core NB_STATIC python/module.cpp python/bind_island.cpp python/bind_planet.cpp python/bind_civ.cpp python/bind_town.cpp python/bind_local_watershed.cpp)
   target_link_libraries(_core PRIVATE skyisle_core)
   set(_pkg ${CMAKE_CURRENT_SOURCE_DIR}/../skyisle_gen)
   set_target_properties(_core PROPERTIES

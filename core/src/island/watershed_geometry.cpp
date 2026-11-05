@@ -119,7 +119,12 @@ std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>&
     return out;
 }
 void WatershedGeometry::index() {
-    buckets.clear();bucket_m=std::max(1.0,res/10);
+    buckets.clear();double sum_area=0;
+    for(const auto&f:faces)sum_area+=std::fabs(cross(f.v[1].x-f.v[0].x,f.v[1].z-f.v[0].z,f.v[2].x-f.v[0].x,f.v[2].z-f.v[0].z))*.5;
+    // Dense corridor lofts need small buckets; a conforming island-wide mesh
+    // has much larger faces and must not allocate millions of empty fine bins.
+    const double average=faces.empty()?res*res:sum_area/faces.size();
+    bucket_m=std::max(1.0,res*std::clamp(2*std::sqrt(average/(res*res)),.1,1.0));
     for(size_t n=0;n<faces.size();++n) {
         const auto&f=faces[n];double a=1e100,b=-1e100,c=1e100,d=-1e100;
         for(const auto&p:f.v) {a=std::min(a,p.x);b=std::max(b,p.x);c=std::min(c,p.z);d=std::max(d,p.z);}
