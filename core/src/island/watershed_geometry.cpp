@@ -143,6 +143,12 @@ void WatershedGeometry::index() {
         }
     }
 }
+std::vector<size_t> WatershedGeometry::query_faces(double xmin,double zmin,double xmax,double zmax) const {
+    std::vector<size_t>out;if(xmin>xmax || zmin>zmax)return out;
+    for(int r=int(std::floor(zmin/bucket_m));r<=int(std::floor(zmax/bucket_m));++r)
+    for(int c=int(std::floor(xmin/bucket_m));c<=int(std::floor(xmax/bucket_m));++c){const auto it=buckets.find(key(c,r));if(it!=buckets.end())out.insert(out.end(),it->second.begin(),it->second.end());}
+    std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;
+}
 double WatershedGeometry::ground(double x,double z,int island) const {
     const double r=std::clamp((z-z0)/res,0.0,double(background.H-1)),c=std::clamp((x-x0)/res,0.0,double(background.W-1));
     double y=sample_source_grid(background,islands,r,c,island,true,true);

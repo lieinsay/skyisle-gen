@@ -19,6 +19,8 @@ public:
     double x0=0,z0=0,res=100;
     std::vector<WaterBedFace> faces;
     void index();
+    // Spatial candidates in original face order; callers retain exact clipping.
+    std::vector<size_t> query_faces(double xmin,double zmin,double xmax,double zmax) const;
     double ground(double x,double z,int island) const;
     double stage(double x,double z,int island) const;
 };
