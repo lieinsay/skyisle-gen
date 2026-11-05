@@ -12,6 +12,7 @@
 #include <stdexcept>
 #define EIGEN_MPL2_ONLY
 #include <Eigen/SparseLU>
+#include <Eigen/LU>
 namespace skyisle::island {
 namespace {
 struct Head {
@@ -253,6 +254,33 @@ struct ILU {
         for(size_t k=0;k<b.size();++k)x[k]+=z[k];
     }
 };
+struct StorageDependencyOrder {std::vector<int>offsets,rows,position;};
+StorageDependencyOrder storage_dependency_order(size_t n,const std::vector<FlowEdge>&edges,const std::vector<double>&qa,const std::vector<double>&qb,bool trace) {
+    // Condense the actual Jacobian dependency graph in source-to-sink order.
+    // Nonlinear block prediction leaves every row in the final global check.
+    // Both DFS passes are iterative to avoid terrain-size recursion depth.
+    std::vector<std::vector<int>>forward(n),reverse(n);
+    auto arc=[&](int from,int to){forward[from].push_back(to);reverse[to].push_back(from);};
+    for(size_t k=0;k<edges.size();++k){const auto&e=edges[k];if(e.b<0)continue;if(qa[k]!=0)arc(e.a,e.b);if(qb[k]!=0)arc(e.b,e.a);}
+    std::vector<uint8_t>seen(n);std::vector<int>finish;finish.reserve(n);
+    std::vector<std::pair<int,size_t>>stack;stack.reserve(n);
+    for(size_t start=0;start<n;++start)if(!seen[start]){
+        seen[start]=1;stack.push_back({int(start),0});
+        while(!stack.empty()){
+            const int k=stack.back().first;auto&next=stack.back().second;
+            if(next<forward[k].size()){const int j=forward[k][next++];if(!seen[j]){seen[j]=1;stack.push_back({j,0});}}
+            else {finish.push_back(k);stack.pop_back();}
+        }
+    }
+    std::vector<int>component(n,-1),sizes,work;work.reserve(n);
+    for(auto it=finish.rbegin();it!=finish.rend();++it)if(component[*it]<0){
+        const int id=int(sizes.size());sizes.push_back(0);component[*it]=id;work.push_back(*it);
+        while(!work.empty()){const int k=work.back();work.pop_back();++sizes[id];for(int j:reverse[k])if(component[j]<0){component[j]=id;work.push_back(j);}}
+    }
+    if(trace){size_t small=0,large=0;int biggest=0;for(int size:sizes){if(size<=8)small+=size;else large+=size;biggest=std::max(biggest,size);}std::cerr<<"local-water dependency components="<<sizes.size()<<" rows_in_size_le8="<<small<<" other_rows="<<large<<" biggest="<<biggest<<std::endl;}
+    StorageDependencyOrder result;result.offsets.push_back(0);for(int size:sizes)result.offsets.push_back(result.offsets.back()+size);result.rows.resize(n);auto cursor=result.offsets;
+    for(size_t k=0;k<n;++k)result.rows[cursor[component[k]]++]=int(k);result.position.resize(n);for(size_t k=0;k<n;++k)result.position[result.rows[k]]=int(k);return result;
+}
 double dot(const std::vector<double>&a,const std::vector<double>&b){double s=0;for(size_t k=0;k<a.size();++k)s+=a[k]*b[k];return s;}
 }
 
@@ -455,18 +483,50 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 }
                 double norm=0;merit=0;for(size_t j=0;j<n;++j){const double r=res[j]/scaling[j];norm=std::max(norm,std::fabs(r));merit+=r*r;}return norm;
             };
+            auto within_roundoff=[&](){for(size_t j=0;j<n;++j){const double v=storage.at(ids[j],h[j])[0],tolerance_=1e-12*std::max(1.0,old[j]+input[j]+v)+64*std::numeric_limits<double>::epsilon()*scaling[j];if(std::fabs(res[j])>tolerance_)return false;}return true;};
+            auto correct_dependency_block=[&](const StorageDependencyOrder&dependency,int first,int last){
+                const int size=last-first;
+                if(size==1){const int j=dependency.rows[first];const auto f=scalar(j,h[j]);if(std::fabs(f[0])>1e-13*std::max(1.0,old[j]+input[j])+32*std::numeric_limits<double>::epsilon()*f[2])local_root(j);return;}
+                // Small feedback systems use stack-sized dense algebra; all
+                // larger systems use the existing sparse algebra. This switch
+                // bounds computational cost, not hydraulic size or storage.
+                using Matrix=Eigen::Matrix<double,8,8>;using Vector=Eigen::Matrix<double,8,1>;
+                std::vector<double>weight(size),diagonal(size);std::vector<Head>before(size);Eigen::VectorXd rhs(size),delta(size);
+                for(int iteration=0;iteration<8;++iteration){
+                    Matrix matrix=Matrix::Zero();Vector dense_rhs=Vector::Zero();std::vector<Eigen::Triplet<double,int>>entries;bool solved=true,valid=true;double old_merit=0;
+                    for(int row=0;row<size;++row){const int j=dependency.rows[first+row];const auto f=scalar(j,h[j]);before[row]=h[j];diagonal[row]=f[1];weight[row]=std::max(1.0,f[2]);rhs[row]=-f[0];const double r=f[0]/weight[row];old_merit+=r*r;const double v=storage.at(ids[j],h[j])[0];solved&=std::fabs(f[0])<=1e-12*std::max(1.0,old[j]+input[j]+v)+64*std::numeric_limits<double>::epsilon()*f[2];valid&=f[1]>0;}
+                    if(solved || !valid)return;
+                    for(int row=0;row<size;++row){const int j=dependency.rows[first+row];if(size<=8)matrix(row,row)=1;else entries.emplace_back(row,row,1);
+                        for(int ei:node_edges[j]){const auto&e=edges[ei];const int other=e.a==j?e.b:e.a;if(other<0)continue;const int position=dependency.position[other];if(position<first || position>=last)continue;const int column=position-first;
+                            const auto f=edge_flux(e,face_geometry[e.face],h[e.a],e.b>=0?h[e.b]:Head(e.invert));const double value=dt*(e.a==j?f[2]:-f[1])/diagonal[row];if(size<=8)matrix(row,column)+=value;else if(value!=0)entries.emplace_back(row,column,value);}
+                        rhs[row]/=diagonal[row];if(size<=8)dense_rhs[row]=rhs[row];}
+                    if(size<=8){for(int row=size;row<8;++row)matrix(row,row)=1;const Vector answer=matrix.partialPivLu().solve(dense_rhs);delta=answer.head(size);}
+                    else {using Sparse=Eigen::SparseMatrix<double,Eigen::ColMajor,int>;Sparse matrix_(size,size);matrix_.setFromTriplets(entries.begin(),entries.end());matrix_.makeCompressed();Eigen::SparseLU<Sparse,Eigen::COLAMDOrdering<int>>solver;solver.analyzePattern(matrix_);solver.factorize(matrix_);if(solver.info()!=Eigen::Success)return;delta=solver.solve(rhs);if(solver.info()!=Eigen::Success)return;}
+                    if(!delta.allFinite())return;
+                    bool accepted=false;double scale=1;
+                    for(int line=0;line<18;++line){
+                        for(int row=0;row<size;++row){const int j=dependency.rows[first+row];h[j]=max_head(Head(bottom[ids[j]]),before[row]+scale*delta[row]);}
+                        double merit=0;for(int row=0;row<size;++row){const int j=dependency.rows[first+row];const double r=scalar(j,h[j])[0]/weight[row];merit+=r*r;}
+                        if(merit<old_merit*(1-.1*scale)){accepted=true;break;}scale*=.5;
+                    }
+                    if(!accepted){for(int row=0;row<size;++row)h[dependency.rows[first+row]]=before[row];return;}
+                }
+            };
             bool converged=false;
             for(int nonlinear=0;nonlinear<80;++nonlinear) {
                 // Nonlinear smoothing moves a dry front by solving monotone
                 // local storage/flux equations before the global correction.
                 // It changes only the iterate, never the accepted inventory.
-                const double norm=evaluate(h,true),old_merit=merit;++result.iterations;
+                evaluate(h,true);++result.iterations;if(within_roundoff()){converged=true;break;}
+                smoothing_start=Clock::now();const auto dependency=storage_dependency_order(n,edges,qa,qb,trace && nonlinear==0);
+                for(size_t block=1;block<dependency.offsets.size();++block)correct_dependency_block(dependency,dependency.offsets[block-1],dependency.offsets[block]);
+                result.smoothing_seconds+=std::chrono::duration<double>(Clock::now()-smoothing_start).count();
+                const double norm=evaluate(h,true),old_merit=merit;
                 if(trace && n>0 && nonlinear%10==0){size_t worst=0;for(size_t j=1;j<n;++j)if(std::fabs(res[j])/scaling[j]>std::fabs(res[worst])/scaling[worst])worst=j;const double eps=1e-6;const double numerical=(scalar(int(worst),h[worst]+eps)[0]-scalar(int(worst),h[worst]-eps)[0])/(2*eps);std::cerr<<"local-water day="<<day<<" elapsed="<<elapsed<<" dt="<<dt<<" active="<<n<<" iteration="<<nonlinear<<" residual="<<norm<<" cell="<<ids[worst]<<" head="<<h[worst]<<" low="<<h[worst].lo<<" bottom="<<bottom[ids[worst]]<<" F="<<res[worst]<<" old="<<old[worst]<<" input="<<input[worst]<<" diagonal="<<diag[worst]<<" numerical="<<numerical<<" scalar_delta="<<scalar(int(worst),h[worst])[0]-res[worst]<<std::endl;}
                 // Heads retain the sub-ulp pressure difference explicitly.
                 // Only ordinary volume/flux arithmetic roundoff enters the
                 // residual bound; absolute-elevation ulps are not a waiver.
-                bool representable=true;for(size_t j=0;j<n;++j){const double v=storage.at(ids[j],h[j])[0],tolerance_=1e-12*std::max(1.0,old[j]+input[j]+v)+64*std::numeric_limits<double>::epsilon()*scaling[j];if(std::fabs(res[j])>tolerance_){representable=false;break;}}
-                if(representable){converged=true;break;}
+                if(within_roundoff()){converged=true;break;}
                 bool seeded=false;
                 smoothing_start=Clock::now();
                 for(auto it=active_order.rbegin();it!=active_order.rend();++it){const int j=*it;if(h[j]<=bottom[ids[j]]+1e-10 && res[j]<-1e-12){const auto before=h[j];local_root(j);seeded|=before!=h[j];}}
