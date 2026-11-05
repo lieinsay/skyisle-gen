@@ -28,10 +28,11 @@ nb::dict state(const LocalMesh&m) {
     d["edges"]=to_np(std::move(edges),{m.edges.size(),2});d["edge_metrics"]=to_np(std::move(edge_metrics),{m.edges.size(),2});
     d["cell_metrics"]=to_np(std::move(cell_metrics),{m.cells.size(),4});d["cell_offsets"]=arr(cell_offsets);d["cell_vertices"]=arr(cell_vertices);
     d["faces"]=to_np(std::move(faces),{m.faces.size(),4});d["face_metrics"]=to_np(std::move(face_metrics),{m.faces.size(),2});
-    d["island"]=m.island;d["refinement"]=m.refinement;d["source_res"]=m.source_res;d["porosity"]=m.porosity;d["strat"]=strat_dict(m.strat);return d;
+    d["island"]=m.island;d["refinement"]=m.refinement;d["source_res"]=m.source_res;d["porosity"]=m.porosity;d["strat"]=strat_dict(m.strat);d["hydraulic"]=m.hydraulic;d["hydraulic_split_cells"]=m.hydraulic_split_cells;return d;
 }
 LocalMesh restore(const nb::dict&d) {
     LocalMesh m;m.island=nb::cast<int>(d["island"]);m.refinement=nb::cast<int>(d["refinement"]);m.source_res=num(d,"source_res");m.porosity=num(d,"porosity");m.strat=strat(nb::cast<nb::dict>(d["strat"]));
+    if(d.contains("hydraulic"))m.hydraulic=nb::cast<bool>(d["hydraulic"]);if(d.contains("hydraulic_split_cells"))m.hydraulic_split_cells=nb::cast<int>(d["hydraulic_split_cells"]);
     auto nodes=dv(d,"nodes"),areas=dv(d,"triangle_area"),em=dv(d,"edge_metrics"),cm=dv(d,"cell_metrics"),fm=dv(d,"face_metrics");
     auto triangles=anyvec<int32_t>(d["triangles"]),edges=anyvec<int32_t>(d["edges"]),offset=anyvec<int32_t>(d["cell_offsets"]),vertices=anyvec<int32_t>(d["cell_vertices"]),faces=anyvec<int32_t>(d["faces"]);
     if(nodes.size()%13 || triangles.size()%4 || edges.size()%2 || cm.size()%4 || faces.size()%4 || areas.size()*4!=triangles.size() || edges.size()!=em.size() || faces.size()!=fm.size()*2 || offset.size()!=cm.size()/4+1)
@@ -50,6 +51,8 @@ LocalMesh restore(const nb::dict&d) {
 void bind_local_watershed(nb::module_& module) {
     nb::class_<LocalMesh>(module,"LocalWatershed")
         .def("state",[](const LocalMesh&m){return state(m);})
+        .def("hydraulic_mesh",[](const LocalMesh&m){nb::gil_scoped_release release;return local_hydraulic_mesh(m);})
+        .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
         .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
         .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){
             Config tmp;const auto&c=cfg_of(config,tmp);LocalSolidLedger l;
@@ -72,21 +75,35 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("initial_level_z"))w.initial_level_z=num(weather,"initial_level_z");
             if(weather.contains("start_day"))w.start_day=nb::cast<int>(weather["start_day"]);
             if(weather.contains("initial_volumes"))w.initial_volumes=dv(weather,"initial_volumes");
+            if(weather.contains("initial_head_hi"))w.initial_head_hi=dv(weather,"initial_head_hi");
+            if(weather.contains("initial_head_lo"))w.initial_head_lo=dv(weather,"initial_head_lo");
             if(weather.contains("initial_active"))w.initial_active=nb::cast<std::vector<int>>(weather["initial_active"]);
             if(weather.contains("initial_step_seconds"))w.initial_step_seconds=num(weather,"initial_step_seconds");
+            if(weather.contains("study_points"))w.study_points=nb::cast<std::vector<double>>(weather["study_points"]);
+            if(weather.contains("extra_basins"))w.extra_basins=nb::cast<std::vector<int>>(weather["extra_basins"]);
+            if(weather.contains("moment_day"))w.moment_day=nb::cast<int>(weather["moment_day"]);
+            if(weather.contains("moment_seconds"))w.moment_seconds=num(weather,"moment_seconds");
             Config tmp;const auto&c=cfg_of(config,tmp);LocalWaterResult r;
             {nb::gil_scoped_release release;r=local_water(m,w,c,snapshots,initial,max_step,
                 [&](int day,double volume){if(!progress.is_none()){nb::gil_scoped_acquire acquire;progress(day,volume);}},
-                [&](int day,const std::vector<double>&h,const std::vector<double>&v,const std::vector<int>&active,double step){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v),arr(active),step);}});}
+                [&](int day,const std::vector<double>&h,const std::vector<double>&v,const std::vector<int>&active,double step,const std::vector<double>&low,double seconds){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v),arr(active),step,arr(low),seconds);}});}
             nb::dict d;d["snapshot_days"]=r.snapshot_days;d["stages"]=r.stages;d["volumes"]=r.volumes;
+            d["stages_low"]=r.stages_low;d["head_precision"]="compensated";
+            d["snapshot_time"]="midday";d["moment_day"]=r.moment_day;d["moment_seconds"]=r.moment_seconds;d["moment_stage"]=arr(r.moment_stage);d["moment_low"]=arr(r.moment_low);d["moment_volume"]=arr(r.moment_volume);d["moment_flow"]=arr(r.moment_flow);
             d["total_storage"]=arr(r.total_storage);d["exit_m3"]=arr(r.exit_m3);d["input_m3"]=arr(r.input_m3);d["evap_m3"]=arr(r.evap_m3);d["seep_m3"]=arr(r.seep_m3);d["outlet_faces"]=r.outlet_faces;d["outlet_volumes"]=r.outlet_volumes;
             d["mean_transfer_m3s"]=arr(r.mean_transfer_m3s);d["face_from"]=arr(r.face_from);d["face_to"]=arr(r.face_to);
+            d["mean_absolute_transfer_m3s"]=arr(r.mean_absolute_transfer_m3s);
+            d["model_cells"]=arr(r.model_cells);d["selected_basins"]=r.selected_basins;
+            d["modeled_area_m2"]=r.modeled_area_m2;d["full_domain_area_m2"]=r.full_domain_area_m2;d["minimum_divide_freeboard_m"]=r.minimum_divide_freeboard_m;d["divide_tests"]=r.divide_tests;
+            d["maximum_surface_froude"]=r.maximum_surface_froude;d["surface_face_transfer_m3"]=r.surface_face_transfer_m3;d["supercritical_face_transfer_m3"]=r.supercritical_face_transfer_m3;
 #define WATER_FIELD(x) d[#x]=r.x
             WATER_FIELD(initial);WATER_FIELD(final);WATER_FIELD(input);WATER_FIELD(evap);WATER_FIELD(seep);WATER_FIELD(outlet);WATER_FIELD(residual);WATER_FIELD(max_local_residual);WATER_FIELD(max_surface_jump);WATER_FIELD(substeps);WATER_FIELD(retries);WATER_FIELD(iterations);
 #undef WATER_FIELD
             return d;
         },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
     module.def("local_mesh_restore",[](nb::dict d){return restore(d);});
+    module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
+    module.def("local_water_precision_probe",[](double datum){const auto q=local_water_precision_probe(datum);return arr(std::vector<double>(q.begin(),q.end()));});
     module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){
         Group g,p;const ArrAnyC shape=nb::cast<ArrAnyC>(initial["height"]);g.H=p.H=int(shape.shape(0));g.W=p.W=int(shape.shape(1));
         auto field=[&](const char*name){GridD out(g.H,g.W);out.v=dv(initial,name);return out;};

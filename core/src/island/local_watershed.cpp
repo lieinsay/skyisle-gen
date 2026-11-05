@@ -103,6 +103,36 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
     }
     return m;
 }
+LocalMesh local_hydraulic_mesh(const LocalMesh&source) {
+    LocalMesh out=source;out.cells.clear();out.faces.clear();out.hydraulic=true;
+    auto ground=[&](int k){return source.nodes[k].rock+source.nodes[k].soil;};
+    for(const auto&cell:source.cells) {
+        std::vector<int>vertices=cell.vertices;for(int ti:cell.triangles){const auto&t=source.triangles[ti];for(int v:{t.a,t.b,t.c})if(std::find(vertices.begin(),vertices.end(),v)==vertices.end())vertices.push_back(v);}
+        auto local=[&](int v){return int(std::find(vertices.begin(),vertices.end(),v)-vertices.begin());};
+        std::vector<std::pair<int,int>>links;for(int ti:cell.triangles){const auto&t=source.triangles[ti];for(auto e:{std::pair<int,int>{t.a,t.b},{t.b,t.c},{t.c,t.a}})links.push_back({local(e.first),local(e.second)});}
+        std::vector<int>order(vertices.size()),parent(vertices.size(),-1);std::iota(order.begin(),order.end(),0);
+        std::sort(order.begin(),order.end(),[&](int a,int b){return ground(vertices[a])<ground(vertices[b]);});
+        auto root=[&](int k){while(parent[k]!=k){parent[k]=parent[parent[k]];k=parent[k];}return k;};
+        int components=0;bool disconnected=false;
+        for(size_t first=0;first<order.size();) {
+            size_t last=first;const double z=ground(vertices[order[first]]);
+            while(last<order.size() && ground(vertices[order[last]])==z){parent[order[last]]=order[last];++components;++last;}
+            for(auto[a,b]:links)if(parent[a]>=0 && parent[b]>=0){a=root(a);b=root(b);if(a!=b){parent[b]=a;--components;}}
+            if(components>1){disconnected=true;break;}first=last;
+        }
+        if(!disconnected){const int id=int(out.cells.size());out.cells.push_back(cell);for(int ti:cell.triangles)out.triangles[ti].cell=id;}
+        else {
+            ++out.hydraulic_split_cells;
+            for(int ti:cell.triangles){auto&t=out.triangles[ti];LocalCell part;part.vertices={t.a,t.b,t.c};part.triangles={ti};part.source_cell=cell.source_cell;part.area=t.area;for(int v:part.vertices){part.x+=out.nodes[v].x/3;part.z+=out.nodes[v].z/3;}t.cell=int(out.cells.size());out.cells.push_back(std::move(part));}
+        }
+    }
+    // Keep the identical terrain triangles. Only storage ownership and the
+    // newly exposed internal hydraulic faces change; no bed vertex is moved.
+    std::vector<int>left(source.edges.size(),-1),right(left.size(),-1);
+    for(const auto&t:out.triangles)for(auto[a,b]:{std::pair<int,int>{t.a,t.b},{t.b,t.c},{t.c,t.a}}){int ei=-1;for(int p=source.offsets[a];p<source.offsets[a+1];++p)if(source.adjacent[p]==b){ei=source.edge_index[p];break;}if(ei<0)throw std::runtime_error("hydraulic mesh: missing terrain edge");if(left[ei]<0)left[ei]=t.cell;else if(right[ei]<0)right[ei]=t.cell;else throw std::runtime_error("hydraulic mesh: non-manifold terrain");}
+    for(size_t k=0;k<source.edges.size();++k)if(left[k]>=0 && left[k]!=right[k]){const auto&e=source.edges[k];LocalFace f{left[k],right[k],e.a,e.b,e.length,0};const auto&a=out.cells[f.a];const auto&u=out.nodes[f.u];const auto&v=out.nodes[f.v];f.distance=f.b>=0?std::hypot(a.x-out.cells[f.b].x,a.z-out.cells[f.b].z):std::hypot(a.x-(u.x+v.x)*.5,a.z-(u.z+v.z)*.5);if(!(f.distance>0))throw std::runtime_error("hydraulic mesh: coincident control centers");out.faces.push_back(f);}
+    return out;
+}
 LocalRoute local_routes(const LocalMesh&m,const std::vector<double>&z) {
     const size_t n=m.nodes.size();if(z.size()!=n)throw std::invalid_argument("local route: size mismatch");
     LocalRoute r;r.receiver.assign(n,-1);r.filled=z;r.length.assign(n,1);r.water.assign(n,0);std::vector<uint8_t>closed(n);
@@ -151,6 +181,7 @@ double local_coefficient_bound(const LocalMesh&m,const Config&c,double dt) {
     return bound;
 }
 LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std::function<void(int,double)>&progress) {
+    m.hydraulic=false;
     const size_t n=m.nodes.size();if(!n)throw std::invalid_argument("local evolution: empty mesh");
     const double phi=c.get("surface.porosity"),solid=1-phi,kref=c.get("surface.k_ref"),sref=c.get("surface.tensile_ref_mpa");
     if(!(solid>0 && solid<=1))throw std::invalid_argument("local evolution: invalid porosity");m.porosity=phi;

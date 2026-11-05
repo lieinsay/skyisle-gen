@@ -13,7 +13,7 @@ def fixture(refinement):
         rain_mm=np.full(shape,1000.),pet_mm=np.full(shape,500.),bfi=np.full(shape,.3))
     refine=np.zeros(shape,dtype=np.uint8);refine[3,:]=1
     layer=dict(t_cap=0.,t_sed=0.,t_gab=1000.,bed_lime=100.,bed_marl=100.,bed_phase=0.,scale=1.,exhume=0.)
-    return _core.local_mesh_create(initial,dict(refine=refine),layer,0,refinement,dict(res_m=100.,x0_km=0.,y0_km=0.))
+    return _core.local_mesh_create(initial,dict(refine=refine),layer,0,refinement,dict(res_m=100.,x0_km=0.,y0_km=0.)).hydraulic_mesh()
 
 def config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
@@ -107,11 +107,12 @@ def test_dry_front_and_shared_inventory_are_invariant_to_elevation_datum():
 def test_restart_preserves_inventory_and_forcing_history():
     m=fixture(1);w=forcing(6)
     saved={}
-    def frame(day,stage,volume,active,step):
+    def frame(day,stage,volume,active,step,low=None,seconds=None):
         if day==2:saved.update(active=active.tolist(),step=step)
     full=m.water(w,water_config(),[2,5],max_step_seconds=21600.,day_frame=frame)
     w['start_day']=3;w['initial_volumes']=np.array(full['volumes'][0])
     w['initial_active']=saved['active'];w['initial_step_seconds']=saved['step']
+    if 'stages_low' in full:w.update(initial_head_hi=np.array(full['stages'][0]),initial_head_lo=np.array(full['stages_low'][0]))
     restart=m.water(w,water_config(),[5],max_step_seconds=21600.)
     assert restart['initial']==pytest.approx(full['total_storage'][2],abs=1e-6)
     assert restart['final']==pytest.approx(full['final'],rel=1e-7,abs=1e-6)
@@ -130,3 +131,95 @@ def test_almost_level_lake_does_not_lose_the_best_representable_root():
     assert r['final']==pytest.approx(r['initial'],abs=1e-6)
     assert r['max_surface_jump']<1e-6
     assert r['retries']==0
+
+
+def test_a_marl_floor_inside_a_limestone_rim_keeps_surface_inventory():
+    m=fixture(1);s=m.state();s['nodes'][:,2]=120.;s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
+    cell=21;center=int(s['triangles'][s['triangles'][:,3]==cell][0,0]);s['nodes'][center,2]=100.
+    s['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.)
+    s['nodes'][:,4]=s['nodes'][:,2]+5.;s['nodes'][center,4]=115.
+    m=_core.local_mesh_restore(s);assert m.node_lith()[center]==2
+    w=forcing(1);w['rain_mm']=[0.];w['initial_level_z']=110.
+    r=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    assert r['initial']>1000.
+    assert r['final']==pytest.approx(r['initial'],abs=1e-6)
+    assert abs(r['residual'])<1e-6
+
+
+def test_small_return_springs_own_storage_below_the_stream_threshold():
+    m=fixture(1);s=m.state();s['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.)
+    s['nodes'][:,3]=0;s['nodes'][:,4]=s['nodes'][:,2]+5.;s['nodes'][:,7:10]=0
+    cell=21;center=int(s['triangles'][s['triangles'][:,3]==cell][0,0]);s['nodes'][center,4]=s['nodes'][center,2]+15.
+    m=_core.local_mesh_restore(s);w=forcing(1);w['rain_mm']=[0.];w['day_seconds']=1.
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['hydro']['stream_min_km2']=1000.
+    r=m.water(w,_core.make_config(flat_config(c)),[0],initial_depth=.1,max_step_seconds=1.)
+    assert r['initial']>0
+    assert abs(r['residual'])<1e-6
+
+
+def test_flooded_study_divide_requests_expansion_instead_of_blocking_water():
+    m=fixture(1);s=m.state();s['nodes'][:,2]=100.;s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
+    m=_core.local_mesh_restore(s);w=forcing(1);w.update(rain_mm=[0.],day_seconds=1.,initial_level_z=110.,study_points=s['cell_metrics'][0,:2].tolist())
+    with pytest.raises(RuntimeError,match='expand_basins='):
+        m.water(w,water_config(),[0],max_step_seconds=1.)
+
+
+def test_pressure_flux_keeps_sub_ulp_head_differences_at_world_elevation():
+    reference=_core.local_water_precision_probe(0.)
+    shifted=_core.local_water_precision_probe(1e6)
+    assert reference[0]>0
+    assert shifted==pytest.approx(reference,rel=1e-12,abs=1e-20)
+
+
+def test_disconnected_pockets_do_not_share_one_storage_level():
+    m=fixture(1);s=m.state();s['nodes'][:,2]=100.;s['nodes'][:,3]=0
+    cell=21;tri=s['triangles'][s['triangles'][:,3]==cell];center=int(tri[0,0]);s['nodes'][center,2]=120.
+    rim=s['cell_vertices'][s['cell_offsets'][cell]:s['cell_offsets'][cell+1]];s['nodes'][rim[[0,2]],2]=80.
+    before=_core.local_mesh_restore(s);split=before.hydraulic_mesh();after=split.state()
+    assert after['hydraulic_split_cells']>0
+    assert len(after['cell_metrics'])>len(s['cell_metrics'])
+    assert np.array_equal(after['nodes'],s['nodes'])
+    assert np.array_equal(after['triangles'][:,:3],s['triangles'][:,:3])
+    assert sum(after['cell_metrics'][:,2])==pytest.approx(sum(s['cell_metrics'][:,2]),abs=1e-6)
+    assert np.array_equal(split.hydraulic_mesh().state()['triangles'],after['triangles'])
+
+
+def test_seepage_counts_the_wet_floor_material_and_excludes_dry_rim():
+    m=fixture(1);s=m.state();s['nodes'][:,2]=120.;s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
+    cell=21;center=int(s['triangles'][s['triangles'][:,3]==cell][0,0]);s['nodes'][center,2]=100.
+    s['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.)
+    s['nodes'][:,4]=s['nodes'][:,2]+5.;s['nodes'][center,4]=115.
+    m=_core.local_mesh_restore(s);w=forcing(1);w.update(rain_mm=[0.],initial_level_z=105.,seep_m_day=[0.,.1,.001,0.,0.,0.])
+    r=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    area=s['cell_metrics'][cell,2];euler_bound=area*(5/20)**2*.001
+    # On this conical floor dV/dt=-K*A(V) gives d(depth)/dt=-K.
+    # Explicit wet-area steps approach that solution from the Euler bound.
+    exact=area/(3*20**2)*(5**3-(5-.001)**3)
+    assert exact-1e-7<=r['seep']<=euler_bound+1e-7
+    assert r['initial']-r['final']==pytest.approx(r['seep'],abs=1e-6)
+
+
+def test_limestone_vertices_do_not_hide_an_interior_marl_band():
+    m=fixture(1);s=m.state();s['nodes'][:,2]=120.;s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
+    cell=21;center=int(s['triangles'][s['triangles'][:,3]==cell][0,0]);s['nodes'][center,2]=100.
+    s['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.)
+    s['nodes'][:,4]=s['nodes'][:,2]+25.;s['nodes'][center,4]=105.
+    m=_core.local_mesh_restore(s);assert np.all(m.node_lith()==1)
+    w=forcing(1);w.update(rain_mm=[0.],initial_level_z=110.)
+    r=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    assert r['initial']>1000.
+    assert r['final']==pytest.approx(r['initial'],abs=1e-6)
+
+
+def test_game_moment_and_midday_snapshots_use_their_actual_water_stock():
+    m=fixture(1);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
+    s['nodes'][:,2]=100.+.0008*((x-350.)**2+(z-350.)**2);s['nodes'][:,3]=0;s['nodes'][:,7]=0;s['nodes'][:,9]=0
+    m=_core.local_mesh_restore(s);w=forcing(1);w.update(initial_level_z=110.,moment_day=0,moment_seconds=27000.)
+    frames=[]
+    def frame(day,stage,volume,active,step,low,seconds):frames.append((seconds,float(sum(volume))))
+    r=m.water(w,water_config(),[0],max_step_seconds=21600.,day_frame=frame)
+    assert [f[0] for f in frames]==[43200.,86400.]
+    assert r['moment_day']==0 and r['moment_seconds']==27000.
+    assert r['initial']<sum(r['moment_volume'])<frames[0][1]<r['final']
+    assert r['final']-r['initial']==pytest.approx(r['input'],abs=1e-6)

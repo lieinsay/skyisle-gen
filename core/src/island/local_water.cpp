@@ -5,10 +5,30 @@
 #include <numeric>
 #include <queue>
 #include <map>
+#include <set>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 namespace skyisle::island {
 namespace {
+struct Head {
+    double hi=0,lo=0;
+    Head()=default;
+    Head(double a,double b=0){const double s=a+b,v=s-a;hi=s;lo=(a-(s-v))+(b-v);}
+    Head shifted(double change)const {const double s=hi+change,v=s-hi,e=(hi-(s-v))+(change-v);return Head(s,lo+e);}
+    double difference(Head b)const {const double s=hi-b.hi,v=s-hi,e=(hi-(s-v))+(-b.hi-v);return s+(e+(lo-b.lo));}
+    friend bool operator<(Head a,Head b){return a.difference(b)<0;}
+    friend bool operator>(Head a,Head b){return b<a;}
+    friend bool operator<=(Head a,Head b){return !(b<a);}
+    friend bool operator>=(Head a,Head b){return !(a<b);}
+    friend bool operator==(Head a,Head b){return a.hi==b.hi && a.lo==b.lo;}
+    friend bool operator!=(Head a,Head b){return !(a==b);}
+    friend Head operator+(Head a,double b){return a.shifted(b);}
+    friend Head operator-(Head a,double b){return a.shifted(-b);}
+    friend double operator-(Head a,Head b){return a.difference(b);}
+    friend std::ostream& operator<<(std::ostream&o,Head a){return o<<a.hi;}
+};
+Head max_head(Head a,Head b){return a<b?b:a;}
 struct VolumeCurve {
     std::vector<double> z,V,A,B,C;
     double total_area=0;
@@ -30,37 +50,59 @@ struct VolumeCurve {
             A.push_back(area);V.push_back(volume);B.push_back(b);C.push_back(c);
         }
     }
-    std::array<double,3> at(double h)const {
-        if(h<=z.front())return {0,0,0};const size_t j=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;const double d=h-z[j];
+    std::array<double,3> at(Head h)const {
+        if(h<=Head(z.front()))return {0,0,0};const size_t j=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;const double d=h.difference(Head(z[j]));
         return {std::max(0.0,V[j]+A[j]*d+.5*B[j]*d*d+C[j]*d*d*d/3),std::clamp(A[j]+B[j]*d+C[j]*d*d,0.0,total_area),std::max(0.0,B[j]+2*C[j]*d)};
     }
-    double level(double volume)const {
-        if(volume<=0)return z.front();if(volume>=V.back())return z.back()+(volume-V.back())/total_area;
-        const size_t j=std::upper_bound(V.begin(),V.end(),volume)-V.begin()-1;double lo=z[j],hi=z[j+1],h=(lo+hi)*.5;
-        double best=h,error=INFINITY;
-        for(int k=0;k<60;++k){const auto f=at(h);const double residual=std::fabs(f[0]-volume);if(residual<error){error=residual;best=h;}if(residual<=1e-13*std::max(1.0,volume)+4*f[1]*(std::nextafter(h,INFINITY)-h))return h;if(f[0]>volume)hi=h;else lo=h;const double next=f[1]>0?h+(volume-f[0])/f[1]:(lo+hi)*.5;if(next==h)return best;h=next>lo && next<hi?next:(lo+hi)*.5;}
+    Head level(double volume)const {
+        if(volume<=0)return Head(z.front());if(volume>=V.back())return Head(z.back())+(volume-V.back())/total_area;
+        const size_t j=std::upper_bound(V.begin(),V.end(),volume)-V.begin()-1;Head lo(z[j]),hi(z[j+1]),h=lo+(hi-lo)*.5,best=h;
+        double error=INFINITY;
+        for(int k=0;k<60;++k){const auto f=at(h);const double residual=std::fabs(f[0]-volume);if(residual<error){error=residual;best=h;}if(residual<=1e-13*std::max(1.0,volume))return h;if(f[0]>volume)hi=h;else lo=h;const Head next=f[1]>0?h+(volume-f[0])/f[1]:lo+(hi-lo)*.5;if(next==h)return best;h=next>lo && next<hi?next:lo+(hi-lo)*.5;}
         return best;
     }
 };
+struct MaterialTriangle {VolumeCurve::Tri bed;int lith;};
+std::vector<MaterialTriangle> material_triangles(const LocalMesh&m,int cell) {
+    struct Vertex {double x,y,d,h;};std::vector<MaterialTriangle>out;
+    const auto&s=m.strat;
+    for(int ti:m.cells[cell].triangles){const auto&t=m.triangles[ti];const auto&a=m.nodes[t.a];const auto&b=m.nodes[t.b];const auto&c=m.nodes[t.c];
+        const double ha=a.rock+a.soil,hb=b.rock+b.soil,hc=c.rock+c.soil;
+        if(a.rock<=a.floor && b.rock<=b.floor && c.rock<=c.floor){out.push_back({{ha,hb,hc,t.area},LI_PUMICE});continue;}
+        if(!s.on){out.push_back({{ha,hb,hc,t.area},LI_GABBRO});continue;}
+        const double da=(a.top-a.rock)/s.scale,db=(b.top-b.rock)/s.scale,dc=(c.top-c.rock)/s.scale,low=std::min({da,db,dc}),high=std::max({da,db,dc});
+        auto lith=[&](double d){return int(lith_at(-d*s.scale,0,-1e100,s));};
+        if(low==high){out.push_back({{ha,hb,hc,t.area},lith(low)});continue;}
+        std::vector<double>bounds{low,high};auto add=[&](double value){if(value>low && value<high)bounds.push_back(value);};
+        add(0);add(s.t_cap);add(s.t_sed);add(s.t_sed+s.t_gab);
+        const double period=s.bed_lime+s.bed_marl;
+        if(period>0 && high>s.t_cap && low<s.t_sed){const int first=int(std::floor((std::max(low,s.t_cap)-s.t_cap+s.bed_phase)/period))-1,last=int(std::ceil((std::min(high,s.t_sed)-s.t_cap+s.bed_phase)/period))+1;for(int k=first;k<=last;++k){const double base=s.t_cap-s.bed_phase+k*period;for(double value:{base,base+s.bed_lime})if(value>s.t_cap && value<s.t_sed)add(value);}}
+        std::sort(bounds.begin(),bounds.end());bounds.erase(std::unique(bounds.begin(),bounds.end()),bounds.end());
+        auto clip=[](const std::vector<Vertex>&polygon,double bound,bool greater){std::vector<Vertex>result;if(polygon.empty())return result;auto inside=[&](const Vertex&v){return greater?v.d>=bound:v.d<=bound;};Vertex previous=polygon.back();bool pin=inside(previous);for(const auto&next:polygon){const bool nin=inside(next);if(pin!=nin){const double f=(bound-previous.d)/(next.d-previous.d);result.push_back({previous.x+f*(next.x-previous.x),previous.y+f*(next.y-previous.y),bound,previous.h+f*(next.h-previous.h)});}if(nin)result.push_back(next);previous=next;pin=nin;}return result;};
+        for(size_t k=0;k+1<bounds.size();++k){auto polygon=clip({{0,0,da,ha},{1,0,db,hb},{0,1,dc,hc}},bounds[k],true);polygon=clip(polygon,bounds[k+1],false);const int li=lith((bounds[k]+bounds[k+1])*.5);for(size_t j=1;j+1<polygon.size();++j){const auto&p=polygon[0];const auto&q=polygon[j];const auto&r=polygon[j+1];const double area=t.area*std::fabs((q.x-p.x)*(r.y-p.y)-(q.y-p.y)*(r.x-p.x));if(area>0)out.push_back({{p.h,q.h,r.h,area},li});}}
+    }
+    return out;
+}
 struct EdgeCurve {
     double lo,hi,length,perimeter,distance,n;
-    std::pair<double,double> conveyance(double h)const {
+    std::pair<double,double> conveyance(Head h)const {
         if(h<=lo)return {0,0};double area,wet;
-        if(h<hi){const double d=h-lo;area=.5*length*d*d/(hi-lo);wet=perimeter*d/(hi-lo);}
-        else {area=length*(h-(lo+hi)*.5);wet=perimeter;}
+        const double depth=h.difference(Head(lo)),full=h.difference(Head((lo+hi)*.5));
+        if(h<hi){area=.5*length*depth*depth/(hi-lo);wet=perimeter*depth/(hi-lo);}
+        else {area=length*full;wet=perimeter;}
         const double K=area*std::cbrt((area/wet)*(area/wet))/n;
-        return {K,(h<hi?8.0/3:5.0/3)*K/(h<hi?h-lo:h-(lo+hi)*.5)};
+        return {K,(h<hi?8.0/3:5.0/3)*K/(h<hi?depth:full)};
     }
-    std::pair<double,double> outlet(double h)const {
-        const double a=std::max(0.0,h-lo),b=std::max(0.0,h-hi),co=std::sqrt(9.81)*std::pow(2.0/3,1.5);
+    std::pair<double,double> outlet(Head h)const {
+        const double a=std::max(0.0,h.difference(Head(lo))),b=std::max(0.0,h.difference(Head(hi))),co=std::sqrt(9.81)*std::pow(2.0/3,1.5);
         if(a==0)return {0,0};
         if(hi-lo<1e-9)return {co*length*a*std::sqrt(a),1.5*co*length*std::sqrt(a)};
         return {co*2*length*(a*a*std::sqrt(a)-b*b*std::sqrt(b))/(5*(hi-lo)),co*length*(a*std::sqrt(a)-b*std::sqrt(b))/(hi-lo)};
     }
-    std::array<double,3> flux(double a,double b,bool one_way=false)const {
+    std::array<double,3> flux(Head a,Head b,bool one_way=false)const {
         if(one_way && a<b)return {0,0,0};
         if(a==b){const double derivative=one_way?0:conveyance(a).first/std::sqrt(distance*1e-5);return {0,derivative,-derivative};}
-        const bool forward=a>b;const double up=forward?a:b,down=std::max(lo,forward?b:a),drop=up-down;
+        const bool forward=a>b;const Head up=forward?a:b,down=max_head(Head(lo),forward?b:a);const double drop=up-down;
         if(drop<=0)return {0,0,0};const auto[K,dK]=conveyance(up);
         // Micrometre-scale smoothing regularizes zero-gradient lake faces;
         // it changes no terrain or storage geometry and has no depth target.
@@ -76,9 +118,9 @@ struct EdgeCurve {
     }
 };
 struct FlowEdge {int a,b,face;bool one_way=false;double invert=-1e100;};
-std::array<double,3> edge_flux(const FlowEdge&e,const EdgeCurve&g,double a,double b) {
+std::array<double,3> edge_flux(const FlowEdge&e,const EdgeCurve&g,Head a,Head b) {
     if(e.b<0 && e.invert<-1e90){const auto q=g.outlet(a);return {q.first,q.second,0};}
-    auto q=g.flux(a,std::max(e.invert,b),e.one_way);if(e.b>=0 && b<e.invert)q[2]=0;return q;
+    auto q=g.flux(a,max_head(Head(e.invert),b),e.one_way);if(e.b>=0 && b<e.invert)q[2]=0;return q;
 }
 struct ILU {
     std::vector<int> offsets,columns,diagonal;
@@ -140,8 +182,10 @@ struct ILU {
 double dot(const std::vector<double>&a,const std::vector<double>&b){double s=0;for(size_t k=0;k<a.size();++k)s+=a[k]*b[k];return s;}
 }
 
-LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double)>&day_frame) {
+std::array<double,3> local_water_precision_probe(double datum){return EdgeCurve{datum-1,datum-1,100,100,50,.035}.flux(Head(datum,1e-12),Head(datum));}
+LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>&day_frame) {
     const size_t nc=m.cells.size(),nd=w.rain_mm.size();
+    if(!m.hydraulic)throw std::invalid_argument("local water: build hydraulic_mesh() after terrain evolution");
     if(!nc || nd!=w.temp_c.size() || w.reference_temp_c.empty() || !(w.climate_rain_mm>0 && w.day_seconds>0 && max_step>0 && initial_depth>=0) || w.seep_m_day.size()!=LI_COUNT)
         throw std::invalid_argument("local water: invalid source forcing or material scenarios");
     for(double v:w.rain_mm)if(!(v>=0) || !std::isfinite(v))throw std::invalid_argument("local water: invalid rainfall");
@@ -154,17 +198,22 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     };
     std::vector<EdgeCurve> face_geometry;std::vector<std::vector<int>> incident(nc);
     for(size_t k=0;k<m.faces.size();++k){const auto&f=m.faces[k];const double a=m.nodes[f.u].rock+m.nodes[f.u].soil,b=m.nodes[f.v].rock+m.nodes[f.v].soil;face_geometry.push_back({std::min(a,b),std::max(a,b),f.length,std::hypot(f.length,b-a),std::max(1e-3,f.distance),manning});incident[f.a].push_back(int(k));if(f.b>=0)incident[f.b].push_back(int(k));}
-    std::vector<double>bottom(nc),annual(nc),rain(nc),pet(nc),height(nc),bfi(nc),seep(nc);std::vector<int>lith(nc),receiver(nc,-1),spring(nc,-1),bin(nc);std::vector<uint8_t>sink(nc),active(nc),visited(nc);
+    std::vector<double>bottom(nc),annual(nc),rain(nc),pet(nc),height(nc),bfi(nc);std::vector<int>lith(nc),pure_lith(nc,-1),receiver(nc,-1),spring(nc,-1),bin(nc);std::vector<uint8_t>sink(nc),active(nc),visited(nc);
+    std::vector<std::array<std::unique_ptr<VolumeCurve>,LI_COUNT>>wet_material(nc);std::vector<uint8_t>material_ready(nc);
+    auto seep_area=[&](int k,Head head){const double area=curve(k).at(head)[1];if(pure_lith[k]>=0)return w.seep_m_day[pure_lith[k]]*area;
+        if(!material_ready[k]){std::array<std::vector<VolumeCurve::Tri>,LI_COUNT>triangles;for(const auto&p:material_triangles(m,k))triangles[p.lith].push_back(p.bed);for(int li=0;li<LI_COUNT;++li)if(!triangles[li].empty())wet_material[k][li]=std::make_unique<VolumeCurve>(std::move(triangles[li]));material_ready[k]=1;}
+        double loss=0;for(int li=0;li<LI_COUNT;++li)if(wet_material[k][li])loss+=w.seep_m_day[li]*wet_material[k][li]->at(head)[1];return loss;};
     double minheight=1e100,maxheight=-1e100,mean_ro=0,total_area=0;
     for(size_t k=0;k<nc;++k) {
-        const auto&cell=m.cells[k];bottom[k]=curve(int(k)).z.front();
-        for(int j:cell.triangles){const auto&t=m.triangles[j];for(int node:{t.a,t.b,t.c}){const auto&v=m.nodes[node];const double a=t.area/3;annual[k]+=a*v.runoff_mm/1000;rain[k]+=a*v.rain_mm/cell.area/1000;pet[k]+=a*v.pet_mm/cell.area/1000;height[k]+=a*(v.rock+v.soil)/cell.area;bfi[k]+=a*v.bfi/cell.area;const int li=lith_at(v.rock,v.top,v.floor,m.strat);seep[k]+=a*w.seep_m_day[li]/cell.area;}}
-        const int center=m.triangles[cell.triangles[0]].a;const auto&v=m.nodes[center];lith[k]=lith_at(v.rock,v.top,v.floor,m.strat);
+        const auto&cell=m.cells[k];bottom[k]=curve(int(k)).z.front();sink[k]=c.get("surface.karst",0)!=0;
+        for(int j:cell.triangles){const auto&t=m.triangles[j];for(int node:{t.a,t.b,t.c}){const auto&v=m.nodes[node];const double a=t.area/3;annual[k]+=a*v.runoff_mm/1000;rain[k]+=a*v.rain_mm/cell.area/1000;pet[k]+=a*v.pet_mm/cell.area/1000;height[k]+=a*(v.rock+v.soil)/cell.area;bfi[k]+=a*v.bfi/cell.area;}}
+        const auto pieces=material_triangles(m,int(k));std::array<double,LI_COUNT>areas{};int count=0,only=-1;for(const auto&p:pieces)areas[p.lith]+=p.bed.area;
+        const double area_roundoff=64*std::numeric_limits<double>::epsilon()*std::max(size_t(1),pieces.size())*cell.area;
+        double other=0;for(int li=0;li<LI_COUNT;++li)if(li!=LI_LIME)other+=areas[li];sink[k]&=other<=area_roundoff;
+        lith[k]=int(std::max_element(areas.begin(),areas.end())-areas.begin());for(int li=0;li<LI_COUNT;++li)if(areas[li]>area_roundoff){++count;only=li;}if(count==1)pure_lith[k]=only;
         // Inherit the source's conceptual karst receivers, with no surface
         // storage in an exposed conduit cell. Entrance and return fluxes are
         // one shared transfer; return head can block it. No conduit is invented.
-        sink[k]=c.get("surface.karst",0)!=0;
-        for(int node:cell.vertices)sink[k]&=lith_at(m.nodes[node].rock,m.nodes[node].top,m.nodes[node].floor,m.strat)==LI_LIME;
         minheight=std::min(minheight,height[k]);maxheight=std::max(maxheight,height[k]);mean_ro+=annual[k];total_area+=cell.area;
     }
     std::vector<double>filled(nc,1e100),acc=annual;std::vector<int>order;using Item=std::pair<double,int>;std::priority_queue<Item,std::vector<Item>,std::greater<Item>>heap;
@@ -174,7 +223,28 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     for(auto it=order.rbegin();it!=order.rend();++it)if(receiver[*it]>=0)acc[receiver[*it]]+=acc[*it];
     const double rbar=mean_ro/total_area,channel_area=c.get("hydro.stream_min_km2",.3)*1e6;
     for(int k:order){const int r=receiver[k];spring[k]=sink[k]?(r<0?-1:(sink[r]?spring[r]:r)):-1;active[k]=!sink[k] && (acc[k]/std::max(1e-9,rbar)>=channel_area || filled[k]-bottom[k]>1e-3);}
-    const auto initial_active=active;for(const auto&f:m.faces)if(f.b>=0){if(initial_active[f.a] && !sink[f.b])active[f.b]=1;if(initial_active[f.b] && !sink[f.a])active[f.a]=1;}
+    // Every actual return spring owns a surface inventory, including springs
+    // below the river-classification threshold. Do not bypass their storage.
+    for(size_t k=0;k<nc;++k)if(sink[k] && spring[k]>=0)active[spring[k]]=1;
+    std::vector<int>basin(nc);for(int k:order)basin[k]=receiver[k]>=0?basin[receiver[k]]:k;
+    std::set<int>selected;std::vector<uint8_t>included(nc,1);
+    if(!w.study_points.empty()) {
+        if(w.study_points.size()%2)throw std::invalid_argument("local water: invalid study points");
+        auto delivered=annual;for(auto it=order.rbegin();it!=order.rend();++it){const int k=*it,r=sink[k]?spring[k]:receiver[k];if(r>=0)delivered[r]+=delivered[k];if(sink[k])delivered[k]=0;}
+        int main=-1;for(size_t k=0;k<nc;++k)if(receiver[k]<0 && !sink[k] && (main<0 || delivered[k]>delivered[main]))main=int(k);
+        if(main>=0)selected.insert(basin[main]);
+        for(size_t p=0;p<w.study_points.size();p+=2){const double x=w.study_points[p],z=w.study_points[p+1];int best=-1;double distance=1e100;
+            for(size_t k=0;k<nc;++k){const auto&cell=m.cells[k];const double d=std::hypot(cell.x-x,cell.z-z);bool inside=false;
+                for(int ti:cell.triangles){const auto&t=m.triangles[ti];const auto&a=m.nodes[t.a];const auto&b=m.nodes[t.b];const auto&c=m.nodes[t.c];auto cross=[&](const LocalNode&p,const LocalNode&q){return(q.x-p.x)*(z-p.z)-(q.z-p.z)*(x-p.x);};const double ca=cross(a,b),cb=cross(b,c),cc=cross(c,a),eps=1e-8*t.area;if(std::min({ca,cb,cc})>=-eps || std::max({ca,cb,cc})<=eps){inside=true;break;}}
+                if(inside){best=int(k);break;}if(d<distance){distance=d;best=int(k);}}
+            if(best>=0)selected.insert(basin[best]);}
+        for(int root:w.extra_basins){if(root<0 || root>=int(nc) || basin[root]!=root)throw std::invalid_argument("local water: invalid extra basin");selected.insert(root);}
+        bool changed=true;while(changed){changed=false;for(size_t k=0;k<nc;++k)if(sink[k] && spring[k]>=0 && selected.count(basin[k])!=selected.count(basin[spring[k]])){changed|=selected.insert(basin[k]).second;changed|=selected.insert(basin[spring[k]]).second;}}
+        for(size_t k=0;k<nc;++k)included[k]=selected.count(basin[k])!=0;
+    }else for(size_t k=0;k<nc;++k)if(receiver[k]<0)selected.insert(int(k));
+    for(size_t k=0;k<nc;++k)active[k]&=included[k];
+    const auto initial_active=active;for(const auto&f:m.faces)if(f.b>=0 && included[f.a] && included[f.b]){if(initial_active[f.a] && !sink[f.b])active[f.b]=1;if(initial_active[f.b] && !sink[f.a])active[f.a]=1;}
+    std::vector<int>divide_faces;for(size_t k=0;k<m.faces.size();++k){const auto&f=m.faces[k];if(f.b>=0 && included[f.a]!=included[f.b])divide_faces.push_back(int(k));}
     const int bands=std::max(1,c.geti("rivers.bands")),nb=LI_COUNT*bands;std::vector<double>weight(nb),hsum(nb),bsum(nb);
     for(size_t k=0;k<nc;++k){bin[k]=lith[k]*bands+std::min(bands-1,int(bands*(height[k]-minheight)/std::max(1.0,maxheight-minheight)));weight[bin[k]]+=annual[k];hsum[bin[k]]+=annual[k]*height[k];bsum[bin[k]]+=annual[k]*bfi[k];}
     std::vector<std::vector<double>> response(nb,std::vector<double>(nd));const auto recession=c.list("water.recession_days");
@@ -182,60 +252,68 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         for(size_t d=0;d<nd;++d){const double t=w.temp_c[d]+lapse*(w.reference_height_m-bh)/1000;double liquid=t<=c.get("rivers.snow_t_c")?0:w.rain_mm[d];if(t<=c.get("rivers.snow_t_c"))snow+=w.rain_mm[d];const double melt=std::min(snow,c.get("rivers.ddf_mm")*std::max(0.0,t-c.get("rivers.melt_t_c")));snow-=melt;liquid+=melt;fast+=(1-bf)*liquid/w.climate_rain_mm;slow+=bf*liquid/w.climate_rain_mm;response[b][d]=af*fast+as*slow;fast*=1-af;slow*=1-as;}}
     std::vector<double>heat(nc);for(size_t k=0;k<nc;++k)for(double t:w.reference_temp_c)heat[k]+=std::pow(std::max(0.0,t+lapse*(w.reference_height_m-height[k])/1000),1.514);
     LocalWaterResult result;result.snapshot_days=snapshots;std::sort(result.snapshot_days.begin(),result.snapshot_days.end());result.snapshot_days.erase(std::unique(result.snapshot_days.begin(),result.snapshot_days.end()),result.snapshot_days.end());
+    result.full_domain_area_m2=total_area;result.selected_basins.assign(selected.begin(),selected.end());
+    for(size_t k=0;k<nc;++k)if(included[k]){result.model_cells.push_back(int(k));result.modeled_area_m2+=m.cells[k].area;}
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
-    std::vector<double>volume(nc),level=bottom;
-    for(int k:w.initial_active){if(k<0 || k>=int(nc) || sink[k])throw std::invalid_argument("local water: invalid restart active cell");active[k]=1;}
+    if((!w.initial_head_hi.empty() || !w.initial_head_lo.empty()) && (w.initial_head_hi.size()!=nc || w.initial_head_lo.size()!=nc))throw std::invalid_argument("local water: invalid compensated restart head size");
+    std::vector<double>volume(nc);std::vector<Head>level;for(double h:bottom)level.emplace_back(h);
+    for(int k:w.initial_active){if(k<0 || k>=int(nc) || sink[k] || !included[k])throw std::invalid_argument("local water: invalid restart active cell");active[k]=1;}
     for(size_t k=0;k<nc;++k){
+        if(!included[k]){if(!w.initial_volumes.empty() && w.initial_volumes[k]>0)throw std::invalid_argument("local water: restart stock outside modeled basin");continue;}
         if(!w.initial_volumes.empty()){
             if(!(w.initial_volumes[k]>=0) || !std::isfinite(w.initial_volumes[k]) || (sink[k] && w.initial_volumes[k]>0))throw std::invalid_argument("local water: invalid restart volume");
-            volume[k]=w.initial_volumes[k];level[k]=curve(int(k)).level(volume[k]);if(volume[k]>0)active[k]=1;
-        }else if(active[k] && (initial_depth>0 || std::isfinite(w.initial_level_z))){level[k]=std::isfinite(w.initial_level_z)?std::max(bottom[k],w.initial_level_z):bottom[k]+initial_depth;volume[k]=curve(int(k)).at(level[k])[0];}
+            volume[k]=w.initial_volumes[k];level[k]=w.initial_head_hi.empty()?curve(int(k)).level(volume[k]):Head(w.initial_head_hi[k],w.initial_head_lo[k]);if(volume[k]>0)active[k]=1;
+            if(!std::isfinite(level[k].hi+level[k].lo) || level[k]<bottom[k] || std::fabs(curve(int(k)).at(level[k])[0]-volume[k])>std::max(1e-6,volume[k]*1e-8))throw std::invalid_argument("local water: restart head/inventory mismatch");
+        }else if(active[k] && (initial_depth>0 || std::isfinite(w.initial_level_z))){level[k]=std::isfinite(w.initial_level_z)?Head(std::max(bottom[k],w.initial_level_z)):Head(bottom[k])+initial_depth;volume[k]=curve(int(k)).at(level[k])[0];}
         result.initial+=volume[k];
     }
-    result.mean_transfer_m3s.assign(m.faces.size(),0);result.face_from.resize(m.faces.size());result.face_to.resize(m.faces.size());
+    result.mean_transfer_m3s.assign(m.faces.size(),0);result.mean_absolute_transfer_m3s.assign(m.faces.size(),0);result.face_from.resize(m.faces.size());result.face_to.resize(m.faces.size());
     for(size_t k=0;k<m.faces.size();++k){const auto&f=m.faces[k];result.face_from[k]=sink[f.a]?spring[f.a]:f.a;result.face_to[k]=f.b<0?-1:(sink[f.b]?spring[f.b]:f.b);}
     std::vector<int>ids,index(nc,-1),owner(nc,-1);std::vector<FlowEdge>edges;std::vector<std::vector<double>>upstream;
     auto rebuild=[&]() {
         ids.clear();std::fill(index.begin(),index.end(),-1);for(size_t k=0;k<nc;++k)if(active[k]){index[k]=int(ids.size());ids.push_back(int(k));}
-        for(int k:order){const int r=sink[k]?spring[k]:receiver[k];owner[k]=active[k]?index[k]:(r>=0?owner[r]:-1);}
+        for(int k:order){const int r=sink[k]?spring[k]:receiver[k];owner[k]=included[k]?(active[k]?index[k]:(r>=0?owner[r]:-1)):-1;}
         upstream.assign(ids.size(),std::vector<double>(nb,0));
-        for(size_t k=0;k<nc;++k)if(!active[k] && owner[k]>=0)upstream[owner[k]][bin[k]]+=annual[k];
+        for(size_t k=0;k<nc;++k)if(included[k] && !active[k] && owner[k]>=0)upstream[owner[k]][bin[k]]+=annual[k];
         edges.clear();
-        for(size_t j=0;j<m.faces.size();++j){const auto&f=m.faces[j];if(f.b<0){if(active[f.a])edges.push_back({index[f.a],-1,int(j),true,-1e100});continue;}
+        for(size_t j=0;j<m.faces.size();++j){const auto&f=m.faces[j];if(f.b<0){if(active[f.a])edges.push_back({index[f.a],-1,int(j),true,-1e100});continue;}if(!included[f.a] || !included[f.b])continue;
             if(active[f.a] && active[f.b])edges.push_back({index[f.a],index[f.b],int(j),false,-1e100});
             else if(active[f.a] && sink[f.b])edges.push_back({index[f.a],owner[f.b],int(j),true,bottom[f.b]});
             else if(active[f.b] && sink[f.a])edges.push_back({index[f.b],owner[f.a],int(j),true,bottom[f.a]});}
         edges.erase(std::remove_if(edges.begin(),edges.end(),[](const FlowEdge&e){return e.a==e.b;}),edges.end());
     };rebuild();
     const bool trace=c.get("local.water_trace",0)!=0;
-    if(trace)std::cerr<<"local-water setup cells="<<nc<<" active="<<ids.size()<<" edges="<<edges.size()<<std::endl;
-    std::vector<double>guess=level;
+    if(trace)std::cerr<<"local-water setup cells="<<nc<<" modeled="<<result.model_cells.size()<<" area_km2="<<result.modeled_area_m2/1e6<<" active="<<ids.size()<<" edges="<<edges.size()<<std::endl;
+    std::vector<Head>guess=level;
     double step=w.initial_step_seconds>0?std::min(max_step,w.initial_step_seconds):std::min(max_step,w.day_seconds);
+    auto capture_moment=[&](int day){result.moment_day=day;result.moment_seconds=w.moment_seconds;result.moment_volume=volume;result.moment_stage.resize(nc);result.moment_low.resize(nc);for(size_t k=0;k<nc;++k){result.moment_stage[k]=level[k].hi;result.moment_low[k]=level[k].lo;}result.moment_flow.assign(m.faces.size(),0);for(const auto&e:edges){const auto q=edge_flux(e,face_geometry[e.face],level[ids[e.a]],e.b>=0?level[ids[e.b]]:Head(e.invert));result.moment_flow[e.face]=q[0]*(ids[e.a]==m.faces[e.face].a?1:-1);}};
     for(size_t day=size_t(w.start_day);day<nd;++day) {
         double elapsed=0,day_input=0,day_evap=0,day_seep=0,day_out=0;
+        bool midday_saved=false;if(int(day)==w.moment_day && w.moment_seconds==0)capture_moment(int(day));
         std::map<int,double>face_out;
         while(elapsed<w.day_seconds-1e-6) {
-            const double dt=std::min(step,w.day_seconds-elapsed),fraction=dt/w.day_seconds;const size_t n=ids.size();
-            std::vector<double>old(n),h(n),input(n),et(n),ep(n),sk(n),loss(n);
+            double stop=w.day_seconds;
+            if(day>=size_t(std::max(0,w.evaluation_start_day)) && elapsed<w.day_seconds*.5-1e-6)stop=std::min(stop,w.day_seconds*.5);
+            if(int(day)==w.moment_day && elapsed<w.moment_seconds-1e-6)stop=std::min(stop,w.moment_seconds);
+            const double dt=std::min(step,stop-elapsed),fraction=dt/w.day_seconds;const size_t n=ids.size();
+            std::vector<double>old(n),input(n),et(n),ep(n),sk(n),loss(n);std::vector<Head>h(n);
             double bypass=0;
-            for(size_t k=0;k<nc;++k)if(!active[k] && owner[k]<0)bypass+=annual[k]*response[bin[k]][day]*fraction;
+            for(size_t k=0;k<nc;++k)if(included[k] && !active[k] && owner[k]<0)bypass+=annual[k]*response[bin[k]][day]*fraction;
             for(size_t j=0;j<n;++j){const int k=ids[j];const auto&g=curve(k);old[j]=volume[k];const double wet=g.at(level[k])[1];double land=annual[k]*response[bin[k]][day];for(int b=0;b<nb;++b)input[j]+=upstream[j][b]*response[b][day];input[j]+=(land*(1-wet/m.cells[k].area)+rain[k]*w.rain_mm[day]/w.climate_rain_mm*wet);input[j]*=fraction;
-                ep[j]=heat[k]>0?pet[k]*std::pow(std::max(0.0,w.temp_c[day]+lapse*(w.reference_height_m-height[k])/1000),1.514)/heat[k]*fraction:0;sk[j]=seep[k]*fraction;et[j]=ep[j]+sk[j];loss[j]=std::min(et[j]*wet,old[j]+input[j]);h[j]=guess[k];}
+                ep[j]=heat[k]>0?pet[k]*std::pow(std::max(0.0,w.temp_c[day]+lapse*(w.reference_height_m-height[k])/1000),1.514)/heat[k]*fraction:0;sk[j]=wet>0?seep_area(k,level[k])/wet*fraction:0;et[j]=ep[j]+sk[j];loss[j]=std::min(et[j]*wet,old[j]+input[j]);h[j]=guess[k];}
             std::vector<std::vector<int>>node_edges(n);for(size_t j=0;j<edges.size();++j){node_edges[edges[j].a].push_back(int(j));if(edges[j].b>=0)node_edges[edges[j].b].push_back(int(j));}
-            auto scalar=[&](int j,double head) {
-                const auto v=curve(ids[j]).at(head);double f=v[0]-old[j]-input[j]+loss[j],derivative=v[1];
-                for(int ei:node_edges[j]){const auto&e=edges[ei];const auto&fg=face_geometry[e.face];const double a=e.a==j?head:h[e.a],b=e.b==j?head:(e.b>=0?h[e.b]:e.invert);std::array<double,3>q_;
-                    if(e.b<0 && e.invert<-1e90){const auto q=fg.outlet(a);q_={q.first,q.second,0};}
-                    else {q_=fg.flux(a,std::max(e.invert,b),e.one_way);if(e.b>=0 && b<e.invert)q_[2]=0;}
-                    if(e.a==j){f+=dt*q_[0];derivative+=dt*q_[1];}else{f-=dt*q_[0];derivative-=dt*q_[2];}}
-                return std::pair<double,double>{f,derivative};
+            auto scalar=[&](int j,Head head) {
+                const auto v=curve(ids[j]).at(head);double f=v[0]-old[j]-input[j]+loss[j],derivative=v[1],gross=v[0]+old[j]+input[j]+loss[j];
+                for(int ei:node_edges[j]){const auto&e=edges[ei];const auto&fg=face_geometry[e.face];const Head a=e.a==j?head:h[e.a],b=e.b==j?head:(e.b>=0?h[e.b]:Head(e.invert));const auto q_=edge_flux(e,fg,a,b);
+                    gross+=dt*std::fabs(q_[0]);if(e.a==j){f+=dt*q_[0];derivative+=dt*q_[1];}else{f-=dt*q_[0];derivative-=dt*q_[2];}}
+                return std::array<double,3>{f,derivative,gross};
             };
             auto local_root=[&](int j) {
-                const double bottom_=bottom[ids[j]];double lo=bottom_,hi=std::max(h[j],bottom_+1);
-                if(scalar(j,lo).first>=0){h[j]=lo;return;}
-                while(scalar(j,hi).first<0)hi=lo+2*(hi-lo);
-                double x=std::clamp(h[j],lo,hi),best=x,error=INFINITY;
-                for(int k=0;k<60;++k){const auto[f,derivative]=scalar(j,x);if(std::fabs(f)<error){best=x;error=std::fabs(f);}if(std::fabs(f)<=1e-8*std::max(1.0,old[j]+input[j])+4*derivative*(std::nextafter(x,INFINITY)-x))break;if(f>0)hi=x;else lo=x;const double next=derivative>0?x-f/derivative:(lo+hi)*.5;if(next==x)break;x=next>lo && next<hi?next:(lo+hi)*.5;}
+                const double bottom_=bottom[ids[j]];Head lo(bottom_),hi=max_head(h[j],Head(bottom_)+1);
+                if(scalar(j,lo)[0]>=0){h[j]=lo;return;}
+                while(scalar(j,hi)[0]<0)hi=lo+2*(hi-lo);
+                Head x=std::clamp(h[j],lo,hi),best=x;double error=INFINITY;
+                for(int k=0;k<60;++k){const auto f=scalar(j,x);if(std::fabs(f[0])<error){best=x;error=std::fabs(f[0]);}if(std::fabs(f[0])<=1e-13*std::max(1.0,old[j]+input[j])+32*std::numeric_limits<double>::epsilon()*f[2])break;if(f[0]>0)hi=x;else lo=x;const Head next=f[1]>0?x-f[0]/f[1]:lo+(hi-lo)*.5;if(next==x)break;x=next>lo && next<hi?next:lo+(hi-lo)*.5;}
                 h[j]=best;
             };
             // Warm-start along the receiving graph. Storing a whole step's
@@ -244,11 +322,9 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it])local_root(index[*it]);
             std::vector<double>res(n),diag(n),capacity(n),qa(edges.size()),qb(edges.size()),q(edges.size()),scaling(n);
             double merit=0;
-            auto evaluate=[&](const std::vector<double>&x,bool jacobian) {
+            auto evaluate=[&](const std::vector<Head>&x,bool jacobian) {
                 for(size_t j=0;j<n;++j){const auto f=curve(ids[j]).at(x[j]);res[j]=f[0]-old[j]-input[j]+loss[j];if(jacobian){scaling[j]=std::max(1.0,old[j]+input[j]);capacity[j]=f[1];diag[j]=std::max(1e-9,f[1]);}}
-                for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];const auto&fg=face_geometry[e.face];std::array<double,3>f;
-                    if(e.b<0 && e.invert<-1e90){const auto z=fg.outlet(x[e.a]);f={z.first,z.second,0};}
-                    else {const double downstream=e.b>=0?std::max(e.invert,x[e.b]):e.invert;f=fg.flux(x[e.a],downstream,e.one_way);if(e.b>=0 && x[e.b]<e.invert)f[2]=0;}
+                for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];const auto f=edge_flux(e,face_geometry[e.face],x[e.a],e.b>=0?x[e.b]:Head(e.invert));
                     q[j]=f[0];res[e.a]+=dt*f[0];if(jacobian)scaling[e.a]+=dt*std::fabs(f[0]);if(e.b>=0){res[e.b]-=dt*f[0];if(jacobian)scaling[e.b]+=dt*std::fabs(f[0]);}
                     if(jacobian){qa[j]=dt*f[1];qb[j]=dt*f[2];diag[e.a]+=qa[j];if(e.b>=0)diag[e.b]-=qb[j];}
                 }
@@ -261,21 +337,14 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 // It changes only the iterate, never the accepted inventory.
                 if(nonlinear%5==0){for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it])local_root(index[*it]);for(int k:order)if(active[k])local_root(index[k]);}
                 const double norm=evaluate(h,true),old_merit=merit;++result.iterations;
-                if(trace && nonlinear%10==0){size_t worst=0;for(size_t j=1;j<n;++j)if(std::fabs(res[j])/scaling[j]>std::fabs(res[worst])/scaling[worst])worst=j;const double eps=1e-6;const double numerical=(scalar(int(worst),h[worst]+eps).first-scalar(int(worst),h[worst]-eps).first)/(2*eps);std::cerr<<"local-water day="<<day<<" elapsed="<<elapsed<<" dt="<<dt<<" active="<<n<<" iteration="<<nonlinear<<" residual="<<norm<<" cell="<<ids[worst]<<" head="<<h[worst]<<" bottom="<<bottom[ids[worst]]<<" F="<<res[worst]<<" old="<<old[worst]<<" input="<<input[worst]<<" diagonal="<<diag[worst]<<" numerical="<<numerical<<" scalar_delta="<<scalar(int(worst),h[worst]).first-res[worst]<<std::endl;}
-                // Absolute world elevations lose roughly one ulp when heads
-                // are added/subtracted. Near a level lake the face Jacobian
-                // can amplify that representation error above 1e-8 m3 even
-                // for an exact solution. Bound its propagated roundoff, rather
-                // than shrinking physical timesteps to fit an impossible
-                // residual. Accepted volumes still use each shared flux once;
-                // the independent conservative stage check below is unchanged.
-                std::vector<double>roundoff(n);
-                for(size_t j=0;j<n;++j)roundoff[j]=diag[j]*(std::nextafter(h[j],INFINITY)-h[j]);
-                for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];if(e.b>=0){roundoff[e.a]+=std::fabs(qb[j])*(std::nextafter(h[e.b],INFINITY)-h[e.b]);roundoff[e.b]+=std::fabs(qa[j])*(std::nextafter(h[e.a],INFINITY)-h[e.a]);}}
-                bool representable=true;for(size_t j=0;j<n;++j)if(std::fabs(res[j])>1e-8*scaling[j]+4*roundoff[j]){representable=false;break;}
+                if(trace && n>0 && nonlinear%10==0){size_t worst=0;for(size_t j=1;j<n;++j)if(std::fabs(res[j])/scaling[j]>std::fabs(res[worst])/scaling[worst])worst=j;const double eps=1e-6;const double numerical=(scalar(int(worst),h[worst]+eps)[0]-scalar(int(worst),h[worst]-eps)[0])/(2*eps);std::cerr<<"local-water day="<<day<<" elapsed="<<elapsed<<" dt="<<dt<<" active="<<n<<" iteration="<<nonlinear<<" residual="<<norm<<" cell="<<ids[worst]<<" head="<<h[worst]<<" low="<<h[worst].lo<<" bottom="<<bottom[ids[worst]]<<" F="<<res[worst]<<" old="<<old[worst]<<" input="<<input[worst]<<" diagonal="<<diag[worst]<<" numerical="<<numerical<<" scalar_delta="<<scalar(int(worst),h[worst])[0]-res[worst]<<std::endl;}
+                // Heads retain the sub-ulp pressure difference explicitly.
+                // Only ordinary volume/flux arithmetic roundoff enters the
+                // residual bound; absolute-elevation ulps are not a waiver.
+                bool representable=true;for(size_t j=0;j<n;++j){const double v=curve(ids[j]).at(h[j])[0],tolerance_=1e-12*std::max(1.0,old[j]+input[j]+v)+64*std::numeric_limits<double>::epsilon()*scaling[j];if(std::fabs(res[j])>tolerance_){representable=false;break;}}
                 if(representable){converged=true;break;}
                 bool seeded=false;
-                for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it]){const int j=index[*it];if(h[j]<=bottom[*it]+1e-10 && res[j]<-1e-8){local_root(j);seeded=true;}}
+                for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it]){const int j=index[*it];if(h[j]<=bottom[*it]+1e-10 && res[j]<-1e-12){local_root(j);seeded=true;}}
                 if(seeded)continue;
                 std::vector<double>rhs(n),delta(n,0);for(size_t j=0;j<n;++j)rhs[j]=-res[j]/scaling[j];
                 preconditioner.factor(diag,capacity,edges,qa,qb);
@@ -296,10 +365,10 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                     for(size_t j=0;j<n;++j){delta[j]+=alpha*ph[j]+omega*sh[j];r[j]=s[j]-omega*t[j];}
                     if(std::sqrt(dot(r,r))<1e-7*initial || std::fabs(omega)<1e-30)break;rho_old=rho;
                 }
-                if(trace && nonlinear%10==0){std::vector<double>check(n);multiply(delta,check);for(size_t j=0;j<n;++j)check[j]-=rhs[j];size_t dry_negative=0,below=0;double ratio=0;for(size_t j=0;j<n;++j){const double depth=h[j]-bottom[ids[j]];dry_negative+=depth<1e-10 && delta[j]<-1e-10;below+=delta[j]<-depth;ratio=std::max(ratio,std::fabs(delta[j])/std::max(1e-10,depth));}std::cerr<<"local-water linear relative="<<std::sqrt(dot(check,check))/std::max(1e-100,initial)<<" ilu="<<preconditioner.valid<<" dry_negative="<<dry_negative<<" below="<<below<<" relative_step="<<ratio<<std::endl;}
-                double scale=1;bool accepted=false;std::vector<double>candidate(n);
+                if(trace && nonlinear%10==0){std::vector<double>check(n);multiply(delta,check);for(size_t j=0;j<n;++j)check[j]-=rhs[j];std::cerr<<"local-water linear relative="<<std::sqrt(dot(check,check))/std::max(1e-100,initial)<<" ilu="<<preconditioner.valid<<std::endl;}
+                double scale=1;bool accepted=false;std::vector<Head>candidate(n);
                 for(int line=0;line<18;++line){for(size_t j=0;j<n;++j){
-                    candidate[j]=std::max(bottom[ids[j]],h[j]+scale*delta[j]);
+                    candidate[j]=max_head(Head(bottom[ids[j]]),h[j]+scale*delta[j]);
                 }evaluate(candidate,false);if(merit<old_merit){h.swap(candidate);accepted=true;break;}scale*=.5;}
                 if(trace && nonlinear%10==0)std::cerr<<"local-water line scale="<<scale<<" accepted="<<accepted<<std::endl;
                 if(!accepted)break;
@@ -308,7 +377,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             // Activate an actual wetted neighbour before accepting a transfer;
             // the new dry cell starts at zero volume and the step is re-solved.
             bool expanded=false;std::vector<int>add;
-            for(const auto&f:m.faces)if(f.b>=0 && active[f.a]!=active[f.b]){const int a=active[f.a]?f.a:f.b,b=active[f.a]?f.b:f.a;if(!sink[b] && h[index[a]]>face_geometry[&f-m.faces.data()].lo+1e-7)add.push_back(b);}
+            for(const auto&f:m.faces)if(f.b>=0 && included[f.a] && included[f.b] && active[f.a]!=active[f.b]){const int a=active[f.a]?f.a:f.b,b=active[f.a]?f.b:f.a;if(!sink[b] && h[index[a]]>face_geometry[&f-m.faces.data()].lo+1e-7)add.push_back(b);}
             for(int k:add){active[k]=1;expanded=true;}
             if(expanded){for(size_t j=0;j<n;++j)guess[ids[j]]=h[j];rebuild();if(trace)std::cerr<<"local-water expanded="<<ids.size()<<std::endl;continue;}
             evaluate(h,false);std::vector<double>next=old;
@@ -317,24 +386,31 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];const double transfer=q[j]*dt;next[e.a]-=transfer;if(e.b>=0)next[e.b]+=transfer;else trial_out+=transfer;}
             bool positive=true;for(size_t j=0;j<n;++j)if(next[j]<-1e-6)positive=false;
             if(!positive){step=dt*.5;++result.retries;if(step<.25)throw std::runtime_error("local water: negative accepted availability");continue;}
-            std::vector<double>new_level(n),new_loss(n);double correction=0;
+            std::vector<Head>new_level(n);std::vector<double>new_loss(n);double correction=0;
             for(size_t j=0;j<n;++j){new_loss[j]=std::min(std::max(0.0,next[j]),loss[j]);new_level[j]=curve(ids[j]).level(std::max(0.0,next[j]-new_loss[j]));correction=std::max(correction,std::fabs(new_level[j]-h[j]));}
             if(correction>c.get("surface.gs_tol_m")){if(trace)std::cerr<<"local-water retry correction="<<correction<<std::endl;step=dt*.5;++result.retries;if(step<.25)throw std::runtime_error("local water: conservative volume/stage correction exceeds tolerance");continue;}
+            std::set<int>expand_basins;
+            for(int fi:divide_faces){const auto&f=m.faces[fi];const int a=included[f.a]?f.a:f.b,b=included[f.a]?f.b:f.a,j=index[a];if(j<0 || next[j]-new_loss[j]<=1e-10)continue;const double freeboard=Head(face_geometry[fi].lo)-h[j];if(freeboard<-1e-7)expand_basins.insert(basin[b]);result.minimum_divide_freeboard_m=std::min(result.minimum_divide_freeboard_m,freeboard);++result.divide_tests;}
+            if(!expand_basins.empty()){std::string error="local water: expand_basins=";for(int root:expand_basins)error+=std::to_string(root)+",";throw std::runtime_error(error);}
             day_out+=trial_out;
-            if(day>=size_t(std::max(w.start_day,w.evaluation_start_day)))for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];result.mean_transfer_m3s[e.face]+=q[j]*dt*(ids[e.a]==m.faces[e.face].a?1:-1);}
+            if(day>=size_t(std::max(w.start_day,w.evaluation_start_day)))for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];const double transfer=std::fabs(q[j])*dt;result.mean_transfer_m3s[e.face]+=q[j]*dt*(ids[e.a]==m.faces[e.face].a?1:-1);result.mean_absolute_transfer_m3s[e.face]+=transfer;
+                if(e.b>=0 && !e.one_way && transfer>0){const auto&fg=face_geometry[e.face];const Head head=q[j]>0?h[e.a]:h[e.b];const double d=head.difference(Head(fg.lo));if(d>0){const bool partial=head<fg.hi;const double width=partial?fg.length*d/(fg.hi-fg.lo):fg.length,area=partial?.5*width*d:fg.length*head.difference(Head((fg.lo+fg.hi)*.5));if(area>0 && width>0){const double froude=std::fabs(q[j])/(area*std::sqrt(9.81*area/width));result.maximum_surface_froude=std::max(result.maximum_surface_froude,froude);result.surface_face_transfer_m3+=transfer;if(froude>1)result.supercritical_face_transfer_m3+=transfer;}}}}
             for(size_t j=0;j<edges.size();++j)if(edges[j].b<0)face_out[edges[j].face]+=q[j]*dt;
-            for(size_t j=0;j<n;++j){const int k=ids[j];const double actual_loss=new_loss[j],evap=et[j]>0?actual_loss*ep[j]/et[j]:0;next[j]=std::max(0.0,next[j]-actual_loss);volume[k]=next[j];level[k]=new_level[j];result.max_local_residual=std::max(result.max_local_residual,std::fabs(res[j]));result.max_surface_jump=std::max(result.max_surface_jump,std::fabs(level[k]-h[j]));day_input+=input[j];day_evap+=evap;day_seep+=actual_loss-evap;}
+            for(size_t j=0;j<n;++j){const int k=ids[j];const double actual_loss=new_loss[j],evap=et[j]>0?actual_loss*ep[j]/et[j]:0;next[j]=std::max(0.0,next[j]-actual_loss);volume[k]=next[j];level[k]=h[j];result.max_local_residual=std::max(result.max_local_residual,std::fabs(res[j]));result.max_surface_jump=std::max(result.max_surface_jump,std::fabs(new_level[j]-h[j]));day_input+=input[j];day_evap+=evap;day_seep+=actual_loss-evap;}
             guess=level;day_input+=bypass;day_out+=bypass;elapsed+=dt;++result.substeps;step=std::min(max_step,dt*1.5);
+            if(int(day)==w.moment_day && result.moment_day<0 && std::fabs(elapsed-w.moment_seconds)<1e-6)capture_moment(int(day));
+            if(day_frame && day>=size_t(std::max(0,w.evaluation_start_day)) && !midday_saved && std::fabs(elapsed-w.day_seconds*.5)<1e-6){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}day_frame(int(day),high,volume,ids,step,low,elapsed);midday_saved=true;}
         }
         double storage=std::accumulate(volume.begin(),volume.end(),0.0);result.total_storage.push_back(storage);result.exit_m3.push_back(day_out);result.input_m3.push_back(day_input);result.evap_m3.push_back(day_evap);result.seep_m3.push_back(day_seep);
         result.input+=day_input;result.evap+=day_evap;result.seep+=day_seep;result.outlet+=day_out;
         result.outlet_faces.emplace_back();result.outlet_volumes.emplace_back();for(const auto&[face,value]:face_out){result.outlet_faces.back().push_back(face);result.outlet_volumes.back().push_back(value);}
-        if(std::find(snapshots.begin(),snapshots.end(),int(day))!=snapshots.end()){result.stages.push_back(level);result.volumes.push_back(volume);}
+        const bool snapshot=std::find(snapshots.begin(),snapshots.end(),int(day))!=snapshots.end(),frame=day_frame && (day>=size_t(std::max(0,w.evaluation_start_day)) || day%20==0 || day+1==nd);
+        if(snapshot || frame){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}if(snapshot){result.stages.push_back(high);result.stages_low.push_back(low);result.volumes.push_back(volume);}if(frame)day_frame(int(day),high,volume,ids,step,low,w.day_seconds);}
         if(progress)progress(int(day),storage);
-        if(day_frame && (day>=size_t(std::max(0,w.evaluation_start_day)) || day%20==0 || day+1==nd))day_frame(int(day),level,volume,ids,step);
     }
     const double duration=(int(nd)-std::max(w.start_day,w.evaluation_start_day))*w.day_seconds;
     for(auto&v:result.mean_transfer_m3s)v/=std::max(1.0,duration);
+    for(auto&v:result.mean_absolute_transfer_m3s)v/=std::max(1.0,duration);
     result.final=std::accumulate(volume.begin(),volume.end(),0.0);result.residual=result.initial+result.input-result.evap-result.seep-result.outlet-result.final;return result;
 }
 }
