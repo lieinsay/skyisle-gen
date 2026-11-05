@@ -53,6 +53,7 @@ void bind_local_watershed(nb::module_& module) {
         .def("state",[](const LocalMesh&m){return state(m);})
         .def("hydraulic_mesh",[](const LocalMesh&m){nb::gil_scoped_release release;return local_hydraulic_mesh(m);})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
+        .def("face_flux",[](const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){const auto q=local_face_flux(m,face,ah,al,bh,bl,n);return arr(std::vector<double>(q.begin(),q.end()));})
         .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
         .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){
             Config tmp;const auto&c=cfg_of(config,tmp);LocalSolidLedger l;
@@ -85,7 +86,7 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("moment_seconds"))w.moment_seconds=num(weather,"moment_seconds");
             Config tmp;const auto&c=cfg_of(config,tmp);LocalWaterResult r;
             {nb::gil_scoped_release release;r=local_water(m,w,c,snapshots,initial,max_step,
-                [&](int day,double volume){if(!progress.is_none()){nb::gil_scoped_acquire acquire;progress(day,volume);}},
+                [&](int day,double volume,double seconds){if(!progress.is_none()){nb::gil_scoped_acquire acquire;progress(day,volume,seconds);}},
                 [&](int day,const std::vector<double>&h,const std::vector<double>&v,const std::vector<int>&active,double step,const std::vector<double>&low,double seconds){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v),arr(active),step,arr(low),seconds);}});}
             nb::dict d;d["snapshot_days"]=r.snapshot_days;d["stages"]=r.stages;d["volumes"]=r.volumes;
             d["stages_low"]=r.stages_low;d["head_precision"]="compensated";
@@ -96,6 +97,8 @@ void bind_local_watershed(nb::module_& module) {
             d["model_cells"]=arr(r.model_cells);d["selected_basins"]=r.selected_basins;
             d["modeled_area_m2"]=r.modeled_area_m2;d["full_domain_area_m2"]=r.full_domain_area_m2;d["minimum_divide_freeboard_m"]=r.minimum_divide_freeboard_m;d["divide_tests"]=r.divide_tests;
             d["maximum_surface_froude"]=r.maximum_surface_froude;d["surface_face_transfer_m3"]=r.surface_face_transfer_m3;d["supercritical_face_transfer_m3"]=r.supercritical_face_transfer_m3;
+            d["smoothing_seconds"]=r.smoothing_seconds;d["linear_seconds"]=r.linear_seconds;d["line_search_seconds"]=r.line_search_seconds;
+            d["direct_factorizations"]=r.direct_factorizations;d["direct_failures"]=r.direct_failures;
 #define WATER_FIELD(x) d[#x]=r.x
             WATER_FIELD(initial);WATER_FIELD(final);WATER_FIELD(input);WATER_FIELD(evap);WATER_FIELD(seep);WATER_FIELD(outlet);WATER_FIELD(residual);WATER_FIELD(max_local_residual);WATER_FIELD(max_surface_jump);WATER_FIELD(substeps);WATER_FIELD(retries);WATER_FIELD(iterations);
 #undef WATER_FIELD

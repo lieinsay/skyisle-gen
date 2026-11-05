@@ -223,3 +223,11 @@ def test_game_moment_and_midday_snapshots_use_their_actual_water_stock():
     assert r['moment_day']==0 and r['moment_seconds']==27000.
     assert r['initial']<sum(r['moment_volume'])<frames[0][1]<r['final']
     assert r['final']-r['initial']==pytest.approx(r['input'],abs=1e-6)
+
+
+def test_flat_initial_volume_is_independent_of_absolute_height_rounding():
+    m=fixture(1);s=m.state();datum=857.2275312161053
+    s['nodes'][:,2]=datum;s['nodes'][:,3]=0;s['nodes'][:,4]=datum+100.;s['nodes'][:,7:10]=0
+    m=_core.local_mesh_restore(s);w=forcing(1);w.update(rain_mm=[0.],day_seconds=1.)
+    r=m.water(w,water_config(),[0],initial_depth=.001,max_step_seconds=1.)
+    assert r['initial']==pytest.approx(float(sum(s['cell_metrics'][:,2]))*.001,abs=1e-9)

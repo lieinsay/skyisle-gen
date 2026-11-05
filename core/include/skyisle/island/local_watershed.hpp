@@ -75,14 +75,17 @@ struct LocalWaterResult {
     int moment_day=-1;
     double moment_seconds=0;
     std::vector<double> moment_stage,moment_low,moment_volume,moment_flow;
+    double smoothing_seconds=0,linear_seconds=0,line_search_seconds=0;
+    int direct_factorizations=0,direct_failures=0;
     double initial=0,final=0,input=0,evap=0,seep=0,outlet=0,residual=0;
     double max_local_residual=0,max_surface_jump=0;
     int substeps=0,retries=0,iterations=0;
 };
 LocalWaterResult local_water(const LocalMesh& mesh,const LocalWaterForcing& forcing,
     const Config& cfg,const std::vector<int>& snapshot_days,double initial_depth=0,
-    double max_step_seconds=3600,const std::function<void(int,double)>& progress={},
+    double max_step_seconds=3600,const std::function<void(int,double,double)>& progress={},
     const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>& day_frame={});
 std::array<double,3> local_water_precision_probe(double datum);
+std::array<double,3> local_face_flux(const LocalMesh& mesh,int face,double head_a_hi,double head_a_lo,double head_b_hi,double head_b_lo,double manning_n);
 std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
 }
