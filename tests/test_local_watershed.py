@@ -72,6 +72,69 @@ def water_config():
     c['hydro']['stream_min_km2']=0.
     return _core.make_config(flat_config(c))
 
+
+def loose_config():
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['surface'].update(window_yr=1.,dt_yr=1.,k_ref=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.,slide_return_yr=0.)
+    flat=flat_config(c);flat['num']['local.loose_repose']=1.
+    return _core.make_config(flat)
+
+
+def test_loose_gravity_motion_preserves_rock_and_internal_solid_stock():
+    m=fixture(4);s=m.state();s['nodes'][:,2]=100.;s['nodes'][:,3]=0.;at=np.argmin(np.sum((s['nodes'][:,:2]-350.)**2,axis=1));s['nodes'][at,3]=100.;m=_core.local_mesh_restore(s);before=m.state()['nodes'];initial=float(np.dot(before[:,6],before[:,3])*.6)
+    ledger=m.evolve(loose_config(),42);after=m.state()['nodes'];final=float(np.dot(after[:,6],after[:,3])*.6)
+    assert np.array_equal(before[:,2],after[:,2]) and np.all(after[:,3]>=0)
+    assert ledger['loose_transfers']>0 and ledger['gravity_out']==0
+    assert final==pytest.approx(initial,abs=1e-6)
+    assert np.max(after[:,3])<100 and ledger['max_loose_slope_excess_m']<=.00100001
+    assert abs(ledger['residual'])<1e-6
+    assert ledger['max_loose_transfer_residual_m3']<1e-7
+
+
+def test_loose_gravity_export_is_counted_once_at_the_fixed_boundary():
+    m=fixture(4);s=m.state();s['nodes'][:,2]=100.;s['nodes'][:,3]=np.where(s['nodes'][:,12]>0,0.,100.);m=_core.local_mesh_restore(s);before=m.state()['nodes'];initial=float(np.dot(before[:,6],before[:,3])*.6)
+    ledger=m.evolve(loose_config(),42);after=m.state()['nodes'];final=float(np.dot(after[:,6],after[:,3])*.6)
+    assert ledger['gravity_out']>0 and ledger['bed_out']==ledger['gravity_out']
+    assert np.array_equal(before[before[:,12]>0,2:4],after[after[:,12]>0,2:4])
+    assert final+ledger['gravity_out']==pytest.approx(initial,abs=1e-5)
+    assert abs(ledger['residual'])<1e-5 and ledger['max_loose_slope_excess_m']<=.00100001
+    assert ledger['max_loose_transfer_residual_m3']<1e-7
+
+
+def test_loose_gravity_does_not_cut_an_unsupported_bare_rock_cliff():
+    m=fixture(4);s=m.state();s['nodes'][:,2]=100.+1.3*s['nodes'][:,0];s['nodes'][:,3]=0.;m=_core.local_mesh_restore(s);before=m.state()['nodes'];ledger=m.evolve(loose_config(),42);after=m.state()['nodes']
+    assert np.array_equal(before[:,2:4],after[:,2:4])
+    assert ledger['loose_transfers']==0 and ledger['gravity_out']==0
+
+
+def test_loose_gravity_keeps_subnormal_stock_within_arithmetic_resolution():
+    m=fixture(2);s=m.state();s['nodes'][:,2]=100.+1.3*s['nodes'][:,0]+.2*s['nodes'][:,1];s['nodes'][:,3]=np.where(s['nodes'][:,12]>0,0.,(np.arange(len(s['nodes']))%7+1)*2e-320);m=_core.local_mesh_restore(s);before=m.state()['nodes'];initial=float(np.dot(before[:,6],before[:,3])*.6)
+    assert initial>0
+    ledger=m.evolve(loose_config(),42);after=m.state()['nodes'];final=float(np.dot(after[:,6],after[:,3])*.6)
+    assert np.all(after[:,3]>=0)
+    underflow=64*np.nextafter(0.,1.)*float(np.sum(before[:,6]))
+    assert abs(final+ledger['gravity_out']-initial)<=underflow
+
+
+def test_creep_donor_limit_never_leaves_negative_loose_stock():
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['surface'].update(window_yr=500.,dt_yr=500.,k_ref=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.,slide_return_yr=0.)
+    m=fixture(4);s=m.state();s['nodes'][:,2]=100.+1.3*s['nodes'][:,0]+.2*s['nodes'][:,1];s['nodes'][:,3]=np.where(s['nodes'][:,12]>0,0.,.01+.003*np.sin(s['nodes'][:,0]));m=_core.local_mesh_restore(s);before=m.state()['nodes'];initial=float(np.dot(before[:,6],before[:,3])*.6)
+    ledger=m.evolve(_core.make_config(flat_config(c)),42);after=m.state()['nodes'];final=float(np.dot(after[:,6],after[:,3])*.6)
+    assert np.all(after[:,3]>=0),float(np.min(after[:,3]))
+    assert final==pytest.approx(initial,abs=1e-8)
+
+
+def test_rock_bank_exhaustion_preserves_nonnegative_loose_stock():
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['surface'].update(window_yr=500.,dt_yr=500.,k_ref=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.,slide_return_yr=1.)
+    for seed in range(8):
+        m=fixture(2);s=m.state();s['nodes'][:,2]=100.+4.*s['nodes'][:,0]+.2*s['nodes'][:,1];s['nodes'][:,3]=np.where(s['nodes'][:,12]>0,0.,.07+.003*np.sin(s['nodes'][:,0]));m=_core.local_mesh_restore(s)
+        ledger=m.evolve(_core.make_config(flat_config(c)),seed);after=m.state()['nodes']
+        assert ledger['bank_events']>0
+        assert np.all(after[:,3]>=0),float(np.min(after[:,3]))
+        assert np.all(after[:,2]>=after[:,5])
+
 def forcing(days=8):
     return dict(rain_mm=[15.]*days,temp_c=[10.]*days,reference_temp_c=[10.]*336,
         climate_rain_mm=1000.,reference_height_m=100.,lapse_c_km=6.5,day_seconds=86400.,evaluation_start_day=0,seep_m_day=[0.]*6)

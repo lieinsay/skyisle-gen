@@ -4,6 +4,7 @@
 #include <functional>
 namespace skyisle::island {
 inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v4-backed-up-surface-storage";
+inline constexpr const char* LOCAL_LOOSE_REPOSE_MODEL_ID="pl-fv-loose-repose-v1";
 struct LocalNode {
     double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
     double runoff_mm=0,rain_mm=0,pet_mm=0,bfi=0;
@@ -37,6 +38,11 @@ struct LocalSolidLedger {
     double fluvial=0,weather=0,failed=0,bed_out=0,fines_out=0,dissolved=0,residual=0;
     double geometry_rock_error=0,geometry_soil_error=0,max_iteration_error=0;
     double max_local_fluvial_residual_m3=0,max_step_solid_residual_m3=0;
+    // gravity_out is a subset of bed_out; loose_face_transfer counts every
+    // conservative face transfer, including repeated passage of material.
+    double gravity_out=0,loose_face_transfer=0,max_loose_slope_excess_m=0;
+    double max_loose_transfer_residual_m3=0;
+    int64_t loose_transfers=0;
     int steps=0,retries=0,bank_events=0;
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,

@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <limits>
 #include <numeric>
 #include <queue>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 namespace skyisle::island {
@@ -180,6 +182,47 @@ double local_coefficient_bound(const LocalMesh&m,const Config&c,double dt) {
     }
     return bound;
 }
+namespace {
+void relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger) {
+    const double angle=c.get("surface.slide_friction_deg")*PI/180,solid=1-m.porosity,tolerance=c.get("surface.gs_tol_m");
+    if(!(angle>0 && angle<PI/2 && solid>0 && tolerance>0))throw std::invalid_argument("local loose transport: invalid friction or numerical tolerance");
+    const double slope=std::tan(angle);std::queue<int>pending;std::vector<uint8_t>queued(m.nodes.size());
+    auto enqueue=[&](int k){if(!queued[k] && !m.nodes[k].boundary && m.nodes[k].soil>0){queued[k]=1;pending.push(k);}};
+    for(size_t k=0;k<m.nodes.size();++k)enqueue(int(k));
+    size_t updates=0;const size_t maximum=std::max(size_t(1000),m.edges.size()*64);
+    while(!pending.empty()) {
+        const int hi=pending.front();pending.pop();queued[hi]=0;auto&a=m.nodes[hi];
+        if(a.soil<=0)continue;
+        for(int p=m.offsets[hi];p<m.offsets[hi+1];++p) {
+            const int lo=m.adjacent[p];auto&b=m.nodes[lo];const auto&edge=m.edges[m.edge_index[p]];
+            const double excess=(a.rock+a.soil)-(b.rock+b.soil)-slope*edge.length;
+            if(excess<=tolerance)continue;
+            const double available=a.soil*a.area,inverse_area=1/a.area+(b.boundary?0:1/b.area);
+            const double moved=std::min(available,excess/inverse_area);if(!(moved>0))continue;
+            const double before_a=a.soil,before_b=b.soil;
+            a.soil=moved==available?0:std::min(before_a,(available-moved)/a.area);
+            if(b.boundary){ledger.gravity_out+=moved*solid;ledger.bed_out+=moved*solid;}
+            else b.soil+=moved/b.area;
+            const double from=solid*a.area*(before_a-a.soil),to=b.boundary?solid*moved:solid*b.area*(b.soil-before_b);
+            const double residual=std::fabs(from-to),roundoff=64*std::numeric_limits<double>::epsilon()*solid*(a.area*(before_a+a.soil)+(b.boundary?moved:b.area*(before_b+b.soil)));
+            ledger.max_loose_transfer_residual_m3=std::max(ledger.max_loose_transfer_residual_m3,residual);
+            if(residual>roundoff){std::ostringstream message;message.precision(17);message<<"local loose transport: face inventory transfer lost material; from="<<from<<" to="<<to<<" residual="<<residual<<" roundoff="<<roundoff<<" hi="<<hi<<" lo="<<lo<<" area_a="<<a.area<<" area_b="<<b.area<<" soil_a0="<<before_a<<" soil_a1="<<a.soil<<" soil_b0="<<before_b<<" soil_b1="<<b.soil<<" moved="<<moved;throw std::runtime_error(message.str());}
+            ledger.loose_face_transfer+=moved*solid;++ledger.loose_transfers;
+            if(++updates>maximum)throw std::runtime_error("local loose transport: edge stability did not converge");
+            enqueue(hi);enqueue(lo);
+            for(int q=m.offsets[hi];q<m.offsets[hi+1];++q)enqueue(m.adjacent[q]);
+            if(a.soil<=0)break;
+        }
+    }
+    double error=0;
+    for(const auto&e:m.edges)for(auto pair:{std::pair<int,int>{e.a,e.b},{e.b,e.a}}) {
+        const auto&a=m.nodes[pair.first];const auto&b=m.nodes[pair.second];
+        if(!a.boundary && a.soil>0)error=std::max(error,(a.rock+a.soil)-(b.rock+b.soil)-slope*e.length);
+    }
+    ledger.max_loose_slope_excess_m=std::max(ledger.max_loose_slope_excess_m,error);
+    if(error>tolerance+1e-8)throw std::runtime_error("local loose transport: unsettled loose slope");
+}
+}
 LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std::function<void(int,double)>&progress) {
     m.hydraulic=false;
     const size_t n=m.nodes.size();if(!n)throw std::invalid_argument("local evolution: empty mesh");
@@ -276,7 +319,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             double dr=0,residue=0;
             if(li==LI_LIME){dr=dt*(v.runoff_mm/1000)*c.get("surface.lime_c_kg_m3")/rho;residue=c.get("surface.lime_residue");}
             else {residue=1-cdf[li];const double kap=std::max(1e-12,residue/solid);const double snew=h0*std::log(std::exp(std::min(700.0,v.soil/h0))+kap*p0*dt/h0);dr=(snew-v.soil)/kap;}
-            dr=std::clamp(dr,0.0,std::max(0.0,v.rock-v.floor));v.rock-=dr;v.soil+=dr*residue/solid;
+            const double before=v.rock;dr=std::clamp(dr,0.0,std::max(0.0,before-v.floor));v.rock=std::max(v.floor,before-dr);dr=before-v.rock;v.soil+=dr*residue/solid;
             led.weather+=dr*v.area;led.dissolved+=(1-residue)*dr*v.area;
         }
         // Shared-edge loose-material fluxes, limited by each donor inventory.
@@ -288,8 +331,14 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             const double volume=dc*(1-std::exp(-m.nodes[src].soil/hc))*slope/(1-ratio*ratio)*e.width*dt;
             flux[k]=std::copysign(volume,dz);available[src]+=volume;
         }
-        for(size_t k=0;k<n;++k)if(available[k]>0)factor[k]=std::min(1.0,m.nodes[k].soil*m.nodes[k].area/available[k]);
-        for(size_t k=0;k<m.edges.size();++k)if(flux[k]!=0){const auto&e=m.edges[k];const int src=flux[k]>0?e.a:e.b,dst=flux[k]>0?e.b:e.a;const double volume=std::fabs(flux[k])*factor[src];m.nodes[src].soil-=volume/m.nodes[src].area;m.nodes[dst].soil+=volume/m.nodes[dst].area;}
+        std::vector<double>remaining(n),incoming(n),compensation(n);std::vector<uint8_t>creep_changed(n);
+        for(size_t k=0;k<n;++k){if(m.nodes[k].soil<0)throw std::runtime_error("local creep: negative initial loose inventory");remaining[k]=m.nodes[k].soil*m.nodes[k].area;if(available[k]>0)factor[k]=std::min(1.0,remaining[k]/available[k]);}
+        for(size_t k=0;k<m.edges.size();++k)if(flux[k]!=0){const auto&e=m.edges[k];const int src=flux[k]>0?e.a:e.b,dst=flux[k]>0?e.b:e.a;const double volume=std::min(remaining[src],std::fabs(flux[k])*factor[src]);if(volume<=0)continue;
+            remaining[src]=volume==remaining[src]?0:remaining[src]-volume;const double y=volume-compensation[dst],sum=incoming[dst]+y;compensation[dst]=(sum-incoming[dst])-y;incoming[dst]=sum;creep_changed[src]=creep_changed[dst]=1;
+        }
+        // Apply one nonnegative bulk-volume balance, rather than repeatedly
+        // subtracting rounded thicknesses from an almost exhausted donor.
+        for(size_t k=0;k<n;++k)if(creep_changed[k])m.nodes[k].soil=(remaining[k]+incoming[k])/m.nodes[k].area;
         // Finite-volume bank relaxation. Its event intensity scales with area,
         // avoiding more failures merely because the numerical mesh is finer.
         const double recurrence=c.get("surface.slide_return_yr"),angle=c.get("surface.slide_friction_deg")*PI/180;
@@ -308,11 +357,18 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             double moved=reduction/(1/(a.area*solid)+1/(b.area*solid));
             if(moved>loose)moved=loose+(reduction-loose/(a.area*solid)-loose/(b.area*solid))/(1/a.area+1/(b.area*solid));
             moved=std::min(moved,loose+std::max(0.0,a.rock-a.floor)*a.area);
-            const double soil=std::min(moved,loose),rock=moved-soil;a.soil-=soil/(a.area*solid);a.rock-=rock/a.area;b.soil+=moved/(b.area*solid);
-            led.failed+=rock;++led.bank_events;
+            const double soil=std::min(moved,loose),requested_rock=moved-soil,old_soil=a.soil,old_rock=a.rock;
+            a.soil=soil==loose?0:std::min(old_soil,(loose-soil)/(a.area*solid));a.rock=std::max(a.floor,old_rock-requested_rock/a.area);
+            const double rock=(old_rock-a.rock)*a.area,actual_soil=(old_soil-a.soil)*a.area*solid;
+            b.soil+=(rock+actual_soil)/(b.area*solid);led.failed+=rock;++led.bank_events;
         }
+        // Fast cohesionless regolith motion is distinct from stochastic rock
+        // failure. It transfers only existing loose stock at each geological
+        // step, before that step is accepted; it never lowers bedrock or lofts
+        // a requested river section. This remains an explicit study option.
+        if(c.get("local.loose_repose",0)!=0)relax_loose(m,c,led);
         double step_residual=-(led.bed_out-step_before.bed_out)-(led.fines_out-step_before.fines_out)-(led.dissolved-step_before.dissolved);
-        for(size_t k=0;k<n;++k)step_residual+=m.nodes[k].area*((R[k]-m.nodes[k].rock)+solid*(S[k]-m.nodes[k].soil));
+        for(size_t k=0;k<n;++k){if(m.nodes[k].soil<0 || m.nodes[k].rock<m.nodes[k].floor)throw std::runtime_error("local evolution: accepted rock/loose stock violates its bound");step_residual+=m.nodes[k].area*((R[k]-m.nodes[k].rock)+solid*(S[k]-m.nodes[k].soil));}
         led.max_step_solid_residual_m3=std::max(led.max_step_solid_residual_m3,std::fabs(step_residual));
         time+=dt;led.years=time;dt=std::min(nominal,dt*2);
         if(progress && (led.steps%10==0 || time>=end-1e-8))progress(led.steps,time);

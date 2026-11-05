@@ -66,6 +66,8 @@ void bind_local_watershed(nb::module_& module) {
 #define LEDGER_FIELD(x) d[#x]=l.x
             LEDGER_FIELD(years);LEDGER_FIELD(rock0);LEDGER_FIELD(rock1);LEDGER_FIELD(soil0);LEDGER_FIELD(soil1);LEDGER_FIELD(fluvial);LEDGER_FIELD(weather);LEDGER_FIELD(failed);LEDGER_FIELD(bed_out);LEDGER_FIELD(fines_out);LEDGER_FIELD(dissolved);LEDGER_FIELD(residual);LEDGER_FIELD(geometry_rock_error);LEDGER_FIELD(geometry_soil_error);LEDGER_FIELD(max_iteration_error);LEDGER_FIELD(steps);LEDGER_FIELD(retries);LEDGER_FIELD(bank_events);
             LEDGER_FIELD(max_local_fluvial_residual_m3);LEDGER_FIELD(max_step_solid_residual_m3);
+            LEDGER_FIELD(gravity_out);LEDGER_FIELD(loose_face_transfer);LEDGER_FIELD(max_loose_slope_excess_m);LEDGER_FIELD(loose_transfers);
+            LEDGER_FIELD(max_loose_transfer_residual_m3);
 #undef LEDGER_FIELD
             return d;
         },nb::arg("config"),nb::arg("seed"),nb::arg("callback").none()=nb::none())
@@ -114,6 +116,7 @@ void bind_local_watershed(nb::module_& module) {
         },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
     module.def("local_mesh_restore",[](nb::dict d){return restore(d);});
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
+    module.def("local_loose_repose_model_id",[]{return std::string(LOCAL_LOOSE_REPOSE_MODEL_ID);});
     module.def("local_water_precision_probe",[](double datum){const auto q=local_water_precision_probe(datum);return arr(std::vector<double>(q.begin(),q.end()));});
     module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){
         Group g,p;const ArrAnyC shape=nb::cast<ArrAnyC>(initial["height"]);g.H=p.H=int(shape.shape(0));g.W=p.W=int(shape.shape(1));
