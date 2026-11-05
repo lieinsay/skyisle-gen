@@ -6,8 +6,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from skyisle_gen import _core
 from skyisle_gen.island.engine import flat_config
 
-def fixture(refinement):
-    shape=(7,7);r,c=np.indices(shape);h=100.+3*c-2*r
+def fixture(refinement,height=None):
+    shape=(7,7);r,c=np.indices(shape);h=100.+3*c-2*r if height is None else np.asarray(height)
     initial=dict(height=h,island_id=np.zeros(shape,dtype=np.int16),strat_top=np.full(shape,200.),
         skel_top=np.zeros(shape),loose0_m=np.full(shape,.4),runoff_mm=np.full(shape,400.),
         rain_mm=np.full(shape,1000.),pet_mm=np.full(shape,500.),bfi=np.full(shape,.3))
@@ -21,7 +21,7 @@ def config():
     return _core.make_config(flat_config(c))
 
 def test_refinement_preserves_initial_surface_and_solid_inventory():
-    for refinement in (1,2,4):
+    for refinement in (1,2,3,4):
         m=fixture(refinement);s=m.state();nodes=s['nodes'];area=nodes[:,6]
         assert sum(area)==pytest.approx(600.*600.,abs=1e-6)
         assert np.dot(area,nodes[:,2]+nodes[:,3])==pytest.approx(600.*600.*103.,abs=1e-6)
@@ -29,6 +29,28 @@ def test_refinement_preserves_initial_surface_and_solid_inventory():
         restored=_core.local_mesh_restore(s)
         assert np.array_equal(restored.state()['nodes'],nodes)
         assert np.array_equal(restored.state()['triangles'],s['triangles'])
+
+
+def test_nonplanar_initial_surface_is_identical_across_local_refinement():
+    r,c=np.indices((7,7));height=100.+3*c-2*r+8*np.sin(.7*r)*np.cos(.9*c)
+    q=np.array([[x,z,0.] for x in np.linspace(55.,645.,11) for z in np.linspace(55.,645.,11)],dtype=np.float64)
+    samples=[];inventories=[]
+    for refinement in (1,2,3,4):
+        mesh=fixture(refinement,height);state=mesh.state();nodes=state['nodes']
+        samples.append(_core.watershed_geometry_probe(np.ascontiguousarray(height),np.zeros((7,7),dtype=np.int16),50.,50.,100.,mesh.geometry([]),q)[:,0])
+        inventories.append(np.dot(nodes[:,6],nodes[:,2]+(1-state['porosity'])*nodes[:,3]))
+    for sample,inventory in zip(samples[1:],inventories[1:]):
+        assert np.max(abs(sample-samples[0]))<1e-9
+        assert inventory==pytest.approx(inventories[0],abs=1e-6)
+
+
+def test_terrain_routing_inspection_is_read_only_and_ordered():
+    mesh=fixture(2);before=mesh.state();route=mesh.routing();after=mesh.state();receiver=np.asarray(route['receiver']);filled=np.asarray(route['filled'])
+    assert np.array_equal(before['nodes'],after['nodes']) and np.array_equal(before['triangles'],after['triangles'])
+    assert sorted(route['order'])==list(range(len(before['nodes'])))
+    interior=np.flatnonzero(receiver>=0)
+    assert np.all(filled[receiver[interior]]<filled[interior])
+    assert np.all(np.asarray(route['annual_water_m3'])>=0)
 
 def test_evolved_mesh_closes_solid_and_actual_triangle_geometry():
     m=fixture(2);before=m.state()['nodes'];ledger=m.evolve(config(),42,None);after=m.state()['nodes']
