@@ -85,7 +85,7 @@ def main() -> int:
     conf.append(f"-DSKYISLE_PYTHON_OUTPUT_DIR={output}")
     cache = bdir / "CMakeCache.txt"
     requested = str(output).replace('\\', '/')
-    output_changed = cache.exists() and f"SKYISLE_PYTHON_OUTPUT_DIR:PATH={requested}" not in cache.read_text(encoding="utf-8")
+    output_changed = cache.exists() and f"SKYISLE_PYTHON_OUTPUT_DIR:PATH={requested}" not in cache.read_text(encoding="utf-8").splitlines()
     if not cache.exists() or output_changed:
         print(" ".join(conf))
         subprocess.run(conf, env=env, check=True)
@@ -96,8 +96,10 @@ def main() -> int:
     subprocess.run(build, env=env, check=True)
     if a.test:
         subprocess.run(["ctest", "--test-dir", str(bdir), "-C", cfg, "--output-on-failure"], env=env, check=True)
-    built = sorted(output.glob("_core*"))
-    print("扩展：" + (", ".join(str(p) for p in built) if built else "（没有生成）"))
+    built = sorted(p for p in output.glob("_core*") if p.suffix.lower() in (".pyd", ".so"))
+    if not built:
+        sys.exit(f"构建未在指定输出目录生成Python扩展：{output}")
+    print("扩展：" + ", ".join(str(p) for p in built))
     return 0
 
 
