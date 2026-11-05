@@ -502,10 +502,18 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 std::vector<int>block(n);std::iota(block.begin(),block.end(),0);auto root=[&](int k){while(block[k]!=k){block[k]=block[block[k]];k=block[k];}return k;};
                 for(size_t k=0;k<edges.size();++k){const auto&e=edges[k];if(e.b>=0 && (qa[k]!=0 || qb[k]!=0)){const int a=root(e.a),b=root(e.b);if(a!=b)block[b]=a;}}
                 std::vector<double>block_merit(n),scale(n,1);for(size_t j=0;j<n;++j){block[j]=root(int(j));block_merit[block[j]]+=rhs[j]*rhs[j];}
-                bool accepted=false;std::vector<Head>candidate(n);
+                bool accepted=false;std::vector<Head>candidate(n);std::vector<double>displacement(n),linear_prediction(n);
                 for(int line=0;line<18;++line){
-                    for(size_t j=0;j<n;++j)candidate[j]=max_head(Head(bottom[ids[j]]),h[j]+scale[block[j]]*delta[j]);
-                    evaluate(candidate,false);if(merit<old_merit){h.swap(candidate);accepted=true;break;}
+                    for(size_t j=0;j<n;++j){candidate[j]=max_head(Head(bottom[ids[j]]),h[j]+scale[block[j]]*delta[j]);displacement[j]=candidate[j]-h[j];}
+                    // Near equal heads, the square-root friction law can make
+                    // a full Newton step reflect the head drop with almost no
+                    // reduction. Require Armijo sufficient decrease using the
+                    // actual projected, block-damped displacement and the old
+                    // Jacobian/scaling. This changes the solve, not its roots
+                    // or the physical inventory acceptance tolerance.
+                    multiply(displacement,linear_prediction);
+                    const double predicted_decrease=2*dot(rhs,linear_prediction);
+                    evaluate(candidate,false);if(merit<old_merit-.05*std::max(0.0,predicted_decrease)){h.swap(candidate);accepted=true;break;}
                     if(trace && line==0 && nonlinear%10==0 && n){size_t worst=0;for(size_t j=1;j<n;++j)if(std::fabs(res[j])/scaling[j]>std::fabs(res[worst])/scaling[worst])worst=j;std::cerr<<"local-water rejected full step cell="<<ids[worst]<<" residual="<<res[worst]<<" old_head="<<h[worst]<<" trial_head="<<candidate[worst]<<" bottom="<<bottom[ids[worst]]<<std::endl;std::vector<std::pair<double,int>>changed;for(int ei:node_edges[worst]){const auto&e=edges[ei];const auto previous=edge_flux(e,face_geometry[e.face],h[e.a],e.b>=0?h[e.b]:Head(e.invert));changed.push_back({std::fabs(q[ei]-previous[0]),ei});}std::sort(changed.rbegin(),changed.rend());for(size_t rank=0;rank<std::min(size_t(3),changed.size());++rank){const int ei=changed[rank].second;const auto&e=edges[ei];const auto&g=face_geometry[e.face];const Head old_b=e.b>=0?h[e.b]:Head(e.invert),trial_b=e.b>=0?candidate[e.b]:Head(e.invert);const auto previous=edge_flux(e,g,h[e.a],old_b);std::cerr<<"local-water rejected face="<<e.face<<" one_way="<<e.one_way<<" old_flow="<<previous[0]<<" trial_flow="<<q[ei]<<" old_drop="<<h[e.a]-max_head(Head(g.lo),max_head(Head(e.invert),old_b))<<" trial_drop="<<candidate[e.a]-max_head(Head(g.lo),max_head(Head(e.invert),trial_b))<<std::endl;}}
                     std::vector<double>next_merit(n);std::vector<uint8_t>bad(n);bool any=false;for(size_t j=0;j<n;++j){const double r=res[j]/scaling[j];next_merit[block[j]]+=r*r;}
                     for(size_t j=0;j<n;++j)if(block[j]==int(j) && next_merit[j]>block_merit[j]){bad[j]=1;any=true;}

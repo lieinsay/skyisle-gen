@@ -122,15 +122,36 @@ def test_restart_preserves_inventory_and_forcing_history():
 def test_almost_level_lake_does_not_lose_the_best_representable_root():
     m=fixture(2);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
     s['nodes'][:,2]=10100.+.0008*((x-350.)**2+(z-350.)**2)
+    s['nodes'][:,4:6]+=10000.
     s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
     m=_core.local_mesh_restore(s);w=forcing(1);w['rain_mm']=[0.];w['initial_level_z']=10110.
     base=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    assert base['initial']>0
     w.pop('initial_level_z');vol=np.array(base['volumes'][0]);w['initial_volumes']=vol*(1+1e-12*np.sin(np.arange(len(vol))))
     r=m.water(w,water_config(),[0],max_step_seconds=86400.)
     assert abs(r['residual'])<1e-6
     assert r['final']==pytest.approx(r['initial'],abs=1e-6)
-    assert r['max_surface_jump']<1e-6
+    # Near the dry contact, inverting a negligible (below 1e-40 m3)
+    # volume is ill-conditioned. Check the actual resolved wet surface.
+    wet=np.asarray(r['volumes'][0])>1e-6
+    assert np.max(np.abs(np.asarray(r['stages'][0])[wet]-np.asarray(base['stages'][0])[wet]))<1e-8
     assert r['retries']==0
+
+
+def test_preloaded_lake_levels_relax_under_a_large_implicit_step():
+    m=fixture(2);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
+    s['nodes'][:,2]=10100.+.0008*((x-350.)**2+(z-350.)**2)
+    s['nodes'][:,4:6]+=10000.
+    s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
+    m=_core.local_mesh_restore(s);w=forcing(1);w.update(rain_mm=[0.],initial_level_z=10110.)
+    base=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    assert base['initial']>0
+    w.pop('initial_level_z');v=np.array(base['volumes'][0]);w['initial_volumes']=v*(1+1e-3*np.sin(np.arange(len(v))))
+    r=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    assert abs(r['residual'])<1e-6
+    assert r['final']==pytest.approx(r['initial'],abs=1e-6)
+    wet=np.asarray(r['volumes'][0])>1e-6
+    assert np.ptp(np.asarray(r['stages'][0])[wet])<1e-5
 
 
 def test_a_marl_floor_inside_a_limestone_rim_keeps_surface_inventory():
