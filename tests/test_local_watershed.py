@@ -52,6 +52,17 @@ def test_terrain_routing_inspection_is_read_only_and_ordered():
     assert np.all(filled[receiver[interior]]<filled[interior])
     assert np.all(np.asarray(route['annual_water_m3'])>=0)
 
+
+def test_readonly_depression_uses_the_exact_open_escape_saddle():
+    mesh=fixture(2);state=mesh.state();n=state['nodes'];n[:,2]=100.+.0001*np.sum((n[:,:2]-350.)**2,axis=1);n[:,3]=0.;mesh=_core.local_mesh_restore(state);before=mesh.state();at=int(np.argmin(np.sum((n[:,:2]-350.)**2,axis=1)))
+    depression=mesh.depression_at(at);after=mesh.state()
+    assert depression['bottom_m']==100. and depression['spill_level_m']==109.
+    assert at in depression['nodes'] and np.all(n[depression['nodes'],2]<109.)
+    assert not np.any(n[depression['nodes'],12])
+    assert np.array_equal(before['nodes'],after['nodes']) and np.array_equal(before['triangles'],after['triangles'])
+    state['nodes'][:,2]=100.;flat=_core.local_mesh_restore(state).depression_at(at)
+    assert flat['spill_level_m']==flat['bottom_m']==100. and len(flat['nodes'])==0
+
 def test_evolved_mesh_closes_solid_and_actual_triangle_geometry():
     m=fixture(2);before=m.state()['nodes'];ledger=m.evolve(config(),42,None);after=m.state()['nodes']
     assert ledger['years']==pytest.approx(1000.)

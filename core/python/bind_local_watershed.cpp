@@ -57,6 +57,7 @@ void bind_local_watershed(nb::module_& module) {
             std::vector<double>ground;ground.reserve(m.nodes.size());for(const auto&v:m.nodes)ground.push_back(v.rock+v.soil);LocalRoute route;
             {nb::gil_scoped_release release;route=local_routes(m,ground);}nb::dict d;d["receiver"]=arr(route.receiver);d["order"]=arr(route.order);d["filled"]=arr(route.filled);d["length"]=arr(route.length);d["annual_water_m3"]=arr(route.water);return d;
         })
+        .def("depression_at",[](const LocalMesh&m,int node){LocalDepression result;{nb::gil_scoped_release release;result=local_depression(m,node);}nb::dict d;d["spill_level_m"]=result.spill_level;d["bottom_m"]=result.bottom;d["nodes"]=arr(result.nodes);return d;})
         .def("face_flux",[](const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){const auto q=local_face_flux(m,face,ah,al,bh,bl,n);return arr(std::vector<double>(q.begin(),q.end()));})
         .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
         .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){

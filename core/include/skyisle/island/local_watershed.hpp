@@ -33,6 +33,10 @@ LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refi
 LocalMesh local_hydraulic_mesh(const LocalMesh& terrain);
 struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
+struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
+// Read-only exact minimax escape height on the PL terrain graph. No artificial
+// drainage gradient is added; a flat or directly draining point has no basin.
+LocalDepression local_depression(const LocalMesh& mesh,int node);
 struct LocalSolidLedger {
     double years=0,rock0=0,rock1=0,soil0=0,soil1=0;
     double fluvial=0,weather=0,failed=0,bed_out=0,fines_out=0,dissolved=0,residual=0;
