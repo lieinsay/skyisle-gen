@@ -64,6 +64,7 @@ def main() -> int:
     ap.add_argument("--test", action="store_true", help="编完跑 ctest")
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--jobs", type=int, default=0)
+    ap.add_argument("--extension-dir", type=Path, help="将本次扩展输出到隔离目录，不覆盖正在使用的旧内核")
     a = ap.parse_args()
     cfg = "Debug" if a.debug else "Release"
     bdir = ROOT / "build" / ("core-debug" if a.debug else "core")
@@ -80,7 +81,12 @@ def main() -> int:
         sys.exit(f"没装 nanobind：{sys.executable} -m pip install nanobind")
     conf = ["cmake", "-S", str(CORE), "-B", str(bdir), "-G", gen, f"-DCMAKE_BUILD_TYPE={cfg}",
             f"-DPython_EXECUTABLE={sys.executable}", f"-Dnanobind_DIR={nb_dir}"]
-    if not (bdir / "CMakeCache.txt").exists():
+    output = a.extension_dir.resolve() if a.extension_dir else ROOT / "skyisle_gen"
+    conf.append(f"-DSKYISLE_PYTHON_OUTPUT_DIR={output}")
+    cache = bdir / "CMakeCache.txt"
+    requested = str(output).replace('\\', '/')
+    output_changed = cache.exists() and f"SKYISLE_PYTHON_OUTPUT_DIR:PATH={requested}" not in cache.read_text(encoding="utf-8")
+    if not cache.exists() or output_changed:
         print(" ".join(conf))
         subprocess.run(conf, env=env, check=True)
     build = ["cmake", "--build", str(bdir), "--config", cfg]
@@ -90,8 +96,8 @@ def main() -> int:
     subprocess.run(build, env=env, check=True)
     if a.test:
         subprocess.run(["ctest", "--test-dir", str(bdir), "-C", cfg, "--output-on-failure"], env=env, check=True)
-    built = sorted((ROOT / "skyisle_gen").glob("_core*"))
-    print("扩展：" + (", ".join(p.name for p in built) if built else "（没有生成）"))
+    built = sorted(output.glob("_core*"))
+    print("扩展：" + (", ".join(str(p) for p in built) if built else "（没有生成）"))
     return 0
 
 

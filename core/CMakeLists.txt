@@ -117,7 +117,8 @@ if(SKYISLE_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
   nanobind_add_module(_core NB_STATIC python/module.cpp python/bind_island.cpp python/bind_planet.cpp python/bind_civ.cpp python/bind_town.cpp python/bind_local_watershed.cpp)
   target_link_libraries(_core PRIVATE skyisle_core)
-  set(_pkg ${CMAKE_CURRENT_SOURCE_DIR}/../skyisle_gen)
+  set(SKYISLE_PYTHON_OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../skyisle_gen" CACHE PATH "Python扩展输出目录；长任务占用旧内核时可指定隔离版本")
+  set(_pkg ${SKYISLE_PYTHON_OUTPUT_DIR})
   set_target_properties(_core PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${_pkg}
     LIBRARY_OUTPUT_DIRECTORY_DEBUG ${_pkg}

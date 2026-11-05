@@ -106,9 +106,27 @@ def test_dry_front_and_shared_inventory_are_invariant_to_elevation_datum():
 
 def test_restart_preserves_inventory_and_forcing_history():
     m=fixture(1);w=forcing(6)
-    full=m.water(w,water_config(),[2,5],max_step_seconds=21600.)
+    saved={}
+    def frame(day,stage,volume,active,step):
+        if day==2:saved.update(active=active.tolist(),step=step)
+    full=m.water(w,water_config(),[2,5],max_step_seconds=21600.,day_frame=frame)
     w['start_day']=3;w['initial_volumes']=np.array(full['volumes'][0])
+    w['initial_active']=saved['active'];w['initial_step_seconds']=saved['step']
     restart=m.water(w,water_config(),[5],max_step_seconds=21600.)
     assert restart['initial']==pytest.approx(full['total_storage'][2],abs=1e-6)
     assert restart['final']==pytest.approx(full['final'],rel=1e-7,abs=1e-6)
     assert abs(restart['residual'])<1e-5
+
+
+def test_almost_level_lake_does_not_lose_the_best_representable_root():
+    m=fixture(2);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
+    s['nodes'][:,2]=10100.+.0008*((x-350.)**2+(z-350.)**2)
+    s['nodes'][:,3]=0;s['nodes'][:,7:10]=0
+    m=_core.local_mesh_restore(s);w=forcing(1);w['rain_mm']=[0.];w['initial_level_z']=10110.
+    base=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    w.pop('initial_level_z');vol=np.array(base['volumes'][0]);w['initial_volumes']=vol*(1+1e-12*np.sin(np.arange(len(vol))))
+    r=m.water(w,water_config(),[0],max_step_seconds=86400.)
+    assert abs(r['residual'])<1e-6
+    assert r['final']==pytest.approx(r['initial'],abs=1e-6)
+    assert r['max_surface_jump']<1e-6
+    assert r['retries']==0

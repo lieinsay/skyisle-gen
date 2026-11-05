@@ -37,8 +37,9 @@ struct VolumeCurve {
     double level(double volume)const {
         if(volume<=0)return z.front();if(volume>=V.back())return z.back()+(volume-V.back())/total_area;
         const size_t j=std::upper_bound(V.begin(),V.end(),volume)-V.begin()-1;double lo=z[j],hi=z[j+1],h=(lo+hi)*.5;
-        for(int k=0;k<50;++k){const auto f=at(h);if(std::fabs(f[0]-volume)<=1e-13*std::max(1.0,volume))return h;if(f[0]>volume)hi=h;else lo=h;const double next=f[1]>0?h+(volume-f[0])/f[1]:(lo+hi)*.5;h=next>lo && next<hi?next:(lo+hi)*.5;}
-        return h;
+        double best=h,error=INFINITY;
+        for(int k=0;k<60;++k){const auto f=at(h);const double residual=std::fabs(f[0]-volume);if(residual<error){error=residual;best=h;}if(residual<=1e-13*std::max(1.0,volume)+4*f[1]*(std::nextafter(h,INFINITY)-h))return h;if(f[0]>volume)hi=h;else lo=h;const double next=f[1]>0?h+(volume-f[0])/f[1]:(lo+hi)*.5;if(next==h)return best;h=next>lo && next<hi?next:(lo+hi)*.5;}
+        return best;
     }
 };
 struct EdgeCurve {
@@ -58,22 +59,33 @@ struct EdgeCurve {
     }
     std::array<double,3> flux(double a,double b,bool one_way=false)const {
         if(one_way && a<b)return {0,0,0};
-        if(a==b){const double derivative=conveyance(a).first/std::sqrt(distance*1e-5);return {0,derivative,-derivative};}
+        if(a==b){const double derivative=one_way?0:conveyance(a).first/std::sqrt(distance*1e-5);return {0,derivative,-derivative};}
         const bool forward=a>b;const double up=forward?a:b,down=std::max(lo,forward?b:a),drop=up-down;
         if(drop<=0)return {0,0,0};const auto[K,dK]=conveyance(up);
         // Micrometre-scale smoothing regularizes zero-gradient lake faces;
         // it changes no terrain or storage geometry and has no depth target.
         constexpr double regularization=1e-5;
         const double gradient=std::hypot(drop,regularization),root=std::sqrt(distance*gradient);
-        const double speed=drop/root,derivative=(1-.5*(drop/gradient)*(drop/gradient))/root;
+        double speed=drop/root,derivative=(1-.5*(drop/gradient)*(drop/gradient))/root;
+        // A blocked one-way entrance has zero tangent on its dry side.
+        // Match that tangent continuously within the same micrometre head
+        // regularization, avoiding a fictitious negative pipe flux in Newton.
+        if(one_way){const double gate=drop/gradient;derivative=derivative*gate+speed*regularization*regularization/(gradient*gradient*gradient);speed*=gate;}
         const double qu=dK*speed+K*derivative,qd=(forward?b:a)>lo?-K*derivative:0;
         return forward?std::array<double,3>{K*speed,qu,qd}:std::array<double,3>{-K*speed,-qd,-qu};
     }
 };
 struct FlowEdge {int a,b,face;bool one_way=false;double invert=-1e100;};
+std::array<double,3> edge_flux(const FlowEdge&e,const EdgeCurve&g,double a,double b) {
+    if(e.b<0 && e.invert<-1e90){const auto q=g.outlet(a);return {q.first,q.second,0};}
+    auto q=g.flux(a,std::max(e.invert,b),e.one_way);if(e.b>=0 && b<e.invert)q[2]=0;return q;
+}
 struct ILU {
     std::vector<int> offsets,columns,diagonal;
     std::vector<double> values,fallback;
+    std::vector<int> group;
+    std::vector<double> coarse_diagonal,matrix_a,matrix_b;
+    const std::vector<FlowEdge>*graph=nullptr;
     bool valid=true;
     ILU(size_t n,const std::vector<FlowEdge>&edges):offsets(n+1),diagonal(n) {
         // Two symbolic fill levels retain the lake-face coupling lost by
@@ -84,8 +96,15 @@ struct ILU {
         for(size_t k=0;k<n;++k)diagonal[k]=find(int(k),int(k));values.resize(columns.size());
     }
     int find(int row,int col)const {const auto start=columns.begin()+offsets[row],end=columns.begin()+offsets[row+1];const auto p=std::lower_bound(start,end,col);return p!=end && *p==col?int(p-columns.begin()):-1;}
-    void factor(const std::vector<double>&diag,const std::vector<FlowEdge>&edges,const std::vector<double>&qa,const std::vector<double>&qb) {
+    void factor(const std::vector<double>&diag,const std::vector<double>&capacity,const std::vector<FlowEdge>&edges,const std::vector<double>&qa,const std::vector<double>&qb) {
         std::fill(values.begin(),values.end(),0);fallback=diag;valid=true;
+        graph=&edges;matrix_a=qa;matrix_b=qb;group.resize(diag.size());std::iota(group.begin(),group.end(),0);
+        auto root=[&](int k){while(group[k]!=k){group[k]=group[group[k]];k=group[k];}return k;};
+        for(size_t k=0;k<edges.size();++k){const auto&e=edges[k];if(e.b>=0 && std::min(qa[k],-qb[k])>.05*std::sqrt(diag[e.a]*diag[e.b])){const int a=root(e.a),b=root(e.b);if(a!=b)group[b]=a;}}
+        for(size_t k=0;k<group.size();++k)group[k]=root(int(k));
+        coarse_diagonal.assign(diag.size(),0);
+        for(size_t k=0;k<diag.size();++k)coarse_diagonal[group[k]]+=std::max(1e-9,capacity[k]);
+        for(size_t k=0;k<edges.size();++k){const auto&e=edges[k];if(e.b<0)coarse_diagonal[group[e.a]]+=qa[k];else if(group[e.a]!=group[e.b]){coarse_diagonal[group[e.a]]+=qa[k];coarse_diagonal[group[e.b]]-=qb[k];}}
         for(size_t k=0;k<diag.size();++k)values[diagonal[k]]=diag[k];
         for(size_t k=0;k<edges.size();++k){const auto&e=edges[k];if(e.b>=0){values[find(e.a,e.b)]+=qb[k];values[find(e.b,e.a)]-=qa[k];}}
         for(size_t i=0;i<diag.size();++i){
@@ -94,16 +113,34 @@ struct ILU {
             if(!(values[diagonal[i]]>1e-30)){valid=false;return;}
         }
     }
-    void solve(const std::vector<double>&b,std::vector<double>&x)const {
+    void fine_solve(const std::vector<double>&b,std::vector<double>&x)const {
         if(!valid){for(size_t k=0;k<b.size();++k)x[k]=b[k]/fallback[k];return;}
         x=b;for(size_t k=0;k<b.size();++k)for(int p=offsets[k];p<diagonal[k];++p)x[k]-=values[p]*x[columns[p]];
         for(size_t kk=b.size();kk>0;--kk){const size_t k=kk-1;for(int p=diagonal[k]+1;p<offsets[k+1];++p)x[k]-=values[p]*x[columns[p]];x[k]/=values[diagonal[k]];}
+    }
+    void multiply(const std::vector<double>&x,std::vector<double>&y)const {
+        y.resize(x.size());for(size_t k=0;k<x.size();++k)y[k]=fallback[k]*x[k];
+        for(size_t k=0;k<graph->size();++k){const auto&e=(*graph)[k];if(e.b>=0){y[e.a]+=matrix_b[k]*x[e.b];y[e.b]-=matrix_a[k]*x[e.a];}}
+    }
+    void coarse(const std::vector<double>&b,std::vector<double>&x)const {
+        std::vector<double>sum(b.size());for(size_t k=0;k<b.size();++k)sum[group[k]]+=b[k];
+        x.resize(b.size());for(size_t k=0;k<b.size();++k)x[k]=sum[group[k]]/coarse_diagonal[group[k]];
+    }
+    void solve(const std::vector<double>&b,std::vector<double>&x)const {
+        // The almost constant stage of a connected lake is a slow linear
+        // mode. Aggregate strongly coupled faces and correct that mode by its
+        // exact summed storage/boundary Jacobian before and after ILU.
+        std::vector<double>r=b,y,z;coarse(r,x);multiply(x,y);
+        for(size_t k=0;k<b.size();++k)r[k]=b[k]-y[k];fine_solve(r,z);
+        for(size_t k=0;k<b.size();++k)x[k]+=z[k];multiply(x,y);
+        for(size_t k=0;k<b.size();++k)r[k]=b[k]-y[k];coarse(r,z);
+        for(size_t k=0;k<b.size();++k)x[k]+=z[k];
     }
 };
 double dot(const std::vector<double>&a,const std::vector<double>&b){double s=0;for(size_t k=0;k<a.size();++k)s+=a[k]*b[k];return s;}
 }
 
-LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&)>&day_frame) {
+LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double)>&day_frame) {
     const size_t nc=m.cells.size(),nd=w.rain_mm.size();
     if(!nc || nd!=w.temp_c.size() || w.reference_temp_c.empty() || !(w.climate_rain_mm>0 && w.day_seconds>0 && max_step>0 && initial_depth>=0) || w.seep_m_day.size()!=LI_COUNT)
         throw std::invalid_argument("local water: invalid source forcing or material scenarios");
@@ -147,6 +184,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     LocalWaterResult result;result.snapshot_days=snapshots;std::sort(result.snapshot_days.begin(),result.snapshot_days.end());result.snapshot_days.erase(std::unique(result.snapshot_days.begin(),result.snapshot_days.end()),result.snapshot_days.end());
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
     std::vector<double>volume(nc),level=bottom;
+    for(int k:w.initial_active){if(k<0 || k>=int(nc) || sink[k])throw std::invalid_argument("local water: invalid restart active cell");active[k]=1;}
     for(size_t k=0;k<nc;++k){
         if(!w.initial_volumes.empty()){
             if(!(w.initial_volumes[k]>=0) || !std::isfinite(w.initial_volumes[k]) || (sink[k] && w.initial_volumes[k]>0))throw std::invalid_argument("local water: invalid restart volume");
@@ -172,7 +210,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     const bool trace=c.get("local.water_trace",0)!=0;
     if(trace)std::cerr<<"local-water setup cells="<<nc<<" active="<<ids.size()<<" edges="<<edges.size()<<std::endl;
     std::vector<double>guess=level;
-    double step=std::min(max_step,w.day_seconds);
+    double step=w.initial_step_seconds>0?std::min(max_step,w.initial_step_seconds):std::min(max_step,w.day_seconds);
     for(size_t day=size_t(w.start_day);day<nd;++day) {
         double elapsed=0,day_input=0,day_evap=0,day_seep=0,day_out=0;
         std::map<int,double>face_out;
@@ -196,24 +234,25 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 const double bottom_=bottom[ids[j]];double lo=bottom_,hi=std::max(h[j],bottom_+1);
                 if(scalar(j,lo).first>=0){h[j]=lo;return;}
                 while(scalar(j,hi).first<0)hi=lo+2*(hi-lo);
-                double x=std::clamp(h[j],lo,hi);
-                for(int k=0;k<30;++k){const auto[f,derivative]=scalar(j,x);if(std::fabs(f)<1e-8*std::max(1.0,old[j]+input[j]))break;if(f>0)hi=x;else lo=x;const double next=derivative>0?x-f/derivative:(lo+hi)*.5;x=next>lo && next<hi?next:(lo+hi)*.5;}
-                h[j]=x;
+                double x=std::clamp(h[j],lo,hi),best=x,error=INFINITY;
+                for(int k=0;k<60;++k){const auto[f,derivative]=scalar(j,x);if(std::fabs(f)<error){best=x;error=std::fabs(f);}if(std::fabs(f)<=1e-8*std::max(1.0,old[j]+input[j])+4*derivative*(std::nextafter(x,INFINITY)-x))break;if(f>0)hi=x;else lo=x;const double next=derivative>0?x-f/derivative:(lo+hi)*.5;if(next==x)break;x=next>lo && next<hi?next:(lo+hi)*.5;}
+                h[j]=best;
             };
             // Warm-start along the receiving graph. Storing a whole step's
             // throughflow as the initial guess made a nearly steady river look
             // like a new flood on every step, forcing unnecessary tiny steps.
             for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it])local_root(index[*it]);
-            std::vector<double>res(n),diag(n),qa(edges.size()),qb(edges.size()),q(edges.size()),scaling(n);
+            std::vector<double>res(n),diag(n),capacity(n),qa(edges.size()),qb(edges.size()),q(edges.size()),scaling(n);
+            double merit=0;
             auto evaluate=[&](const std::vector<double>&x,bool jacobian) {
-                for(size_t j=0;j<n;++j){const auto f=curve(ids[j]).at(x[j]);res[j]=f[0]-old[j]-input[j]+loss[j];if(jacobian){scaling[j]=std::max(1.0,old[j]+input[j]);diag[j]=std::max(1e-9,f[1]);}}
+                for(size_t j=0;j<n;++j){const auto f=curve(ids[j]).at(x[j]);res[j]=f[0]-old[j]-input[j]+loss[j];if(jacobian){scaling[j]=std::max(1.0,old[j]+input[j]);capacity[j]=f[1];diag[j]=std::max(1e-9,f[1]);}}
                 for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];const auto&fg=face_geometry[e.face];std::array<double,3>f;
                     if(e.b<0 && e.invert<-1e90){const auto z=fg.outlet(x[e.a]);f={z.first,z.second,0};}
                     else {const double downstream=e.b>=0?std::max(e.invert,x[e.b]):e.invert;f=fg.flux(x[e.a],downstream,e.one_way);if(e.b>=0 && x[e.b]<e.invert)f[2]=0;}
                     q[j]=f[0];res[e.a]+=dt*f[0];if(jacobian)scaling[e.a]+=dt*std::fabs(f[0]);if(e.b>=0){res[e.b]-=dt*f[0];if(jacobian)scaling[e.b]+=dt*std::fabs(f[0]);}
                     if(jacobian){qa[j]=dt*f[1];qb[j]=dt*f[2];diag[e.a]+=qa[j];if(e.b>=0)diag[e.b]-=qb[j];}
                 }
-                double norm=0;for(size_t j=0;j<n;++j)norm=std::max(norm,std::fabs(res[j])/scaling[j]);return norm;
+                double norm=0;merit=0;for(size_t j=0;j<n;++j){const double r=res[j]/scaling[j];norm=std::max(norm,std::fabs(r));merit+=r*r;}return norm;
             };
             bool converged=false;ILU preconditioner(n,edges);
             for(int nonlinear=0;nonlinear<80;++nonlinear) {
@@ -221,7 +260,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 // local storage/flux equations before the global correction.
                 // It changes only the iterate, never the accepted inventory.
                 if(nonlinear%5==0){for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it])local_root(index[*it]);for(int k:order)if(active[k])local_root(index[k]);}
-                const double norm=evaluate(h,true);++result.iterations;
+                const double norm=evaluate(h,true),old_merit=merit;++result.iterations;
                 if(trace && nonlinear%10==0){size_t worst=0;for(size_t j=1;j<n;++j)if(std::fabs(res[j])/scaling[j]>std::fabs(res[worst])/scaling[worst])worst=j;const double eps=1e-6;const double numerical=(scalar(int(worst),h[worst]+eps).first-scalar(int(worst),h[worst]-eps).first)/(2*eps);std::cerr<<"local-water day="<<day<<" elapsed="<<elapsed<<" dt="<<dt<<" active="<<n<<" iteration="<<nonlinear<<" residual="<<norm<<" cell="<<ids[worst]<<" head="<<h[worst]<<" bottom="<<bottom[ids[worst]]<<" F="<<res[worst]<<" old="<<old[worst]<<" input="<<input[worst]<<" diagonal="<<diag[worst]<<" numerical="<<numerical<<" scalar_delta="<<scalar(int(worst),h[worst]).first-res[worst]<<std::endl;}
                 // Absolute world elevations lose roughly one ulp when heads
                 // are added/subtracted. Near a level lake the face Jacobian
@@ -238,23 +277,31 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 bool seeded=false;
                 for(auto it=order.rbegin();it!=order.rend();++it)if(active[*it]){const int j=index[*it];if(h[j]<=bottom[*it]+1e-10 && res[j]<-1e-8){local_root(j);seeded=true;}}
                 if(seeded)continue;
-                std::vector<double>rhs(n),delta(n,0);for(size_t j=0;j<n;++j)rhs[j]=-res[j];
-                preconditioner.factor(diag,edges,qa,qb);
-                auto multiply=[&](const std::vector<double>&x,std::vector<double>&out){for(size_t j=0;j<n;++j)out[j]=diag[j]*x[j];for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];if(e.b>=0){out[e.a]+=qb[j]*x[e.b];out[e.b]-=qa[j]*x[e.a];}}};
+                std::vector<double>rhs(n),delta(n,0);for(size_t j=0;j<n;++j)rhs[j]=-res[j]/scaling[j];
+                preconditioner.factor(diag,capacity,edges,qa,qb);
+                auto multiply=[&](const std::vector<double>&x,std::vector<double>&out){for(size_t j=0;j<n;++j)out[j]=diag[j]*x[j];for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];if(e.b>=0){out[e.a]+=qb[j]*x[e.b];out[e.b]-=qa[j]*x[e.a];}}for(size_t j=0;j<n;++j)out[j]/=scaling[j];};
+                // The Krylov tolerance must use the same cell residual units
+                // as nonlinear convergence/line search. Otherwise a large
+                // lake's absolute m3 residual hides errors in a small stream.
+                std::vector<double>unscaled(n);
+                auto apply_preconditioner=[&](const std::vector<double>&b,std::vector<double>&x){for(size_t j=0;j<n;++j)unscaled[j]=b[j]*scaling[j];preconditioner.solve(unscaled,x);};
                 std::vector<double>r=rhs,r0=r,p(n),v(n),s(n),t(n),ph(n),sh(n);double rho_old=1,alpha=1,omega=1;const double initial=std::sqrt(dot(rhs,rhs));
                 for(int linear=0;linear<400 && initial>0;++linear) {
                     const double rho=dot(r0,r);if(std::fabs(rho)<1e-100)break;const double beta=(rho/rho_old)*(alpha/omega);
-                    for(size_t j=0;j<n;++j)p[j]=r[j]+beta*(p[j]-omega*v[j]);preconditioner.solve(p,ph);multiply(ph,v);
+                    for(size_t j=0;j<n;++j)p[j]=r[j]+beta*(p[j]-omega*v[j]);apply_preconditioner(p,ph);multiply(ph,v);
                     const double denominator=dot(r0,v);if(std::fabs(denominator)<1e-100)break;alpha=rho/denominator;
                     for(size_t j=0;j<n;++j)s[j]=r[j]-alpha*v[j];
                     if(std::sqrt(dot(s,s))<1e-7*initial){for(size_t j=0;j<n;++j)delta[j]+=alpha*ph[j];break;}
-                    preconditioner.solve(s,sh);multiply(sh,t);const double tt=dot(t,t);if(tt<1e-100)break;omega=dot(t,s)/tt;
+                    apply_preconditioner(s,sh);multiply(sh,t);const double tt=dot(t,t);if(tt<1e-100)break;omega=dot(t,s)/tt;
                     for(size_t j=0;j<n;++j){delta[j]+=alpha*ph[j]+omega*sh[j];r[j]=s[j]-omega*t[j];}
                     if(std::sqrt(dot(r,r))<1e-7*initial || std::fabs(omega)<1e-30)break;rho_old=rho;
                 }
-                if(trace && nonlinear%10==0){std::vector<double>check(n);multiply(delta,check);for(size_t j=0;j<n;++j)check[j]-=rhs[j];std::cerr<<"local-water linear relative="<<std::sqrt(dot(check,check))/std::max(1e-100,initial)<<" ilu="<<preconditioner.valid<<std::endl;}
+                if(trace && nonlinear%10==0){std::vector<double>check(n);multiply(delta,check);for(size_t j=0;j<n;++j)check[j]-=rhs[j];size_t dry_negative=0,below=0;double ratio=0;for(size_t j=0;j<n;++j){const double depth=h[j]-bottom[ids[j]];dry_negative+=depth<1e-10 && delta[j]<-1e-10;below+=delta[j]<-depth;ratio=std::max(ratio,std::fabs(delta[j])/std::max(1e-10,depth));}std::cerr<<"local-water linear relative="<<std::sqrt(dot(check,check))/std::max(1e-100,initial)<<" ilu="<<preconditioner.valid<<" dry_negative="<<dry_negative<<" below="<<below<<" relative_step="<<ratio<<std::endl;}
                 double scale=1;bool accepted=false;std::vector<double>candidate(n);
-                for(int line=0;line<18;++line){for(size_t j=0;j<n;++j)candidate[j]=std::max(bottom[ids[j]],h[j]+scale*delta[j]);if(evaluate(candidate,false)<norm){h.swap(candidate);accepted=true;break;}scale*=.5;}
+                for(int line=0;line<18;++line){for(size_t j=0;j<n;++j){
+                    candidate[j]=std::max(bottom[ids[j]],h[j]+scale*delta[j]);
+                }evaluate(candidate,false);if(merit<old_merit){h.swap(candidate);accepted=true;break;}scale*=.5;}
+                if(trace && nonlinear%10==0)std::cerr<<"local-water line scale="<<scale<<" accepted="<<accepted<<std::endl;
                 if(!accepted)break;
             }
             if(!converged){if(trace)std::cerr<<"local-water retry nonlinear"<<std::endl;step=dt*.5;++result.retries;if(step<.25)throw std::runtime_error("local water: implicit storage/face solve failed");continue;}
@@ -283,8 +330,8 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         result.input+=day_input;result.evap+=day_evap;result.seep+=day_seep;result.outlet+=day_out;
         result.outlet_faces.emplace_back();result.outlet_volumes.emplace_back();for(const auto&[face,value]:face_out){result.outlet_faces.back().push_back(face);result.outlet_volumes.back().push_back(value);}
         if(std::find(snapshots.begin(),snapshots.end(),int(day))!=snapshots.end()){result.stages.push_back(level);result.volumes.push_back(volume);}
-        if(progress && (day%20==0 || day+1==nd))progress(int(day),storage);
-        if(day_frame && day>=size_t(std::max(0,w.evaluation_start_day)))day_frame(int(day),level,volume);
+        if(progress)progress(int(day),storage);
+        if(day_frame && (day>=size_t(std::max(0,w.evaluation_start_day)) || day%20==0 || day+1==nd))day_frame(int(day),level,volume,ids,step);
     }
     const double duration=(int(nd)-std::max(w.start_day,w.evaluation_start_day))*w.day_seconds;
     for(auto&v:result.mean_transfer_m3s)v/=std::max(1.0,duration);

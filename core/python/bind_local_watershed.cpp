@@ -72,10 +72,12 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("initial_level_z"))w.initial_level_z=num(weather,"initial_level_z");
             if(weather.contains("start_day"))w.start_day=nb::cast<int>(weather["start_day"]);
             if(weather.contains("initial_volumes"))w.initial_volumes=dv(weather,"initial_volumes");
+            if(weather.contains("initial_active"))w.initial_active=nb::cast<std::vector<int>>(weather["initial_active"]);
+            if(weather.contains("initial_step_seconds"))w.initial_step_seconds=num(weather,"initial_step_seconds");
             Config tmp;const auto&c=cfg_of(config,tmp);LocalWaterResult r;
             {nb::gil_scoped_release release;r=local_water(m,w,c,snapshots,initial,max_step,
                 [&](int day,double volume){if(!progress.is_none()){nb::gil_scoped_acquire acquire;progress(day,volume);}},
-                [&](int day,const std::vector<double>&h,const std::vector<double>&v){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v));}});}
+                [&](int day,const std::vector<double>&h,const std::vector<double>&v,const std::vector<int>&active,double step){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v),arr(active),step);}});}
             nb::dict d;d["snapshot_days"]=r.snapshot_days;d["stages"]=r.stages;d["volumes"]=r.volumes;
             d["total_storage"]=arr(r.total_storage);d["exit_m3"]=arr(r.exit_m3);d["input_m3"]=arr(r.input_m3);d["evap_m3"]=arr(r.evap_m3);d["seep_m3"]=arr(r.seep_m3);d["outlet_faces"]=r.outlet_faces;d["outlet_volumes"]=r.outlet_volumes;
             d["mean_transfer_m3s"]=arr(r.mean_transfer_m3s);d["face_from"]=arr(r.face_from);d["face_to"]=arr(r.face_to);

@@ -45,6 +45,8 @@ struct LocalWaterForcing {
     int start_day=0;
     double initial_level_z=std::numeric_limits<double>::quiet_NaN();
     std::vector<double> initial_volumes;
+    std::vector<int> initial_active;
+    double initial_step_seconds=0;
     std::vector<double> seep_m_day;
 };
 struct LocalWaterResult {
@@ -62,6 +64,6 @@ struct LocalWaterResult {
 LocalWaterResult local_water(const LocalMesh& mesh,const LocalWaterForcing& forcing,
     const Config& cfg,const std::vector<int>& snapshot_days,double initial_depth=0,
     double max_step_seconds=3600,const std::function<void(int,double)>& progress={},
-    const std::function<void(int,const std::vector<double>&,const std::vector<double>&)>& day_frame={});
+    const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double)>& day_frame={});
 std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
 }
