@@ -8,6 +8,7 @@ inline constexpr const char* LOCAL_RUNOFF_SOURCE_MODEL_ID="fixed-geometry-source
 inline constexpr const char* LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID="connected-pl-sublevel-storage-v1";
 inline constexpr const char* LOCAL_WATER_REGION_AUDIT_MODEL_ID="accepted-physical-surface-region-ledger-v1";
 inline constexpr bool LOCAL_WATER_SCC_LINEAR_DEFAULT=true;
+inline constexpr bool LOCAL_WATER_EXACT_CACHE_DEFAULT=true;
 inline constexpr const char* LOCAL_LOOSE_REPOSE_MODEL_ID="pl-fv-loose-repose-v1";
 struct LocalNode {
     double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
@@ -122,6 +123,7 @@ struct LocalWaterResult {
     double smoothing_seconds=0,linear_seconds=0,line_search_seconds=0;
     double setup_seconds=0,simulated_seconds=0;
     int scc_linear_solves=0,scc_linear_fallbacks=0;
+    int64_t cached_storage_checks=0,cached_satisfied_smoother_rows=0,cached_dry_member_queries=0;
     int direct_factorizations=0,direct_failures=0;
     double initial=0,final=0,input=0,evap=0,seep=0,outlet=0,residual=0;
     double max_local_residual=0,max_surface_jump=0;

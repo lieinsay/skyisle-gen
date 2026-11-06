@@ -184,6 +184,8 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 `linear_solver`记录实际线性方法。默认`jacobian-scc-blocks-with-global-fallback`按当前Jacobian实际依赖直接分块解同一系统，原`global-sparse-newton`保留核对；`scc_linear_solves / scc_linear_fallbacks`给分块成功/回退次数，`setup_seconds / simulated_seconds`分别给初始编排耗时与真实推进时长。数值方法不改变V5来源或物理方程。
 
+`evaluation_cache`记录同次评价的精确查询复用：默认`same-evaluation-satisfied-rows-and-dry-groups`，内部数值核对可用`local.water_exact_evaluation_cache=0`关闭。只复用同一已评价水头的库存，或在全部相关补偿水头未变、缓存残差已满足原标量/块停止规则的充分条件时省去重复查询。共享库存中确定全干的连续成员块保留原Kahan零项运算直到位模式稳定，之后跳过相同重复；不截断小水量、正通量或弱导数。`cached_storage_checks / cached_satisfied_smoother_rows / cached_dry_member_queries`是计算量计数，不是水量、独立水体数或物理交换量。原全局方程、精度、接受阈值和步长规则保持。
+
 可选forcing `duration_seconds`截取真实开始日后的实际时长，0为完整强迫窗口，禁止同时请求日末snapshots；用moment明示实际终点。气象日长和全部时率不缩放，`complete_forcing_interval=false`表示只完成局部时段，不能写成完整逐日账。该接口用于同状态/同时间离散的求解核对，不提供季节或生态验收结论。
 
 可选forcing `audit_cells`指定唯一物理水力单元编号，仅观察、不裁剪或改变求解。返回`region_audit`，契约`accepted-physical-surface-region-ledger-v1`。从本次实际开始库存到结束库存，累计每个**已接受**子步的`input / evap / seep / surface_in / surface_out / ground_in / ground_out`，单位m³；满足`final = initial + input - evap - seep + surface_in - surface_out + ground_in - ground_out - residual`。地表进出只统计跨所选区域边界的真实面通量，区域内部面抵消；`max_step_residual`另记最大单步区域差。重复、越界或当前求解域外的单元明确拒绝。

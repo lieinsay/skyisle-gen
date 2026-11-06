@@ -1,6 +1,7 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/build.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <numeric>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <chrono>
+#include <cstring>
 #include <stdexcept>
 #define EIGEN_MPL2_ONLY
 #include <Eigen/SparseLU>
@@ -137,22 +139,39 @@ struct CompositeStorage {
     const std::vector<std::unique_ptr<VolumeCurve>>&geometry;
     const std::vector<std::vector<int>>&members;
     const std::vector<double>&bottom;
-    std::array<double,3> measure(const std::vector<int>&cells,Head h)const {
+    const std::vector<std::vector<double>>&block_minimum;
+    bool exact_cache=false;
+    mutable std::atomic<int64_t>dry_member_queries{0};
+    static constexpr size_t block_size=64;
+    std::array<double,3> measure(const std::vector<int>&cells,Head h,const std::vector<double>*blocks=nullptr)const {
         if(cells.size()==1)return geometry[cells[0]]->at(h);
         std::array<double,3>sum{},error{};
-        for(int k:cells){const auto v=geometry[k]->at(h);for(int i=0;i<3;++i){const double y=v[i]-error[i],t=sum[i]+y;error[i]=(t-sum[i])-y;sum[i]=t;}}
+        auto add=[&](const std::array<double,3>&v){for(int i=0;i<3;++i){const double y=v[i]-error[i],t=sum[i]+y;error[i]=(t-sum[i])-y;sum[i]=t;}};
+        if(blocks && !blocks->empty()){
+            int64_t skipped=0;
+            for(size_t first=0;first<cells.size();first+=block_size){const size_t last=std::min(first+block_size,cells.size());
+                if(h<(*blocks)[first/block_size]){
+                    // Below every actual bed in this block, every curve returns
+                    // exactly {0,0,0}. Preserve Kahan's original zero additions
+                    // until its full bit pattern is a fixed point, then omit
+                    // only identical repetitions. No approximation or cutoff.
+                    for(size_t p=first;p<last;++p){const auto before_sum=sum,before_error=error;add({});if(std::memcmp(sum.data(),before_sum.data(),sizeof(double)*3)==0 && std::memcmp(error.data(),before_error.data(),sizeof(double)*3)==0)break;}
+                    skipped+=int64_t(last-first);
+                }else for(size_t p=first;p<last;++p)add(geometry[cells[p]]->at(h));
+            }dry_member_queries.fetch_add(skipped,std::memory_order_relaxed);
+        }else for(int k:cells)add(geometry[k]->at(h));
         return sum;
     }
-    std::array<double,3> at(int owner,Head h)const {return measure(members[owner],h);}
-    Head inverse(const std::vector<int>&cells,double lower,double volume,Head hint)const {
+    std::array<double,3> at(int owner,Head h)const {return measure(members[owner],h,exact_cache?&block_minimum[owner]:nullptr);}
+    Head inverse(const std::vector<int>&cells,double lower,double volume,Head hint,const std::vector<double>*blocks=nullptr)const {
         if(volume<=0)return Head(lower);
         if(cells.size()==1)return geometry[cells[0]]->level(volume);
-        Head lo(lower),hi=max_head(hint,lo+1);while(measure(cells,hi)[0]<volume)hi=lo+2*(hi-lo);
+        Head lo(lower),hi=max_head(hint,lo+1);while(measure(cells,hi,blocks)[0]<volume)hi=lo+2*(hi-lo);
         Head h=std::clamp(hint,lo,hi),best=h;double error=INFINITY;
-        for(int i=0;i<70;++i){const auto v=measure(cells,h);const double f=v[0]-volume;if(std::fabs(f)<error){error=std::fabs(f);best=h;}if(std::fabs(f)<=1e-13*std::max(1.0,volume))return h;if(f>0)hi=h;else lo=h;const Head next=v[1]>0?h-f/v[1]:lo+(hi-lo)*.5;if(next==h)break;h=next>lo && next<hi?next:lo+(hi-lo)*.5;}
+        for(int i=0;i<70;++i){const auto v=measure(cells,h,blocks);const double f=v[0]-volume;if(std::fabs(f)<error){error=std::fabs(f);best=h;}if(std::fabs(f)<=1e-13*std::max(1.0,volume))return h;if(f>0)hi=h;else lo=h;const Head next=v[1]>0?h-f/v[1]:lo+(hi-lo)*.5;if(next==h)break;h=next>lo && next<hi?next:lo+(hi-lo)*.5;}
         return best;
     }
-    Head level(int owner,double volume,Head hint)const {return inverse(members[owner],bottom[owner],volume,hint);}
+    Head level(int owner,double volume,Head hint)const {return inverse(members[owner],bottom[owner],volume,hint,exact_cache?&block_minimum[owner]:nullptr);}
     bool scatter(int owner,Head h,double stock,std::vector<double>&volumes,std::vector<Head>&heads,double&maximum_error)const {
         const auto&cells=members[owner];double sum=0,compensation=0;int largest=cells.front();
         for(int k:cells){heads[k]=h;volumes[k]=geometry[k]->at(h)[0];if(volumes[k]>volumes[largest])largest=k;const double y=volumes[k]-compensation,t=sum+y;compensation=(t-sum)-y;sum=t;}
@@ -349,6 +368,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     for(int day:snapshots)if(day<0 || day>=int(nd))throw std::invalid_argument("local water: snapshot day outside forcing");
     if(!(w.duration_seconds>=0) || !std::isfinite(w.duration_seconds) || (w.duration_seconds>0 && !snapshots.empty()))throw std::invalid_argument("local water: bounded interval requires finite duration and no end-of-day snapshots");
     const bool scc_linear=c.get("local.water_scc_linear",LOCAL_WATER_SCC_LINEAR_DEFAULT)!=0;
+    const bool exact_cache=c.get("local.water_exact_evaluation_cache",LOCAL_WATER_EXACT_CACHE_DEFAULT)!=0;
     const int evaluation_threads=std::clamp(int(c.get("local.water_threads",1)),1,32);
     auto independent=[&](size_t count,auto&&fn){
         if(evaluation_threads==1 || count<64){fn(size_t(0),count);return;}
@@ -441,10 +461,11 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     }
     const auto physical_bottom=bottom;auto normal_active=active;
     std::vector<std::vector<int>>ground_members(nc),members(nc);
+    std::vector<std::vector<double>>member_minimum(exact_cache?nc:0);
     std::vector<int>ground_rep(nc,-1),junction(nc,-1),ground_edge(nc,-1),spring_edge(nc,-1),storage_rep(nc,-1);
     std::vector<uint8_t>joined(nc);
     for(size_t k=0;k<nc;++k)if(included[k] && sink[k] && spring[k]>=0){const int s=spring[k];if(!included[s])throw std::runtime_error("local water: incomplete conduit domain");ground_members[s].push_back(int(k));if(ground_rep[s]<0)ground_rep[s]=int(k);normal_active[s]=1;}
-    CompositeStorage storage{geometry,members,bottom};
+    CompositeStorage storage{geometry,members,bottom,member_minimum,exact_cache};
     auto sum_cells=[](const std::vector<int>&cells,const std::vector<double>&values){double sum=0,error=0;for(int k:cells){const double y=values[k]-error,t=sum+y;error=(t-sum)-y;sum=t;}return sum;};
     auto group_minimum=[&](const std::vector<int>&cells){double h=INFINITY;for(int k:cells)h=std::min(h,physical_bottom[k]);return h;};
     std::vector<double>volume(nc,0);std::vector<Head>level;for(double h:physical_bottom)level.emplace_back(h);
@@ -466,7 +487,9 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         members.assign(nc,{});bottom=physical_bottom;active=normal_active;std::fill(storage_rep.begin(),storage_rep.end(),-1);
         for(size_t s=0;s<nc;++s)if(ground_rep[s]>=0){active[s]=1;active[ground_rep[s]]=!joined[s];}
         for(size_t k=0;k<nc;++k)if(included[k]){const int rep=sink[k]?(spring[k]>=0?(joined[spring[k]]?spring[k]:ground_rep[spring[k]]):-1):int(k);storage_rep[k]=rep;if(rep>=0)members[rep].push_back(int(k));}
-        for(size_t k=0;k<nc;++k){active[k]&=included[k];if(!members[k].empty())bottom[k]=group_minimum(members[k]);}
+        for(size_t k=0;k<nc;++k){active[k]&=included[k];if(!members[k].empty())bottom[k]=group_minimum(members[k]);
+            if(exact_cache){auto&blocks=member_minimum[k];blocks.clear();if(members[k].size()>=CompositeStorage::block_size){blocks.assign((members[k].size()+CompositeStorage::block_size-1)/CompositeStorage::block_size,INFINITY);for(size_t p=0;p<members[k].size();++p)blocks[p/CompositeStorage::block_size]=std::min(blocks[p/CompositeStorage::block_size],physical_bottom[members[k][p]]);}}
+        }
     };configure();
     for(size_t r=0;r<nc;++r)if(active[r]){
         double stock=sum_cells(members[r],volume);Head h(bottom[r]);
@@ -563,7 +586,8 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             auto smoothing_start=Clock::now();
             for(auto it=active_order.rbegin();it!=active_order.rend();++it)if(old[*it]<=0 || h[*it]<=bottom[ids[*it]]+1e-10)local_root(*it);
             result.smoothing_seconds+=std::chrono::duration<double>(Clock::now()-smoothing_start).count();
-            std::vector<double>res(n),diag(n),capacity(n),qa(edges.size()),qb(edges.size()),q(edges.size()),scaling(n);
+            std::vector<double>res(n),diag(n),capacity(n),qa(edges.size()),qb(edges.size()),q(edges.size()),scaling(n),evaluated_volume(exact_cache?n:0);
+            std::vector<Head>evaluated_head(exact_cache?n:0);
             double merit=0;
             auto evaluate=[&](const std::vector<Head>&x,bool jacobian) {
                 independent(edges.size(),[&](size_t first,size_t last){for(size_t j=first;j<last;++j){const auto&e=edges[j];const auto f=edge_flux(e,face_geometry[e.face],x[e.a],e.b>=0?x[e.b]:Head(e.invert));q[j]=f[0];if(jacobian){qa[j]=dt*f[1];qb[j]=dt*f[2];}}});
@@ -572,14 +596,25 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                     // Rows are independent; every addition and the final norm
                     // reduction keep their serial floating-point order.
                     for(int ei:node_edges[j]){const auto&e=edges[ei];if(e.a==int(j)){value+=dt*q[ei];if(jacobian)diagonal+=qa[ei];}else{value-=dt*q[ei];if(jacobian)diagonal-=qb[ei];}if(jacobian)scale+=dt*std::fabs(q[ei]);}
-                    res[j]=value;if(jacobian){capacity[j]=f[1];diag[j]=diagonal;scaling[j]=scale;}
+                    res[j]=value;if(jacobian){capacity[j]=f[1];diag[j]=diagonal;scaling[j]=scale;if(exact_cache){evaluated_volume[j]=f[0];evaluated_head[j]=x[j];}}
                 }});
                 double norm=0;merit=0;for(size_t j=0;j<n;++j){const double r=res[j]/scaling[j];norm=std::max(norm,std::fabs(r));merit+=r*r;}return norm;
             };
-            auto within_roundoff=[&](){for(size_t j=0;j<n;++j){const double v=storage.at(ids[j],h[j])[0],tolerance_=1e-12*std::max(1.0,old[j]+input[j]+v)+64*std::numeric_limits<double>::epsilon()*scaling[j];if(std::fabs(res[j])>tolerance_)return false;}return true;};
+            auto within_roundoff=[&](){for(size_t j=0;j<n;++j){const double v=exact_cache?evaluated_volume[j]:storage.at(ids[j],h[j])[0],tolerance_=1e-12*std::max(1.0,old[j]+input[j]+v)+64*std::numeric_limits<double>::epsilon()*scaling[j];if(exact_cache)++result.cached_storage_checks;if(std::fabs(res[j])>tolerance_)return false;}return true;};
             auto correct_dependency_block=[&](const StorageDependencyOrder&dependency,int first,int last){
                 const int size=last-first;
-                if(size==1){const int j=dependency.rows[first];const auto f=scalar(j,h[j]);if(std::fabs(f[0])>1e-13*std::max(1.0,old[j]+input[j])+32*std::numeric_limits<double>::epsilon()*f[2])local_root(j);return;}
+                // Use sufficient subsets of the existing scalar/block stopping
+                // rules below; the omitted gross-roundoff terms are nonnegative.
+                // Every involved compensated head must be exactly unchanged.
+                if(exact_cache){bool satisfied=true;
+                    for(int p=first;p<last && satisfied;++p){const int j=dependency.rows[p];const double tolerance_=size==1?1e-13*std::max(1.0,old[j]+input[j]):1e-12*std::max(1.0,old[j]+input[j]+evaluated_volume[j]);
+                        if(!(std::fabs(res[j])<=tolerance_) || h[j]!=evaluated_head[j]){satisfied=false;break;}
+                        for(int ei:node_edges[j]){const auto&e=edges[ei];const int other=e.a==j?e.b:e.a;if(other>=0 && h[other]!=evaluated_head[other]){satisfied=false;break;}}
+                    }
+                    if(satisfied){result.cached_satisfied_smoother_rows+=size;return;}
+                }
+                if(size==1){const int j=dependency.rows[first];
+                    const auto f=scalar(j,h[j]);if(std::fabs(f[0])>1e-13*std::max(1.0,old[j]+input[j])+32*std::numeric_limits<double>::epsilon()*f[2])local_root(j);return;}
                 // Small feedback systems use stack-sized dense algebra; all
                 // larger systems use the existing sparse algebra. This switch
                 // bounds computational cost, not hydraulic size or storage.
@@ -746,6 +781,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         if(snapshot || frame){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}if(snapshot){result.stages.push_back(high);result.stages_low.push_back(low);result.volumes.push_back(volume);}if(frame)day_frame(int(day),high,volume,ids,step,low,elapsed);}
         if(progress)progress(int(day),stock,elapsed);
     }
+    result.cached_dry_member_queries=storage.dry_member_queries.load(std::memory_order_relaxed);
     const double duration=solve_stop-std::max(w.start_day,w.evaluation_start_day)*w.day_seconds;
     for(auto&v:result.mean_transfer_m3s)v/=std::max(1.0,duration);for(auto&v:result.mean_absolute_transfer_m3s)v/=std::max(1.0,duration);for(auto&v:result.mean_ground_transfer_m3s)v/=std::max(1.0,duration);
     result.final=std::accumulate(volume.begin(),volume.end(),0.0);result.residual=result.initial+result.input-result.evap-result.seep-result.outlet-result.final;return result;

@@ -283,6 +283,40 @@ def test_region_ledger_rejects_duplicate_or_nonphysical_cells(cells):
     with pytest.raises(ValueError,match='audit'):
         fixture(1).water(dict(forcing(1),audit_cells=cells),water_config(),[],max_step_seconds=21600.)
 
+
+@pytest.mark.parametrize('conduit',[False,True])
+def test_exact_evaluation_cache_preserves_all_physical_results(conduit):
+    if conduit:
+        m,vertices,_=backed_up_limestone_fixture();state=m.state();state['nodes'][vertices,8]=1000.;m=_core.local_mesh_restore(state)
+    else:m=fixture(2)
+    w=forcing(1);w.update(duration_seconds=3600.,moment_day=0,moment_seconds=3600.,audit_cells=[0],initial_level_z=130. if conduit else 103.)
+    if not conduit:w['rain_mm']=[0.]
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    flat=flat_config(c);results=[]
+    for cached in (False,True):
+        flat['num']['local.water_exact_evaluation_cache']=float(cached);results.append(m.water(w,_core.make_config(flat),[],max_step_seconds=1800.))
+    assert results[1]['cached_storage_checks']>0
+    if not conduit:assert results[1]['cached_satisfied_smoother_rows']>0
+    ignored={'evaluation_cache','cached_storage_checks','cached_satisfied_smoother_rows','cached_dry_member_queries','setup_seconds','smoothing_seconds','linear_seconds','line_search_seconds'}
+    for key in results[0]:
+        if key in ignored:continue
+        a,b=results[0][key],results[1][key]
+        if isinstance(a,np.ndarray):assert np.array_equal(a,b),key
+        else:assert a==b,key
+
+
+def test_dry_composite_blocks_preserve_stock_and_roundoff_summation():
+    m=fixture(4);state=m.state();n=state['nodes'];x=n[:,0];z=n[:,1];n[:,2]=100.+.001*((x-350.)**2+(z-350.)**2);n[n[:,12]>0,2]=310.;n[:,3]=0;n[:,4]=n[:,2]+5.;n[:,7:10]=0
+    notch=(abs(x-350.)<26)&(z<=75.);n[notch,2]=110.;n[notch,4]=n[notch,2]+15.;state['strat'].update(t_cap=0.,t_sed=1000.,t_gab=1000.,bed_lime=10.,bed_marl=10.,bed_phase=0.);m=_core.local_mesh_restore(state).hydraulic_mesh();w=forcing(1);w.update(initial_level_z=105.,rain_mm=[0.],duration_seconds=60.,moment_day=0,moment_seconds=60.)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    flat=flat_config(c);flat['num']['local.water_threads']=4.;results=[]
+    for cached in (False,True):
+        flat['num']['local.water_exact_evaluation_cache']=float(cached);results.append(m.water(w,_core.make_config(flat),[],max_step_seconds=60.))
+    assert results[1]['cached_dry_member_queries']>0
+    for key in ('moment_stage','moment_low','moment_volume','moment_flow','mean_transfer_m3s','mean_ground_transfer_m3s'):
+        assert np.array_equal(np.asarray(results[0][key]).view(np.uint8),np.asarray(results[1][key]).view(np.uint8)),key
+    for key in ('initial','final','input','evap','seep','outlet','residual','substeps','iterations','retries'):assert results[0][key]==results[1][key],key
+
 def test_shared_river_lake_storage_keeps_water_at_rest_and_mesh_volume():
     m=fixture(2);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
     h=100.+.0008*((x-350.)**2+(z-350.)**2)

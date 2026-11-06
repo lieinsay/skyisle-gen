@@ -107,6 +107,7 @@ void bind_local_watershed(nb::module_& module) {
             d["stages_low"]=r.stages_low;d["head_precision"]="compensated";
             d["snapshot_time"]=w.duration_seconds>0?"end_of_accepted_interval":"end_of_day";d["comparison_frame_time"]="midday";d["moment_day"]=r.moment_day;d["moment_seconds"]=r.moment_seconds;d["moment_stage"]=arr(r.moment_stage);d["moment_low"]=arr(r.moment_low);d["moment_volume"]=arr(r.moment_volume);d["moment_flow"]=arr(r.moment_flow);
             d["linear_solver"]=c.get("local.water_scc_linear",LOCAL_WATER_SCC_LINEAR_DEFAULT)!=0?"jacobian-scc-blocks-with-global-fallback":"global-sparse-newton";
+            d["evaluation_cache"]=c.get("local.water_exact_evaluation_cache",LOCAL_WATER_EXACT_CACHE_DEFAULT)!=0?"same-evaluation-satisfied-rows-and-dry-groups":"disabled";
             if(!r.region_audit.cells.empty()){
                 nb::dict region;region["model_id"]=LOCAL_WATER_REGION_AUDIT_MODEL_ID;region["cells"]=r.region_audit.cells;
 #define REGION_FIELD(x) region[#x]=r.region_audit.x
@@ -132,6 +133,7 @@ void bind_local_watershed(nb::module_& module) {
             WATER_FIELD(minimum_sampled_states);WATER_FIELD(spring_mode_changes);WATER_FIELD(max_surface_balance_error);WATER_FIELD(max_junction_balance_error);WATER_FIELD(max_spring_head_violation);WATER_FIELD(max_storage_scatter_error);
             WATER_FIELD(generated_runoff_m3);WATER_FIELD(direct_precip_m3);WATER_FIELD(max_source_balance_error_m3);
             WATER_FIELD(setup_seconds);WATER_FIELD(simulated_seconds);WATER_FIELD(scc_linear_solves);WATER_FIELD(scc_linear_fallbacks);
+            WATER_FIELD(cached_storage_checks);WATER_FIELD(cached_satisfied_smoother_rows);WATER_FIELD(cached_dry_member_queries);
 #undef WATER_FIELD
             return d;
         },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
@@ -139,6 +141,8 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
     module.def("local_fixed_runoff_model_id",[]{return std::string(LOCAL_RUNOFF_SOURCE_MODEL_ID);});
     module.def("local_water_region_audit_model_id",[]{return std::string(LOCAL_WATER_REGION_AUDIT_MODEL_ID);});
+    module.def("local_water_exact_cache_model_id",[]{return std::string("same-evaluation-pure-query-cache-v1");});
+    module.def("local_water_dry_block_cache_model_id",[]{return std::string("bit-preserving-dry-composite-blocks-v1");});
     module.def("local_hydraulic_geometry_model_id",[]{return std::string(LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID);});
     module.def("local_scc_linear_model_id",[]{return std::string("jacobian-dependency-blocks-v1");});
     module.def("local_water_default_linear_solver",[]{return std::string(LOCAL_WATER_SCC_LINEAR_DEFAULT?"blocks":"global");});
