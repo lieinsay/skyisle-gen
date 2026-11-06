@@ -48,6 +48,14 @@ struct LocalSolidLedger {
     double gravity_out=0,loose_face_transfer=0,max_loose_slope_excess_m=0;
     double max_loose_transfer_residual_m3=0;
     int64_t loose_transfers=0;
+    // Diagnostic before the fast loose transfer, never a final water depth.
+    double max_fluvial_intermediate_reversal_m=0,fluvial_reversal_before_drop_m=0;
+    double fluvial_reversal_x_m=0,fluvial_reversal_z_m=0,fluvial_reversal_receiver_soil_m=0;
+    double fluvial_reversal_time_yr=0,fluvial_reversal_step_yr=0;
+    int64_t fluvial_intermediate_reversal_observations=0;
+    // Throughput subsets, not additional export or newly created material.
+    double karst_in_solid_m3=0,karst_deposited_solid_m3=0,karst_out_solid_m3=0,karst_cap_bypass_solid_m3=0;
+    int64_t fluvial_losing_layer_stop_events=0;
     int steps=0,retries=0,bank_events=0;
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,

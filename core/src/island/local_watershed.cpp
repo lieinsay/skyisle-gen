@@ -279,25 +279,77 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             if(r>=0)Q[r]+=Q[k];if(karst && lith[k]==LI_LIME)Q[k]=0;
         }
         for(size_t k=0;k<n;++k){wet[k]=route.filled[k]-z[k]>c.get("surface.lake_tol_m");destination[k]=karst && lith[k]==LI_LIME?spring[k]:route.receiver[k];}
+        const double karst_pass=c.get("surface.karst_bed_pass",.5);
+        if(!(karst_pass>=0 && karst_pass<=1))throw std::invalid_argument("local evolution: invalid karst bed-load pass fraction");
+        std::vector<int>donor_offsets(n+1);
+        for(size_t k=0;k<n;++k)if(karst && destination[k]>=0 && lith[destination[k]]==LI_LIME)++donor_offsets[destination[k]+1];
+        std::partial_sum(donor_offsets.begin(),donor_offsets.end(),donor_offsets.begin());std::vector<int>donors(donor_offsets.back());auto cursor=donor_offsets;
+        for(size_t k=0;k<n;++k)if(karst && destination[k]>=0 && lith[destination[k]]==LI_LIME)donors[cursor[destination[k]]++]=int(k);
+        struct Coefficient {double ar=0,as=0,cc=0,G=0,implicit=1,rock_limit=0;};std::vector<Coefficient>coefficients(n);
+        for(size_t k=0;k<n;++k)if(!m.nodes[k].boundary && !wet[k] && !(karst && lith[k]==LI_LIME)){
+            auto&a=coefficients[k];const double q=std::max(Q[k],1e-12),qe=std::pow(q/rbar,exponent)/route.length[k],cover=std::exp(-S[k]/hstar);
+            a.ar=kr[lith[k]]*qe*cover;a.as=ks*qe*(1-cover);a.cc=settling/q;a.G=a.cc*m.nodes[k].area;
+            a.rock_limit=m.nodes[k].floor;
+            // Surface incision ends when the next water-losing limestone is
+            // exposed. Its finite overlying stock cannot be cut as marl for
+            // the remainder of a large step. The layer geometry is source data.
+            if(karst && lith[k]==LI_MARL){const auto&s=m.strat;const double period=s.bed_lime+s.bed_marl,d=(m.nodes[k].top-R[k])/s.scale;
+                if(period>0 && s.bed_lime>0 && s.scale>0 && d<s.t_sed){double phase=std::fmod(d-s.t_cap+s.bed_phase,period);if(phase<0)phase+=period;const double next=d+period-phase;
+                    if(next<s.t_sed){const double contact=m.nodes[k].top-next*s.scale;const double below=std::nextafter(contact,-INFINITY);a.rock_limit=std::max(a.rock_limit,std::min(R[k],below));}
+                }
+            }
+            a.implicit=1+dt*a.ar+dt/solid*(a.as-(a.as+(1-ff[lith[k]])*a.ar)*a.G/(1+a.G));
+            if(!(a.implicit>0))throw std::runtime_error("local evolution: nonpositive implicit coefficient despite stability bound");
+        }
+        auto ordinary_cell=[&](int k,double downstream,double incoming){
+            const auto&v=m.nodes[k];const auto&a=coefficients[k];const double drop=((z[k]-downstream)+dt*a.cc*incoming/(solid*(1+a.G)))/a.implicit;
+            double rock=R[k],soil=S[k];
+            if(drop<=0)soil+=dt*a.cc*incoming/((1+a.G)*solid);
+            else{
+                const double output=(incoming+v.area*(a.as+(1-ff[lith[k]])*a.ar)*drop)/(1+a.G);
+                const double unrestricted=R[k]-dt*a.ar*drop;rock=std::max(a.rock_limit,unrestricted);soil+=dt*(a.cc*output-a.as*drop)/solid;
+                if(rock>unrestricted){
+                    // Re-solve sediment with the ACTUAL rock supply at a floor
+                    // or layer contact; the unclipped erosion is not material.
+                    const double source=incoming+v.area*(1-ff[lith[k]])*(R[k]-rock)/dt,scale=dt/(solid*(1+a.G));
+                    const double actual_drop=(rock+S[k]-downstream+scale*a.cc*source)/(1+scale*a.as);
+                    soil=S[k]+scale*(a.cc*source-a.as*std::max(0.0,actual_drop));
+                }
+                if(soil<0){
+                    if(R[k]>downstream){rock=std::max(a.rock_limit,R[k]-dt*a.ar*(R[k]-downstream)/(1+dt*a.ar));soil=0;}
+                    else{rock=R[k];soil=std::clamp(downstream-R[k],0.0,S[k]);}
+                }
+            }
+            const double volume_per_m=v.area*solid,available=incoming*dt+v.area*(1-ff[lith[k]])*(R[k]-rock)+volume_per_m*S[k];
+            if(soil*volume_per_m>available){soil=available/volume_per_m;while(soil>0 && soil*volume_per_m>available)soil=std::nextafter(soil,0.0);}
+            return std::array<double,3>{rock,soil,std::max(0.0,(available-soil*volume_per_m)/dt)};
+        };
         rn=R;sn=S;std::fill(previous.begin(),previous.end(),0);double error=1e100;
         for(int iteration=0;iteration<max_iterations;++iteration) {
             for(int k:route.order) {
                 const auto&v=m.nodes[k];const int r=route.receiver[k];
                 if(v.boundary || wet[k]) {rn[k]=R[k];sn[k]=S[k];continue;}
                 const double downstream=r>=0?(wet[r]?route.filled[r]:rn[r]+sn[r]):z[k];
-                if(karst && lith[k]==LI_LIME) {rn[k]=R[k];sn[k]=S[k]+(1-c.get("surface.karst_bed_pass",.5))*previous[k]*dt/(v.area*solid);continue;}
-                const double q=std::max(Q[k],1e-12),qe=std::pow(q/rbar,exponent)/route.length[k];
-                const double cover=std::exp(-S[k]/hstar),ar=kr[lith[k]]*qe*cover,as=ks*qe*(1-cover),cc=settling/q,G=cc*v.area;
-                const double coefficient=1+dt*ar+dt/solid*(as-(as+(1-ff[lith[k]])*ar)*G/(1+G));
-                if(!(coefficient>0))throw std::runtime_error("local evolution: nonpositive implicit coefficient despite stability bound");
-                const double drop=((z[k]-downstream)+dt*cc*previous[k]/(solid*(1+G)))/coefficient;
-                rn[k]=R[k];
-                if(drop<=0)sn[k]=S[k]+dt*cc*previous[k]/((1+G)*solid);
-                else {
-                    const double output=(previous[k]+v.area*(as+(1-ff[lith[k]])*ar)*drop)/(1+G);
-                    rn[k]=std::max(v.floor,R[k]-dt*ar*drop);sn[k]=S[k]+dt*(cc*output-as*drop)/solid;
-                    if(sn[k]<0){rn[k]=std::max(v.floor,R[k]-dt*ar*std::max(0.0,R[k]-downstream)/(1+dt*ar));sn[k]=0;}
+                if(karst && lith[k]==LI_LIME) {
+                    rn[k]=R[k];sn[k]=S[k];
+                    // Preserve the source rule: deposition and each sender's
+                    // post-erosion height are solved together, not from a
+                    // lagged incoming load or the sender's pre-step height.
+                    auto feasible=[&](double rise){double incoming=0,ceiling=INFINITY;const double level=R[k]+S[k]+rise;
+                        for(int p=donor_offsets[k];p<donor_offsets[k+1];++p){const int d=donors[p];
+                            if(wet[d]){const double room=std::max(0.0,route.filled[d]-R[d]-S[d])*m.nodes[d].area*solid;incoming+=std::max(0.0,previous[d]-room/dt);ceiling=std::min(ceiling,route.filled[d]);}
+                            else{const auto next=ordinary_cell(d,level,previous[d]);incoming+=next[2];ceiling=std::min(ceiling,next[0]+next[1]);}
+                        }
+                        return rise<=(1-karst_pass)*incoming*dt/(v.area*solid) && level<=ceiling;
+                    };
+                    if(donor_offsets[k]<donor_offsets[k+1] && karst_pass<1 && feasible(0)){
+                        double lo=0,hi=1;while(feasible(hi)){hi*=2;if(!std::isfinite(hi))throw std::runtime_error("local karst: nonfinite deposition bracket");}
+                        for(int b=0;b<60;++b){const double x=lo+(hi-lo)*.5;if(x==lo || x==hi)break;if(feasible(x))lo=x;else hi=x;}
+                        sn[k]=S[k]+lo;
+                    }
+                    continue;
                 }
+                const auto next=ordinary_cell(k,downstream,previous[k]);rn[k]=next[0];sn[k]=next[1];
             }
             std::fill(qin.begin(),qin.end(),0);
             for(auto it=route.order.rbegin();it!=route.order.rend();++it) {
@@ -306,9 +358,17 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
                 else if(wet[k]) {
                     const double room=std::max(0.0,route.filled[k]-R[k]-S[k])*v.area*solid;
                     const double deposited=std::min(qin[k]*dt,room);rn[k]=R[k];sn[k]=S[k]+deposited/(v.area*solid);out[k]=qin[k]-deposited/dt;
-                } else {
-                    out[k]=qin[k]+v.area*((1-ff[lith[k]])*(R[k]-rn[k])+solid*(S[k]-sn[k]))/dt;
-                    if(out[k]<0){sn[k]+=out[k]*dt/(v.area*solid);out[k]=0;}
+                } else if(karst && lith[k]==LI_LIME){
+                    double ceiling=INFINITY;for(int p=donor_offsets[k];p<donor_offsets[k+1];++p){const int d=donors[p];ceiling=std::min(ceiling,wet[d]?route.filled[d]:rn[d]+sn[d]);}
+                    const double volume_per_m=v.area*solid,room=std::max(0.0,ceiling-R[k]-S[k])*volume_per_m;
+                    const double wanted=std::max(0.0,sn[k]-S[k])*volume_per_m,allowed=std::min({wanted,(1-karst_pass)*qin[k]*dt,room});
+                    sn[k]=S[k]+allowed/volume_per_m;
+                    while(sn[k]>S[k] && ((sn[k]-S[k])*volume_per_m>allowed || R[k]+sn[k]>ceiling))sn[k]=std::nextafter(sn[k],S[k]);
+                    out[k]=std::max(0.0,qin[k]-(sn[k]-S[k])*volume_per_m/dt);
+                }else{
+                    const double volume_per_m=v.area*solid,available=qin[k]*dt+v.area*(1-ff[lith[k]])*(R[k]-rn[k])+volume_per_m*S[k];
+                    if(sn[k]*volume_per_m>available){sn[k]=available/volume_per_m;while(sn[k]>0 && sn[k]*volume_per_m>available)sn[k]=std::nextafter(sn[k],0.0);}
+                    out[k]=std::max(0.0,(available-sn[k]*volume_per_m)/dt);
                 }
                 if(destination[k]>=0)qin[destination[k]]+=out[k];
             }
@@ -321,6 +381,15 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             if(dt<nominal/65536)throw std::runtime_error("local evolution: implicit erosion/deposition not converged");
             continue;
         }
+        // A closed volume ledger does not certify the frozen surface route.
+        // Record dry, initially downhill links that the fluvial intermediate
+        // solution reverses before the later loose-material relaxation.
+        for(size_t k=0;k<n;++k){const int r=route.receiver[k];if(r<0 || destination[k]!=r || wet[k] || wet[r] || Q[k]<=0 || out[k]<=0)continue;
+            const double before=z[k]-z[r],after=(rn[k]+sn[k])-(rn[r]+sn[r]);
+            if(before<=tolerance || after>=-tolerance)continue;
+            ++led.fluvial_intermediate_reversal_observations;
+            if(-after>led.max_fluvial_intermediate_reversal_m){led.max_fluvial_intermediate_reversal_m=-after;led.fluvial_reversal_before_drop_m=before;led.fluvial_reversal_x_m=m.nodes[k].x;led.fluvial_reversal_z_m=m.nodes[k].z;led.fluvial_reversal_receiver_soil_m=sn[r];led.fluvial_reversal_time_yr=time;led.fluvial_reversal_step_yr=dt;}
+        }
         led.max_iteration_error=std::max(led.max_iteration_error,error);++led.steps;
         const LocalSolidLedger step_before=led;
         for(size_t k=0;k<n;++k) {
@@ -328,6 +397,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             const double local=eroded*(1-ff[lith[k]])+solid*(S[k]-sn[k])*v.area+(previous[k]-out[k])*dt;
             led.max_local_fluvial_residual_m3=std::max(led.max_local_fluvial_residual_m3,std::fabs(local));
             led.fluvial+=eroded;led.fines_out+=ff[lith[k]]*eroded;
+            if(!v.boundary && !wet[k] && !(karst && lith[k]==LI_LIME) && coefficients[k].rock_limit>v.floor && R[k]>coefficients[k].rock_limit && rn[k]<=coefficients[k].rock_limit)++led.fluvial_losing_layer_stop_events;
+            if(karst && lith[k]==LI_LIME && !v.boundary && !wet[k]){const double input=previous[k]*dt,output=out[k]*dt;led.karst_in_solid_m3+=input;led.karst_deposited_solid_m3+=(sn[k]-S[k])*v.area*solid;led.karst_out_solid_m3+=output;led.karst_cap_bypass_solid_m3+=std::max(0.0,output-karst_pass*input);}
             if(destination[k]<0)led.bed_out+=out[k]*dt;
             m.nodes[k].rock=rn[k];m.nodes[k].soil=std::max(0.0,sn[k]);
         }

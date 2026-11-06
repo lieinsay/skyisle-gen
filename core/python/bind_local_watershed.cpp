@@ -69,6 +69,11 @@ void bind_local_watershed(nb::module_& module) {
             LEDGER_FIELD(max_local_fluvial_residual_m3);LEDGER_FIELD(max_step_solid_residual_m3);
             LEDGER_FIELD(gravity_out);LEDGER_FIELD(loose_face_transfer);LEDGER_FIELD(max_loose_slope_excess_m);LEDGER_FIELD(loose_transfers);
             LEDGER_FIELD(max_loose_transfer_residual_m3);
+            LEDGER_FIELD(max_fluvial_intermediate_reversal_m);LEDGER_FIELD(fluvial_reversal_before_drop_m);
+            LEDGER_FIELD(fluvial_reversal_x_m);LEDGER_FIELD(fluvial_reversal_z_m);LEDGER_FIELD(fluvial_reversal_receiver_soil_m);
+            LEDGER_FIELD(fluvial_reversal_time_yr);LEDGER_FIELD(fluvial_reversal_step_yr);LEDGER_FIELD(fluvial_intermediate_reversal_observations);
+            LEDGER_FIELD(karst_in_solid_m3);LEDGER_FIELD(karst_deposited_solid_m3);LEDGER_FIELD(karst_out_solid_m3);LEDGER_FIELD(karst_cap_bypass_solid_m3);
+            LEDGER_FIELD(fluvial_losing_layer_stop_events);
 #undef LEDGER_FIELD
             return d;
         },nb::arg("config"),nb::arg("seed"),nb::arg("callback").none()=nb::none())
@@ -120,6 +125,8 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_water_parallel_model_id",[]{return std::string("ordered-parallel-evaluator-v1");});
     module.def("local_loose_repose_model_id",[]{return std::string(LOCAL_LOOSE_REPOSE_MODEL_ID);});
     module.def("local_mesh_levels_model_id",[]{return std::string("conforming-quad-levels-v1");});
+    module.def("local_karst_sender_cap_model_id",[]{return std::string("coupled-post-erosion-sender-ceiling-v1");});
+    module.def("local_solid_model_id",[]{return std::string("layer-bounded-source-sediment-and-karst-ceiling-v1");});
     module.def("local_water_precision_probe",[](double datum){const auto q=local_water_precision_probe(datum);return arr(std::vector<double>(q.begin(),q.end()));});
     module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){
         Group g,p;const ArrAnyC shape=nb::cast<ArrAnyC>(initial["height"]);g.H=p.H=int(shape.shape(0));g.W=p.W=int(shape.shape(1));

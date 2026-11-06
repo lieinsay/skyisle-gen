@@ -100,6 +100,39 @@ def test_evolved_mesh_closes_solid_and_actual_triangle_geometry():
     assert np.all(after[:,3]>=0)
     assert np.all(after[:,2]>=after[:,5])
 
+
+def test_karst_trap_stays_below_updated_senders_and_passes_surplus_once():
+    r,c=np.indices((7,7));mesh=fixture(4,100.+.01*c+20.*np.maximum(c-3,0));state=mesh.state();state['nodes'][:,3]=0.;mesh=_core.local_mesh_restore(state)
+    water=np.asarray(mesh.routing()['annual_water_m3'])/state['nodes'][:,6];water[(state['nodes'][:,12]>0)|(state['nodes'][:,0]>300.)]=-1;at=int(np.argmax(water))
+    state['strat']['t_sed']=200.;state['nodes'][:,4]=state['nodes'][:,2]+150.;state['nodes'][at,4]=state['nodes'][at,2]+50.
+    mesh=_core.local_mesh_restore(state);assert mesh.node_lith()[at]==1;senders=np.flatnonzero(np.asarray(mesh.routing()['receiver'])==at);assert len(senders)>0
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['surface'].update(window_yr=500.,dt_yr=500.,karst=True,slide_return_yr=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.)
+    ledger=mesh.evolve(_core.make_config(flat_config(c)),42);after=mesh.state()['nodes'];ground=after[:,2]+after[:,3]
+    assert ground[at]<=float(np.min(ground[senders]))+1e-8
+    assert abs(ledger['residual'])<1e-6 and ledger['karst_cap_bypass_solid_m3']>0
+    assert ledger['karst_in_solid_m3']==pytest.approx(ledger['karst_deposited_solid_m3']+ledger['karst_out_solid_m3'],abs=1e-6)
+    assert ledger['karst_out_solid_m3']==pytest.approx(.5*ledger['karst_in_solid_m3']+ledger['karst_cap_bypass_solid_m3'],abs=1e-6)
+    assert np.all(after[:,3]>=0) and np.all(after[:,2]>=after[:,5])
+
+
+def test_fluvial_exposure_of_losing_limestone_limits_the_actual_rock_stock():
+    mesh=fixture(4);state=mesh.state();state['nodes'][:,3]=0.;state['strat']['t_sed']=400.;state['nodes'][:,4]=state['nodes'][:,2]+199.999;mesh=_core.local_mesh_restore(state);before=mesh.state()['nodes'];contact=before[:,4]-200.
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['surface'].update(window_yr=500.,dt_yr=500.,karst=True,slide_return_yr=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.)
+    ledger=mesh.evolve(_core.make_config(flat_config(c)),42);after=mesh.state()['nodes']
+    assert np.all(after[:,2]>=contact-1e-10) and ledger['fluvial_losing_layer_stop_events']>0
+    assert np.any(mesh.node_lith()==1) and abs(ledger['residual'])<1e-6
+
+
+def test_rock_floor_clipping_recomputes_deposition_from_actual_erosion():
+    mesh=fixture(4);state=mesh.state();state['nodes'][:,3]=0.;state['nodes'][:,5]=state['nodes'][:,2]-1e-5;mesh=_core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['surface'].update(window_yr=500.,dt_yr=500.,karst=False,slide_return_yr=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.)
+    ledger=mesh.evolve(_core.make_config(flat_config(c)),42);after=mesh.state()['nodes']
+    assert ledger['bed_out']>0 and np.all(after[:,2]>=after[:,5]) and np.all(after[:,3]>=0)
+    assert abs(ledger['residual'])<1e-6 and ledger['max_local_fluvial_residual_m3']<1e-6
+
 def water_config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
     c['hydro']['stream_min_km2']=0.
@@ -204,6 +237,14 @@ def test_parallel_evaluator_preserves_serial_physical_results_bitwise():
     flat['num']['local.water_threads']=4.;parallel=m.water(w,_core.make_config(flat),[0,2],max_step_seconds=10800.)
     for key in ('initial','final','input','outlet','evap','seep','residual','iterations','substeps','retries','spring_mode_changes'):assert parallel[key]==serial[key]
     for key in ('total_storage','mean_transfer_m3s','minimum_volume','minimum_stage','minimum_low','volumes','stages','stages_low'):assert np.array_equal(parallel[key],serial[key])
+
+
+def test_future_weather_does_not_change_an_already_simulated_water_snapshot():
+    mesh=fixture(4);short=forcing(3);long=forcing(6);long['rain_mm'][3:]=[150.,0.,300.]
+    short.update(moment_day=2,moment_seconds=27000.);long.update(moment_day=2,moment_seconds=27000.)
+    a=mesh.water(short,water_config(),[2],max_step_seconds=10800.);b=mesh.water(long,water_config(),[2],max_step_seconds=10800.)
+    assert np.array_equal(a['total_storage'],b['total_storage'][:3])
+    for key in ('volumes','stages','stages_low','moment_stage','moment_low','moment_volume','moment_flow'):assert np.array_equal(a[key],b[key])
 
 def test_wet_lake_accepts_a_precipitation_pulse_without_resetting_storage():
     m=fixture(1);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
