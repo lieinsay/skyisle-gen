@@ -186,6 +186,10 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 可选forcing `duration_seconds`截取真实开始日后的实际时长，0为完整强迫窗口，禁止同时请求日末snapshots；用moment明示实际终点。气象日长和全部时率不缩放，`complete_forcing_interval=false`表示只完成局部时段，不能写成完整逐日账。该接口用于同状态/同时间离散的求解核对，不提供季节或生态验收结论。
 
+可选forcing `audit_cells`指定唯一物理水力单元编号，仅观察、不裁剪或改变求解。返回`region_audit`，契约`accepted-physical-surface-region-ledger-v1`。从本次实际开始库存到结束库存，累计每个**已接受**子步的`input / evap / seep / surface_in / surface_out / ground_in / ground_out`，单位m³；满足`final = initial + input - evap - seep + surface_in - surface_out + ground_in - ground_out - residual`。地表进出只统计跨所选区域边界的真实面通量，区域内部面抵消；`max_step_residual`另记最大单步区域差。重复、越界或当前求解域外的单元明确拒绝。
+
+这里的`input`是交给所选物理地表单元的集水响应与湿面降水，不包含未进入物理地表库存的未解析沿岸直排。`ground_in/out`按地表与概念快通路的实际交换分正负统计，包含同一水体进通路后又返回地表的过程，不能将其全部当作出岛损失；地下容量仍未标定，未增加地下库存。区域累计覆盖本次实际起止时段，**不随evaluation_start_day截掉预热段**，不能直接与仅评价期的mean_transfer相加。未提供`audit_cells`时不返回此账；开启观察与关闭观察应保持全部物理结果一致。
+
 第三层版本 14 在开启地表窗口时提供可选 `surface_bed_flux_m3_y`，保存到 `terrain.npz` 时为 float64。它是最后接受步的床沙输出，单位为岩石当量 m³/模型年，时间位置在该步坡面风化、蠕移与崩塌更新前。它是生成过程通量快照，长期输沙过程仍需独立验收。
 
 `channel_evolution.hpp` 的断面输入顺序为站距、床面、岩底下界、底宽、岸顶高程、边坡水平/垂直比、流量和代表粒径。长度、高程和粒径用米，流量用 m³/s。接口要求有限值、正向流量和递增站距。静水校核允许零流量。

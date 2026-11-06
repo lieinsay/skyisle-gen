@@ -247,6 +247,42 @@ def forcing(days=8):
     return dict(rain_mm=[15.]*days,temp_c=[10.]*days,reference_temp_c=[10.]*336,
         climate_rain_mm=1000.,reference_height_m=100.,lapse_c_km=6.5,day_seconds=86400.,evaluation_start_day=0,seep_m_day=[0.]*6)
 
+
+def test_region_ledger_is_passive_and_complements_close_the_whole_surface_budget():
+    m=fixture(1);s=m.state();s['nodes'][:,9]=0.;m=_core.local_mesh_restore(s);nc=len(s['cell_metrics'])
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['hydro']['stream_min_km2']=0.;cfg=_core.make_config(flat_config(c));w=forcing(1)
+    base=m.water(w,cfg,[0],initial_depth=.01,max_step_seconds=21600.)
+    first=np.flatnonzero(s['cell_metrics'][:,0]<350);second=np.flatnonzero(s['cell_metrics'][:,0]>=350);audits=[]
+    for cells in (first,second,np.arange(nc)):
+        r=m.water(dict(w,audit_cells=cells.tolist()),cfg,[0],initial_depth=.01,max_step_seconds=21600.);audit=r['region_audit'];audits.append(audit)
+        for key in ('stages','stages_low','volumes','total_storage','mean_transfer_m3s','mean_ground_transfer_m3s','input_m3','evap_m3','seep_m3'):assert np.array_equal(r[key],base[key]),key
+        for key in ('initial','final','input','evap','seep','outlet','substeps','retries','iterations'):assert r[key]==base[key],key
+        assert audit['model_id']==_core.local_water_region_audit_model_id()
+        assert abs(audit['residual'])<1e-7 and audit['max_step_residual']<1e-7
+        assert audit['final']==pytest.approx(np.sum(np.asarray(r['volumes'][0])[cells]),abs=1e-8)
+        selected=np.zeros(nc,dtype=bool);selected[cells]=True;faces=s['faces'];safe=np.maximum(0,faces[:,1]);cross=selected[faces[:,0]]!=((faces[:,1]>=0)&selected[safe]);sign=np.where(selected[faces[cross,0]],1.,-1.);net=np.asarray(r['mean_transfer_m3s'])[cross]*86400*sign;absolute=np.asarray(r['mean_absolute_transfer_m3s'])[cross]*86400
+        assert audit['surface_out']==pytest.approx(np.sum((absolute+net)*.5),abs=1e-8)
+        assert audit['surface_in']==pytest.approx(np.sum((absolute-net)*.5),abs=1e-8)
+    for key in ('initial','final','input','evap','seep'):assert audits[0][key]+audits[1][key]==pytest.approx(audits[2][key],abs=1e-7)
+    for key in ('initial','final','input','evap','seep'):assert audits[2][key]==pytest.approx(base[key],abs=1e-7)
+    assert audits[2]['surface_out']==pytest.approx(base['outlet'],abs=1e-7)
+
+
+def test_region_ledger_counts_conduit_exchange_without_surface_shortcuts():
+    m,vertices,cell=backed_up_limestone_fixture();s=m.state();s['nodes'][vertices,8]=1000.;m=_core.local_mesh_restore(s);w=forcing(1);w.update(initial_level_z=130.,day_seconds=1.,audit_cells=[cell])
+    r=m.water(w,water_config(),[0],max_step_seconds=.25);audit=r['region_audit'];source=np.asarray(r['ground_from']);target=np.asarray(r['ground_to']);flow=np.asarray(r['mean_ground_transfer_m3s']);net=np.sum(flow[source==cell])-np.sum(flow[target==cell])
+    assert abs(audit['residual'])<1e-7 and audit['max_step_residual']<1e-7
+    assert audit['ground_in']-audit['ground_out']==pytest.approx(-net,abs=1e-8)
+    assert audit['ground_in']+audit['ground_out']>0
+    assert audit['final']==pytest.approx(r['volumes'][0][cell],abs=1e-8)
+
+
+@pytest.mark.parametrize('cells',[[0,0],[-1],[1000000]])
+def test_region_ledger_rejects_duplicate_or_nonphysical_cells(cells):
+    with pytest.raises(ValueError,match='audit'):
+        fixture(1).water(dict(forcing(1),audit_cells=cells),water_config(),[],max_step_seconds=21600.)
+
 def test_shared_river_lake_storage_keeps_water_at_rest_and_mesh_volume():
     m=fixture(2);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
     h=100.+.0008*((x-350.)**2+(z-350.)**2)

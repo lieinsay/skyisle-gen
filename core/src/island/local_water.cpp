@@ -431,6 +431,14 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
     if((!w.initial_head_hi.empty() || !w.initial_head_lo.empty()) && (w.initial_head_hi.size()!=nc || w.initial_head_lo.size()!=nc))throw std::invalid_argument("local water: invalid compensated restart head size");
     result.runoff_inlet=runoff_inlet;
+    auto& audit=result.region_audit;audit.cells=w.audit_cells;
+    std::sort(audit.cells.begin(),audit.cells.end());
+    if(std::adjacent_find(audit.cells.begin(),audit.cells.end())!=audit.cells.end())throw std::invalid_argument("local water: duplicate audit-region cell");
+    std::vector<uint8_t>audit_member;
+    if(!audit.cells.empty()){
+        audit_member.resize(nc);
+        for(int k:audit.cells){if(k<0 || k>=int(nc) || !included[k])throw std::invalid_argument("local water: audit region outside the physical solve domain");audit_member[k]=1;}
+    }
     const auto physical_bottom=bottom;auto normal_active=active;
     std::vector<std::vector<int>>ground_members(nc),members(nc);
     std::vector<int>ground_rep(nc,-1),junction(nc,-1),ground_edge(nc,-1),spring_edge(nc,-1),storage_rep(nc,-1);
@@ -468,6 +476,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         for(int k:members[r]){const double geometric=curve(k).at(h)[0];if(!w.initial_volumes.empty() && std::fabs(geometric-volume[k])>std::max(1e-6,volume[k]*1e-8))throw std::invalid_argument("local water: restart head/surface-volume mismatch");if(w.initial_volumes.empty())volume[k]=geometric;level[k]=h;}
     }
     result.initial=std::accumulate(volume.begin(),volume.end(),0.0);
+    if(!audit.cells.empty())audit.initial=sum_cells(audit.cells,volume);
     result.conduit_return.assign(nc,-2);int next_junction=int(nc);
     for(size_t s=0;s<nc;++s)if(ground_rep[s]>=0)junction[s]=next_junction++;
     for(size_t k=0;k<nc;++k)if(included[k] && sink[k]){result.conduit_return[k]=spring[k];ground_edge[k]=int(result.ground_from.size());result.ground_from.push_back(int(k));result.ground_to.push_back(spring[k]>=0?junction[spring[k]]:-1);}
@@ -702,6 +711,21 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             if(!expand_basins.empty()){std::string error="local water: expand_basins=";for(int root:expand_basins)error+=std::to_string(root)+",";throw std::runtime_error(error);}
             for(size_t k=0;k<nc;++k)if(included[k]){double residual=volume[k]+physical_input[k]-physical_loss[k]-divergence[k]-candidate_volume[k];if(sink[k])residual-=ground_transfer[k];else if(ground_rep[k]>=0)residual+=spring_transfer[k];if(cell_index[k]>=0 || sink[k])result.max_surface_balance_error=std::max(result.max_surface_balance_error,std::fabs(residual));}
             result.max_junction_balance_error=std::max(result.max_junction_balance_error,junction_error);result.max_spring_head_violation=std::max(result.max_spring_head_violation,head_violation);result.max_storage_scatter_error=std::max(result.max_storage_scatter_error,scatter_error);result.max_surface_jump=std::max(result.max_surface_jump,correction);
+            // Observe ONLY accepted transfers. Rejected nonlinear/spring/front
+            // attempts never enter this passive physical-surface ledger.
+            if(!audit.cells.empty()){
+                const double old_stock=sum_cells(audit.cells,volume),new_stock=sum_cells(audit.cells,candidate_volume);
+                const double incoming=sum_cells(audit.cells,physical_input),evap=sum_cells(audit.cells,actual_evap),seep=sum_cells(audit.cells,actual_seep);
+                double surface_in=0,surface_out_=0,ground_in=0,ground_out_=0;
+                for(size_t j=0;j<edges.size();++j){const auto&e=edges[j];const auto&f=m.faces[e.face];const bool a=audit_member[f.a],b=f.b>=0 && audit_member[f.b];if(a==b)continue;const double outward=q[j]*dt*e.orientation*(a?1:-1);surface_out_+=std::max(0.0,outward);surface_in+=std::max(0.0,-outward);}
+                for(int k:audit.cells){
+                    if(sink[k]){ground_out_+=std::max(0.0,ground_transfer[k]);ground_in+=std::max(0.0,-ground_transfer[k]);}
+                    else if(ground_rep[k]>=0)ground_in+=spring_transfer[k];
+                }
+                const double residual=old_stock+incoming-evap-seep+surface_in-surface_out_+ground_in-ground_out_-new_stock;
+                audit.input+=incoming;audit.evap+=evap;audit.seep+=seep;audit.surface_in+=surface_in;audit.surface_out+=surface_out_;audit.ground_in+=ground_in;audit.ground_out+=ground_out_;audit.max_step_residual=std::max(audit.max_step_residual,std::fabs(residual));
+                audit.final=new_stock;audit.residual=audit.initial+audit.input-audit.evap-audit.seep+audit.surface_in-audit.surface_out+audit.ground_in-audit.ground_out-audit.final;
+            }
             result.generated_runoff_m3+=generated_runoff;result.direct_precip_m3+=direct_precip;result.max_source_balance_error_m3=std::max(result.max_source_balance_error_m3,source_error);
             for(size_t j=0;j<n;++j)result.max_local_residual=std::max(result.max_local_residual,std::fabs(res[j]));
             if(day>=size_t(std::max(w.start_day,w.evaluation_start_day))){

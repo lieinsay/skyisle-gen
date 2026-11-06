@@ -6,6 +6,7 @@ namespace skyisle::island {
 inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v5-geometry-anchored-catchment-input";
 inline constexpr const char* LOCAL_RUNOFF_SOURCE_MODEL_ID="fixed-geometry-source-inlets-v1";
 inline constexpr const char* LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID="connected-pl-sublevel-storage-v1";
+inline constexpr const char* LOCAL_WATER_REGION_AUDIT_MODEL_ID="accepted-physical-surface-region-ledger-v1";
 inline constexpr bool LOCAL_WATER_SCC_LINEAR_DEFAULT=true;
 inline constexpr const char* LOCAL_LOOSE_REPOSE_MODEL_ID="pl-fv-loose-repose-v1";
 struct LocalNode {
@@ -82,8 +83,17 @@ struct LocalWaterForcing {
     int moment_day=-1;
     double moment_seconds=0;
     std::vector<double> seep_m_day;
+    // Passive physical-surface control region. It never changes the solve.
+    std::vector<int> audit_cells;
+};
+struct LocalWaterRegionLedger {
+    std::vector<int> cells;
+    double initial=0,final=0,input=0,evap=0,seep=0;
+    double surface_in=0,surface_out=0,ground_in=0,ground_out=0;
+    double residual=0,max_step_residual=0;
 };
 struct LocalWaterResult {
+    LocalWaterRegionLedger region_audit;
     std::vector<int> snapshot_days;
     std::vector<std::vector<double>> stages,volumes;
     std::vector<std::vector<double>> stages_low;
