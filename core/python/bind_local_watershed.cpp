@@ -117,6 +117,7 @@ void bind_local_watershed(nb::module_& module) {
         },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
     module.def("local_mesh_restore",[](nb::dict d){return restore(d);});
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
+    module.def("local_water_parallel_model_id",[]{return std::string("ordered-parallel-evaluator-v1");});
     module.def("local_loose_repose_model_id",[]{return std::string(LOCAL_LOOSE_REPOSE_MODEL_ID);});
     module.def("local_water_precision_probe",[](double datum){const auto q=local_water_precision_probe(datum);return arr(std::vector<double>(q.begin(),q.end()));});
     module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){

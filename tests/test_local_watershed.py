@@ -173,6 +173,16 @@ def test_routed_runoff_evaporation_and_storage_are_one_budget():
     assert np.all(r['total_storage']>=0)
     assert r['max_surface_jump']<.001
 
+
+def test_parallel_evaluator_preserves_serial_physical_results_bitwise():
+    m=fixture(4);w=forcing(3)
+    assert len(m.state()['cell_metrics'])>=64
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    flat=flat_config(c);flat['num']['local.water_threads']=1.;serial=m.water(w,_core.make_config(flat),[0,2],max_step_seconds=10800.)
+    flat['num']['local.water_threads']=4.;parallel=m.water(w,_core.make_config(flat),[0,2],max_step_seconds=10800.)
+    for key in ('initial','final','input','outlet','evap','seep','residual','iterations','substeps','retries','spring_mode_changes'):assert parallel[key]==serial[key]
+    for key in ('total_storage','mean_transfer_m3s','minimum_volume','minimum_stage','minimum_low','volumes','stages','stages_low'):assert np.array_equal(parallel[key],serial[key])
+
 def test_wet_lake_accepts_a_precipitation_pulse_without_resetting_storage():
     m=fixture(1);s=m.state();x=s['nodes'][:,0];z=s['nodes'][:,1]
     s['nodes'][:,2]=100.+.0008*((x-350.)**2+(z-350.)**2);s['nodes'][:,3]=0;s['nodes'][:,7]=0;s['nodes'][:,9]=0
