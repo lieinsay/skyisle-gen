@@ -182,6 +182,10 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 水文模型为`pl-fv-dwe-v5-geometry-anchored-catchment-input`；水力几何契约另为`connected-pl-sublevel-storage-v1`。V5不改源R/S、三角面或材料，不允许旧V4库存检查点静默迁入。具体成因、回归和仍未验收项见[局部守恒计划](PLAN-LOCAL-CONSERVATIVE.md)。
 
+`linear_solver`记录实际线性方法。默认`jacobian-scc-blocks-with-global-fallback`按当前Jacobian实际依赖直接分块解同一系统，原`global-sparse-newton`保留核对；`scc_linear_solves / scc_linear_fallbacks`给分块成功/回退次数，`setup_seconds / simulated_seconds`分别给初始编排耗时与真实推进时长。数值方法不改变V5来源或物理方程。
+
+可选forcing `duration_seconds`截取真实开始日后的实际时长，0为完整强迫窗口，禁止同时请求日末snapshots；用moment明示实际终点。气象日长和全部时率不缩放，`complete_forcing_interval=false`表示只完成局部时段，不能写成完整逐日账。该接口用于同状态/同时间离散的求解核对，不提供季节或生态验收结论。
+
 第三层版本 14 在开启地表窗口时提供可选 `surface_bed_flux_m3_y`，保存到 `terrain.npz` 时为 float64。它是最后接受步的床沙输出，单位为岩石当量 m³/模型年，时间位置在该步坡面风化、蠕移与崩塌更新前。它是生成过程通量快照，长期输沙过程仍需独立验收。
 
 `channel_evolution.hpp` 的断面输入顺序为站距、床面、岩底下界、底宽、岸顶高程、边坡水平/垂直比、流量和代表粒径。长度、高程和粒径用米，流量用 m³/s。接口要求有限值、正向流量和递增站距。静水校核允许零流量。

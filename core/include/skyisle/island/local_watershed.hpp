@@ -6,6 +6,7 @@ namespace skyisle::island {
 inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v5-geometry-anchored-catchment-input";
 inline constexpr const char* LOCAL_RUNOFF_SOURCE_MODEL_ID="fixed-geometry-source-inlets-v1";
 inline constexpr const char* LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID="connected-pl-sublevel-storage-v1";
+inline constexpr bool LOCAL_WATER_SCC_LINEAR_DEFAULT=true;
 inline constexpr const char* LOCAL_LOOSE_REPOSE_MODEL_ID="pl-fv-loose-repose-v1";
 struct LocalNode {
     double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
@@ -73,6 +74,7 @@ struct LocalWaterForcing {
     std::vector<double> initial_head_hi,initial_head_lo;
     std::vector<int> initial_active;
     double initial_step_seconds=0;
+    double duration_seconds=0; // Optional actual-time interval, not a forcing rescale.
     // Numerical control-set choice; catchment source targets do not depend on it.
     bool resolve_surface=true;
     std::vector<double> study_points;
@@ -108,6 +110,8 @@ struct LocalWaterResult {
     double moment_seconds=0;
     std::vector<double> moment_stage,moment_low,moment_volume,moment_flow;
     double smoothing_seconds=0,linear_seconds=0,line_search_seconds=0;
+    double setup_seconds=0,simulated_seconds=0;
+    int scc_linear_solves=0,scc_linear_fallbacks=0;
     int direct_factorizations=0,direct_failures=0;
     double initial=0,final=0,input=0,evap=0,seep=0,outlet=0,residual=0;
     double max_local_residual=0,max_surface_jump=0;
@@ -118,6 +122,7 @@ LocalWaterResult local_water(const LocalMesh& mesh,const LocalWaterForcing& forc
     double max_step_seconds=3600,const std::function<void(int,double,double)>& progress={},
     const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>& day_frame={});
 std::array<double,3> local_water_precision_probe(double datum);
+std::array<double,3> local_water_block_linear_probe();
 std::array<double,3> local_face_flux(const LocalMesh& mesh,int face,double head_a_hi,double head_a_lo,double head_b_hi,double head_b_lo,double manning_n);
 std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
 }

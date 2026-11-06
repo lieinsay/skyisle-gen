@@ -159,6 +159,28 @@ def test_empty_extra_surface_controls_do_not_move_catchment_runoff():
             np.testing.assert_allclose(result[key],sparse[key],rtol=1e-9,atol=1e-6)
 
 
+def test_block_linear_solver_recovers_independent_manufactured_directions():
+    error=_core.local_water_block_linear_probe()
+    assert error[2]==1 and error[0]<1e-11 and error[1]<1e-11
+
+
+@pytest.mark.parametrize('blocks',[False,True])
+def test_bounded_interval_keeps_actual_day_forcing_rates(blocks):
+    r,c=np.indices((7,7));mesh=fixture(1,100.+((r-3)**2+(c-3)**2));state=mesh.state();state['nodes'][:,7]=0.;state['nodes'][:,9]=0.;mesh=_core.local_mesh_restore(state);count=len(state['cell_metrics'])
+    def wet_area(head):
+        wet=_core.watershed_wet_faces(mesh.geometry([head]*count))[:,2:].reshape(-1,3,4);a,b,c=wet[:,0],wet[:,1],wet[:,2]
+        return float(np.sum(abs((b[:,0]-a[:,0])*(c[:,1]-a[:,1])-(b[:,1]-a[:,1])*(c[:,0]-a[:,0]))*.5))
+    depth=.01*60/86400;lower=wet_area(101.)*depth;upper=wet_area(101.+depth)*depth
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:cfg=tomllib.load(stream)['island']
+    flat=flat_config(cfg);flat['num']['local.water_scc_linear']=float(blocks)
+    weather=dict(rain_mm=[10.],temp_c=[20.],reference_temp_c=[20.]*336,climate_rain_mm=1000.,reference_height_m=100.,lapse_c_km=0.,day_seconds=86400.,evaluation_start_day=0,seep_m_day=[0.]*6,initial_level_z=101.,duration_seconds=60.,moment_day=0,moment_seconds=60.)
+    result=mesh.water(weather,_core.make_config(flat),[],max_step_seconds=60.)
+    assert result['simulated_seconds']==60 and result['moment_day']==0 and result['moment_seconds']==60
+    assert not result['complete_forcing_interval']
+    assert lower-1e-6<=result['input']<=upper+1e-6 and result['outlet']<1e-6
+    assert abs(result['residual'])<1e-6 and result['generated_runoff_m3']==0
+
+
 def loose_config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
     c['surface'].update(window_yr=1.,dt_yr=1.,k_ref=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.,slide_return_yr=0.)

@@ -92,6 +92,7 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("initial_head_lo"))w.initial_head_lo=dv(weather,"initial_head_lo");
             if(weather.contains("initial_active"))w.initial_active=nb::cast<std::vector<int>>(weather["initial_active"]);
             if(weather.contains("initial_step_seconds"))w.initial_step_seconds=num(weather,"initial_step_seconds");
+            if(weather.contains("duration_seconds"))w.duration_seconds=num(weather,"duration_seconds");
             if(weather.contains("resolve_surface"))w.resolve_surface=nb::cast<bool>(weather["resolve_surface"]);
             if(weather.contains("study_points"))w.study_points=nb::cast<std::vector<double>>(weather["study_points"]);
             if(weather.contains("extra_basins"))w.extra_basins=nb::cast<std::vector<int>>(weather["extra_basins"]);
@@ -103,7 +104,9 @@ void bind_local_watershed(nb::module_& module) {
                 [&](int day,const std::vector<double>&h,const std::vector<double>&v,const std::vector<int>&active,double step,const std::vector<double>&low,double seconds){if(!frame.is_none()){nb::gil_scoped_acquire acquire;frame(day,arr(h),arr(v),arr(active),step,arr(low),seconds);}});}
             nb::dict d;d["snapshot_days"]=r.snapshot_days;d["stages"]=r.stages;d["volumes"]=r.volumes;
             d["stages_low"]=r.stages_low;d["head_precision"]="compensated";
-            d["snapshot_time"]="end_of_day";d["comparison_frame_time"]="midday";d["moment_day"]=r.moment_day;d["moment_seconds"]=r.moment_seconds;d["moment_stage"]=arr(r.moment_stage);d["moment_low"]=arr(r.moment_low);d["moment_volume"]=arr(r.moment_volume);d["moment_flow"]=arr(r.moment_flow);
+            d["snapshot_time"]=w.duration_seconds>0?"end_of_accepted_interval":"end_of_day";d["comparison_frame_time"]="midday";d["moment_day"]=r.moment_day;d["moment_seconds"]=r.moment_seconds;d["moment_stage"]=arr(r.moment_stage);d["moment_low"]=arr(r.moment_low);d["moment_volume"]=arr(r.moment_volume);d["moment_flow"]=arr(r.moment_flow);
+            d["linear_solver"]=c.get("local.water_scc_linear",LOCAL_WATER_SCC_LINEAR_DEFAULT)!=0?"jacobian-scc-blocks-with-global-fallback":"global-sparse-newton";
+            d["complete_forcing_interval"]=w.duration_seconds<=0 || w.start_day*w.day_seconds+w.duration_seconds>=w.rain_mm.size()*w.day_seconds-1e-6;
             d["total_storage"]=arr(r.total_storage);d["exit_m3"]=arr(r.exit_m3);d["input_m3"]=arr(r.input_m3);d["evap_m3"]=arr(r.evap_m3);d["seep_m3"]=arr(r.seep_m3);d["outlet_faces"]=r.outlet_faces;d["outlet_volumes"]=r.outlet_volumes;
             d["mean_transfer_m3s"]=arr(r.mean_transfer_m3s);d["face_from"]=arr(r.face_from);d["face_to"]=arr(r.face_to);
             d["mean_absolute_transfer_m3s"]=arr(r.mean_absolute_transfer_m3s);
@@ -120,6 +123,7 @@ void bind_local_watershed(nb::module_& module) {
             WATER_FIELD(initial);WATER_FIELD(final);WATER_FIELD(input);WATER_FIELD(evap);WATER_FIELD(seep);WATER_FIELD(outlet);WATER_FIELD(residual);WATER_FIELD(max_local_residual);WATER_FIELD(max_surface_jump);WATER_FIELD(substeps);WATER_FIELD(retries);WATER_FIELD(iterations);
             WATER_FIELD(minimum_sampled_states);WATER_FIELD(spring_mode_changes);WATER_FIELD(max_surface_balance_error);WATER_FIELD(max_junction_balance_error);WATER_FIELD(max_spring_head_violation);WATER_FIELD(max_storage_scatter_error);
             WATER_FIELD(generated_runoff_m3);WATER_FIELD(direct_precip_m3);WATER_FIELD(max_source_balance_error_m3);
+            WATER_FIELD(setup_seconds);WATER_FIELD(simulated_seconds);WATER_FIELD(scc_linear_solves);WATER_FIELD(scc_linear_fallbacks);
 #undef WATER_FIELD
             return d;
         },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
@@ -127,6 +131,10 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
     module.def("local_fixed_runoff_model_id",[]{return std::string(LOCAL_RUNOFF_SOURCE_MODEL_ID);});
     module.def("local_hydraulic_geometry_model_id",[]{return std::string(LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID);});
+    module.def("local_scc_linear_model_id",[]{return std::string("jacobian-dependency-blocks-v1");});
+    module.def("local_water_default_linear_solver",[]{return std::string(LOCAL_WATER_SCC_LINEAR_DEFAULT?"blocks":"global");});
+    module.def("local_water_interval_model_id",[]{return std::string("actual-forcing-interval-v1");});
+    module.def("local_water_block_linear_probe",[]{const auto r=local_water_block_linear_probe();return arr(std::vector<double>(r.begin(),r.end()));});
     module.def("local_water_parallel_model_id",[]{return std::string("ordered-parallel-evaluator-v1");});
     module.def("local_loose_repose_model_id",[]{return std::string(LOCAL_LOOSE_REPOSE_MODEL_ID);});
     module.def("local_mesh_levels_model_id",[]{return std::string("conforming-quad-levels-v1");});
