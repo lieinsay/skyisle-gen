@@ -358,6 +358,15 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     }else for(size_t k=0;k<nc;++k)if(receiver[k]<0)selected.insert(int(k));
     for(size_t k=0;k<nc;++k)active[k]&=included[k];
     const auto initial_active=active;for(const auto&f:m.faces)if(f.b>=0 && included[f.a] && included[f.b]){if(initial_active[f.a] && !sink[f.b])active[f.b]=1;if(initial_active[f.b] && !sink[f.a])active[f.a]=1;}
+    // The existing catchment-response inputs belong to the geometrical stream,
+    // basin and spring inlets. Activating a dry storage cell must not move its
+    // catchment input, nor turn an unresolved hillslope into a new water source.
+    // Freeze this source contract BEFORE any restart/numerical active-set hints.
+    std::vector<int>runoff_inlet(nc,-1),source_offsets(nc+1),source_cells;
+    for(int k:order)if(included[k]){runoff_inlet[k]=(active[k] || sink[k])?k:(receiver[k]>=0?runoff_inlet[receiver[k]]:-1);if(runoff_inlet[k]>=0)++source_offsets[runoff_inlet[k]+1];}
+    for(size_t k=0;k<nc;++k)source_offsets[k+1]+=source_offsets[k];
+    source_cells.resize(source_offsets.back());auto source_cursor=source_offsets;
+    for(size_t k=0;k<nc;++k)if(runoff_inlet[k]>=0)source_cells[source_cursor[runoff_inlet[k]]++]=int(k);
     std::vector<int>divide_faces;for(size_t k=0;k<m.faces.size();++k){const auto&f=m.faces[k];if(f.b>=0 && included[f.a]!=included[f.b])divide_faces.push_back(int(k));}
     const int bands=std::max(1,c.geti("rivers.bands")),nb=LI_COUNT*bands;std::vector<double>weight(nb),hsum(nb),bsum(nb);
     for(size_t k=0;k<nc;++k){bin[k]=lith[k]*bands+std::min(bands-1,int(bands*(height[k]-minheight)/std::max(1.0,maxheight-minheight)));weight[bin[k]]+=annual[k];hsum[bin[k]]+=annual[k]*height[k];bsum[bin[k]]+=annual[k]*bfi[k];}
@@ -370,6 +379,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     for(size_t k=0;k<nc;++k)if(included[k]){result.model_cells.push_back(int(k));result.modeled_area_m2+=m.cells[k].area;}
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
     if((!w.initial_head_hi.empty() || !w.initial_head_lo.empty()) && (w.initial_head_hi.size()!=nc || w.initial_head_lo.size()!=nc))throw std::invalid_argument("local water: invalid compensated restart head size");
+    result.runoff_inlet=runoff_inlet;
     const auto physical_bottom=bottom;auto normal_active=active;
     std::vector<std::vector<int>>ground_members(nc),members(nc);
     std::vector<int>ground_rep(nc,-1),junction(nc,-1),ground_edge(nc,-1),spring_edge(nc,-1),storage_rep(nc,-1);
@@ -382,6 +392,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     if(!w.initial_volumes.empty())for(size_t k=0;k<nc;++k){const double v=w.initial_volumes[k];if(!(v>=0) || !std::isfinite(v) || (!included[k] && v>0) || (sink[k] && spring[k]<0 && v>0))throw std::invalid_argument("local water: invalid restart surface inventory");volume[k]=v;if(v>0 && !sink[k])normal_active[k]=1;}
     std::vector<uint8_t>checkpoint_active(nc);
     for(int k:w.initial_active){if(k<0 || k>=int(nc) || !included[k] || (sink[k] && (spring[k]<0 || ground_rep[spring[k]]!=k)))throw std::invalid_argument("local water: invalid storage-control representative");checkpoint_active[k]=1;if(!sink[k])normal_active[k]=1;}
+    if(w.resolve_surface)for(size_t k=0;k<nc;++k)if(included[k] && !sink[k])normal_active[k]=1;
     for(size_t s=0;s<nc;++s)if(ground_rep[s]>=0){
         const int g=ground_rep[s];const double low=group_minimum(ground_members[s]);
         if(!w.initial_active.empty()){if(!checkpoint_active[s])throw std::invalid_argument("local water: return-spring control missing in checkpoint");joined[s]=!checkpoint_active[g];}
@@ -413,18 +424,14 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     result.mean_ground_transfer_m3s.assign(result.ground_from.size(),0);
     result.mean_transfer_m3s.assign(m.faces.size(),0);result.mean_absolute_transfer_m3s.assign(m.faces.size(),0);result.face_from.resize(m.faces.size());result.face_to.resize(m.faces.size());
     for(size_t k=0;k<m.faces.size();++k){result.face_from[k]=m.faces[k].a;result.face_to[k]=m.faces[k].b;}
-    std::vector<int>ids,index(nc,-1),cell_index(nc,-1),inlet(nc,-1),active_order;
-    std::vector<FlowEdge>edges;std::vector<std::vector<std::pair<int,double>>>upstream(nc);std::vector<std::vector<int>>node_edges;std::vector<double>outside_supply(nb);
+    std::vector<int>ids,index(nc,-1),cell_index(nc,-1),active_order;
+    std::vector<FlowEdge>edges;std::vector<std::vector<int>>node_edges;
     std::unique_ptr<ILU>linear_solver;std::vector<Head>guess=level;
     auto rebuild=[&](){
         linear_solver.reset();configure();
         for(size_t r=0;r<nc;++r)if(active[r]){const auto&cells=members[r];Head h=guess[cells.front()];bool same=true;double v=0;for(int k:cells){same&=guess[k]==h;v+=curve(k).at(guess[k])[0];}if(!same)h=storage.level(int(r),v,guess[r]);for(int k:cells)guess[k]=h;}
         ids.clear();std::fill(index.begin(),index.end(),-1);for(size_t k=0;k<nc;++k)if(active[k]){index[k]=int(ids.size());ids.push_back(int(k));}
         for(size_t k=0;k<nc;++k)cell_index[k]=storage_rep[k]>=0?index[storage_rep[k]]:-1;
-        for(int k:order){if(!included[k])inlet[k]=-1;else if(cell_index[k]>=0 || (sink[k] && spring[k]<0))inlet[k]=k;else inlet[k]=receiver[k]>=0?inlet[receiver[k]]:-1;}
-        std::vector<std::map<int,double>>supply(nc);std::fill(outside_supply.begin(),outside_supply.end(),0);
-        for(size_t k=0;k<nc;++k)if(included[k] && cell_index[k]<0){if(inlet[k]>=0)supply[inlet[k]][bin[k]]+=annual[k];else outside_supply[bin[k]]+=annual[k];}
-        upstream.assign(nc,{});for(size_t k=0;k<nc;++k)for(const auto&entry:supply[k])upstream[k].push_back(entry);
         edges.clear();for(size_t fi=0;fi<m.faces.size();++fi){const auto&f=m.faces[fi];const int a=cell_index[f.a],b=f.b>=0?cell_index[f.b]:-1;if(f.b<0){if(a>=0)edges.push_back({a,-1,int(fi),true,-1e100,1});continue;}if(!included[f.a] || !included[f.b])continue;
             if(a>=0 && b>=0){if(a!=b)edges.push_back({a,b,int(fi),false,-1e100,1});}
             else if(a>=0 && sink[f.b] && spring[f.b]<0)edges.push_back({a,-1,int(fi),false,physical_bottom[f.b],1});
@@ -447,16 +454,29 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         double elapsed=0,day_input=0,day_evap=0,day_seep=0,day_surface_out=0,day_ground_out=0,day_direct_out=0;int mode_rounds=0;
         if(result.minimum_sampled_states==0 && day>=size_t(std::max(0,w.evaluation_start_day)))minimum_sample();
         bool midday_saved=false;if(int(day)==w.moment_day && w.moment_seconds==0)capture_moment(int(day));std::map<int,double>face_out;
+        std::vector<double>evap_depth(nc);
+        independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)if(included[k] && heat[k]>0)evap_depth[k]=pet[k]*std::pow(std::max(0.0,w.temp_c[day]+lapse*(w.reference_height_m-height[k])/1000),1.514)/heat[k];});
         while(elapsed<w.day_seconds-1e-6){
             if(progress && std::chrono::duration<double>(Clock::now()-progress_time).count()>30){progress(int(day),std::accumulate(volume.begin(),volume.end(),0.0),elapsed);progress_time=Clock::now();}
             double stop=w.day_seconds;if(day>=size_t(std::max(0,w.evaluation_start_day)) && elapsed<w.day_seconds*.5-1e-6)stop=std::min(stop,w.day_seconds*.5);if(int(day)==w.moment_day && elapsed<w.moment_seconds-1e-6)stop=std::min(stop,w.moment_seconds);
             const double dt=std::min(step,stop-elapsed),fraction=dt/w.day_seconds;const size_t n=ids.size();
             std::vector<double>old(n),input(n),loss(n),requested_loss(n),physical_input(nc),requested_evap(nc),requested_seep(nc);std::vector<Head>h(n);
-            double direct=0,open_input=0;for(int b=0;b<nb;++b)direct+=outside_supply[b]*response[b][day]*fraction;
-            for(size_t k=0;k<nc;++k)if(included[k] && sink[k] && spring[k]<0){for(const auto&entry:upstream[k])physical_input[k]+=entry.second*response[entry.first][day]*fraction;open_input+=physical_input[k];}
+            std::vector<double>runoff_source(nc);
+            independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)if(included[k]){
+                const double wet=curve(int(k)).at(level[k])[1],dry=std::clamp(1-wet/m.cells[k].area,0.0,1.0);
+                runoff_source[k]=annual[k]*response[bin[k]][day]*dry*fraction;
+                physical_input[k]=rain[k]*w.rain_mm[day]/w.climate_rain_mm*wet*fraction;
+                requested_evap[k]=evap_depth[k]*fraction*wet;requested_seep[k]=seep_area(int(k),level[k])*fraction;
+            }});
+            const double generated_runoff=sum_cells(order,runoff_source),direct_precip=sum_cells(order,physical_input);
+            // Each destination sums sources in ascending source-cell order,
+            // independent of the number/order of worker threads and controls.
+            independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)for(int p=source_offsets[k];p<source_offsets[k+1];++p)physical_input[k]+=runoff_source[source_cells[p]];});
+            double direct=0,open_input=0;
+            for(size_t k=0;k<nc;++k)if(included[k]){if(runoff_inlet[k]<0)direct+=runoff_source[k];if(sink[k] && spring[k]<0)open_input+=physical_input[k];}
+            const double source_error=std::fabs(generated_runoff+direct_precip-sum_cells(order,physical_input)-direct);
             independent(n,[&](size_t first,size_t last){for(size_t j=first;j<last;++j){const int rep=ids[j];old[j]=sum_cells(members[rep],volume);h[j]=guess[rep];
-                for(int k:members[rep]){const double wet=curve(k).at(level[k])[1];double source=annual[k]*response[bin[k]][day]*(1-wet/m.cells[k].area)+rain[k]*w.rain_mm[day]/w.climate_rain_mm*wet;for(const auto&entry:upstream[k])source+=entry.second*response[entry.first][day];physical_input[k]=source*fraction;input[j]+=physical_input[k];
-                    const double ep=heat[k]>0?pet[k]*std::pow(std::max(0.0,w.temp_c[day]+lapse*(w.reference_height_m-height[k])/1000),1.514)/heat[k]*fraction:0;requested_evap[k]=ep*wet;requested_seep[k]=seep_area(k,level[k])*fraction;requested_loss[j]+=requested_evap[k]+requested_seep[k];}
+                for(int k:members[rep]){input[j]+=physical_input[k];requested_loss[j]+=requested_evap[k]+requested_seep[k];}
                 loss[j]=std::min(requested_loss[j],old[j]+input[j]);
             }});
             if(dt>1 && std::accumulate(old.begin(),old.end(),0.0)==0 && std::accumulate(input.begin(),input.end(),0.0)>0){step=1;continue;}
@@ -620,6 +640,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             if(!expand_basins.empty()){std::string error="local water: expand_basins=";for(int root:expand_basins)error+=std::to_string(root)+",";throw std::runtime_error(error);}
             for(size_t k=0;k<nc;++k)if(included[k]){double residual=volume[k]+physical_input[k]-physical_loss[k]-divergence[k]-candidate_volume[k];if(sink[k])residual-=ground_transfer[k];else if(ground_rep[k]>=0)residual+=spring_transfer[k];if(cell_index[k]>=0 || sink[k])result.max_surface_balance_error=std::max(result.max_surface_balance_error,std::fabs(residual));}
             result.max_junction_balance_error=std::max(result.max_junction_balance_error,junction_error);result.max_spring_head_violation=std::max(result.max_spring_head_violation,head_violation);result.max_storage_scatter_error=std::max(result.max_storage_scatter_error,scatter_error);result.max_surface_jump=std::max(result.max_surface_jump,correction);
+            result.generated_runoff_m3+=generated_runoff;result.direct_precip_m3+=direct_precip;result.max_source_balance_error_m3=std::max(result.max_source_balance_error_m3,source_error);
             for(size_t j=0;j<n;++j)result.max_local_residual=std::max(result.max_local_residual,std::fabs(res[j]));
             if(day>=size_t(std::max(w.start_day,w.evaluation_start_day))){
                 for(size_t k=0;k<nc;++k)if(ground_edge[k]>=0)result.mean_ground_transfer_m3s[ground_edge[k]]+=ground_transfer[k];for(size_t s=0;s<nc;++s)if(spring_edge[s]>=0)result.mean_ground_transfer_m3s[spring_edge[s]]+=spring_transfer[s];

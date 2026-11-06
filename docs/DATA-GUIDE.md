@@ -176,6 +176,12 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 ## 五、局部可动床试验的输入
 
+局部共享PL库存试验的V5水文（独立于下述早期断面试验）返回`runoff_inlet`：每个物理水力单元的固定集水交接单元编号，域外或原未解析沿岸直排为−1，须结合`model_cells`区分。落水单元先交给自身的实际开口，再按已有`conduit_return / ground_from / ground_to`处理；这些转交不重复算新增来水。该表在源几何的河网、盆地、泉口和既有邻域上生成，不随数值激活集合变动。
+
+`generated_runoff_m3`是已接受步内、扣除实际湿面积后的陆面响应输入，`direct_precip_m3`是实际湿面直接降水，二者之和与`input`核对；`max_source_balance_error_m3`记录已接受步的生成与交接差。它们不是整个气候水循环的降水总量，源雪/快慢库及基质渗漏边界的适用限制仍保留。`surface_controls`为`all_included`或`wet_front`，仅表示数值控制体选择，两者共用同一固定来源方程；`resolve_surface`默认true，false用于核对。
+
+水文模型为`pl-fv-dwe-v5-geometry-anchored-catchment-input`；水力几何契约另为`connected-pl-sublevel-storage-v1`。V5不改源R/S、三角面或材料，不允许旧V4库存检查点静默迁入。具体成因、回归和仍未验收项见[局部守恒计划](PLAN-LOCAL-CONSERVATIVE.md)。
+
 第三层版本 14 在开启地表窗口时提供可选 `surface_bed_flux_m3_y`，保存到 `terrain.npz` 时为 float64。它是最后接受步的床沙输出，单位为岩石当量 m³/模型年，时间位置在该步坡面风化、蠕移与崩塌更新前。它是生成过程通量快照，长期输沙过程仍需独立验收。
 
 `channel_evolution.hpp` 的断面输入顺序为站距、床面、岩底下界、底宽、岸顶高程、边坡水平/垂直比、流量和代表粒径。长度、高程和粒径用米，流量用 m³/s。接口要求有限值、正向流量和递增站距。静水校核允许零流量。

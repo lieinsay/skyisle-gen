@@ -3,7 +3,9 @@
 #include "skyisle/island/watershed_geometry.hpp"
 #include <functional>
 namespace skyisle::island {
-inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v4-backed-up-surface-storage";
+inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v5-geometry-anchored-catchment-input";
+inline constexpr const char* LOCAL_RUNOFF_SOURCE_MODEL_ID="fixed-geometry-source-inlets-v1";
+inline constexpr const char* LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID="connected-pl-sublevel-storage-v1";
 inline constexpr const char* LOCAL_LOOSE_REPOSE_MODEL_ID="pl-fv-loose-repose-v1";
 struct LocalNode {
     double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
@@ -71,6 +73,8 @@ struct LocalWaterForcing {
     std::vector<double> initial_head_hi,initial_head_lo;
     std::vector<int> initial_active;
     double initial_step_seconds=0;
+    // Numerical control-set choice; catchment source targets do not depend on it.
+    bool resolve_surface=true;
     std::vector<double> study_points;
     std::vector<int> extra_basins;
     int moment_day=-1;
@@ -90,6 +94,8 @@ struct LocalWaterResult {
     std::vector<int> conduit_return,ground_from,ground_to;
     std::vector<double> mean_ground_transfer_m3s;
     std::vector<double> ground_external_m3,direct_runoff_outlet_m3;
+    std::vector<int> runoff_inlet;
+    double generated_runoff_m3=0,direct_precip_m3=0,max_source_balance_error_m3=0;
     std::vector<double> minimum_volume,minimum_stage,minimum_low;
     int minimum_sampled_states=0,spring_mode_changes=0;
     double max_surface_balance_error=0,max_junction_balance_error=0;

@@ -139,6 +139,26 @@ def water_config():
     return _core.make_config(flat_config(c))
 
 
+def test_empty_extra_surface_controls_do_not_move_catchment_runoff():
+    mesh=fixture(1);state=mesh.state();state['nodes'][:,9]=0.;mesh=_core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    c['hydro']['stream_min_km2']=.3
+    cfg=_core.make_config(flat_config(c))
+    # Same terrain, weather and empty physical inventory; only the numerical
+    # dry-control initialization differs. This is not a new runoff source.
+    weather=dict(rain_mm=[10.],temp_c=[20.],reference_temp_c=[20.]*336,
+        climate_rain_mm=1000.,reference_height_m=100.,lapse_c_km=0.,
+        day_seconds=3600.,evaluation_start_day=0,seep_m_day=[0.]*6,
+        resolve_surface=False)
+    sparse=mesh.water(weather,cfg,[0],max_step_seconds=300.)
+    extra=mesh.water(dict(weather,initial_active=list(range(len(state['cell_metrics'])))),cfg,[0],max_step_seconds=300.)
+    full=mesh.water(dict(weather,resolve_surface=True),cfg,[0],max_step_seconds=300.)
+    for result in (extra,full):
+        np.testing.assert_array_equal(result['runoff_inlet'],sparse['runoff_inlet'])
+        for key in ('input_m3','exit_m3','total_storage','volumes'):
+            np.testing.assert_allclose(result[key],sparse[key],rtol=1e-9,atol=1e-6)
+
+
 def loose_config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
     c['surface'].update(window_yr=1.,dt_yr=1.,k_ref=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.,slide_return_yr=0.)
