@@ -14,7 +14,7 @@ namespace {
 int64_t grid_key(int r,int c) {return int64_t((uint64_t(uint32_t(r))<<32)|uint32_t(c));}
 double cross(double ax,double az,double bx,double bz){return ax*bz-az*bx;}
 }
-LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement) {
+LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement,const std::vector<uint8_t>&quad_levels) {
     if(refinement<1 || refinement>16 || g.H!=pilot.H || g.W!=pilot.W || g.strat_top.size()!=g.height.size()
        || g.skel_top.size()!=g.height.size() || g.runoff.size()!=g.height.size())
         throw std::invalid_argument("local mesh: incomplete initial source or invalid refinement");
@@ -23,6 +23,10 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
     m.strat=g.islands[island].strat;
     const int H=g.H,W=g.W,unit=2*refinement;
     std::vector<uint8_t> valid(size_t(H-1)*(W-1)),fine(valid.size());
+    if(!quad_levels.empty()){
+        if(quad_levels.size()!=valid.size() || (refinement&(refinement-1)))throw std::invalid_argument("local mesh: explicit levels require a same-source quad raster and power-of-two maximum");
+        for(int level:quad_levels)if(level<1 || level>refinement || (level&(level-1)))throw std::invalid_argument("local mesh: invalid source-quad subdivision level");
+    }
     auto at=[&](int r,int c){return size_t(r)*(W-1)+c;};
     auto feature=[&](int k) {
         return (pilot.river.size() && pilot.river.v[k]>0) || (pilot.lake.size() && pilot.lake.v[k])
@@ -30,13 +34,14 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
     };
     for(int r=0;r+1<H;++r)for(int c=0;c+1<W;++c) {
         const int k[4]={r*W+c,r*W+c+1,(r+1)*W+c,(r+1)*W+c+1};bool ok=true,refine=false;
-        for(int p:k){ok&=g.island_id.v[p]==island;refine|=feature(p);}valid[at(r,c)]=ok;fine[at(r,c)]=ok && refine;
+        for(int p:k){ok&=g.island_id.v[p]==island;refine|=feature(p);}valid[at(r,c)]=ok;
+        fine[at(r,c)]=ok?(quad_levels.empty()?(refine?refinement:1):quad_levels[at(r,c)]):0;
     }
     // One native-cell halo around physically identified channel/basin cells.
     const auto flags=fine;
-    for(int r=0;r+1<H;++r)for(int c=0;c+1<W;++c)if(valid[at(r,c)])
+    for(int r=0;r+1<H;++r)for(int c=0;c+1<W;++c)if(quad_levels.empty() && valid[at(r,c)])
         for(int dr=-1;dr<=1;++dr)for(int dc=-1;dc<=1;++dc)
-            if(r+dr>=0 && r+dr<H-1 && c+dc>=0 && c+dc<W-1 && flags[at(r+dr,c+dc)])fine[at(r,c)]=1;
+            if(r+dr>=0 && r+dr<H-1 && c+dc>=0 && c+dc<W-1 && flags[at(r+dr,c+dc)]>1)fine[at(r,c)]=uint8_t(refinement);
     std::unordered_map<int64_t,int> nodes;
     auto node=[&](int rr,int cc) {
         const auto key=grid_key(rr,cc);auto found=nodes.find(key);if(found!=nodes.end())return found->second;
@@ -60,12 +65,12 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
         m.cells[cell].area+=area;
     };
     for(int r=0;r+1<H;++r)for(int c=0;c+1<W;++c)if(valid[at(r,c)]) {
-        const int subdivisions=fine[at(r,c)]?refinement:1,step=unit/subdivisions;
+        const int subdivisions=fine[at(r,c)],step=unit/subdivisions;
         for(int sr=0;sr<subdivisions;++sr)for(int sc=0;sc<subdivisions;++sc) {
             const int r0=r*unit+sr*step,c0=c*unit+sc*step;
             std::vector<std::pair<int,int>> perimeter;
             // Refined neighbours contribute hanging-edge points to the coarse fan.
-            auto side_count=[&](int dr,int dc) {const int nr=r+dr,nc=c+dc;return subdivisions==1 && nr>=0 && nr<H-1 && nc>=0 && nc<W-1 && fine[at(nr,nc)]?refinement:1;};
+            auto side_count=[&](int dr,int dc) {const int nr=r+dr,nc=c+dc;return nr>=0 && nr<H-1 && nc>=0 && nc<W-1 && fine[at(nr,nc)]>subdivisions?fine[at(nr,nc)]/subdivisions:1;};
             const int top=sr==0?side_count(-1,0):1,right=sc+1==subdivisions?side_count(0,1):1;
             const int bottom=sr+1==subdivisions?side_count(1,0):1,left=sc==0?side_count(0,-1):1;
             for(int k=0;k<top;++k)perimeter.push_back({r0,c0+k*step/top});

@@ -119,6 +119,7 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
     module.def("local_water_parallel_model_id",[]{return std::string("ordered-parallel-evaluator-v1");});
     module.def("local_loose_repose_model_id",[]{return std::string(LOCAL_LOOSE_REPOSE_MODEL_ID);});
+    module.def("local_mesh_levels_model_id",[]{return std::string("conforming-quad-levels-v1");});
     module.def("local_water_precision_probe",[](double datum){const auto q=local_water_precision_probe(datum);return arr(std::vector<double>(q.begin(),q.end()));});
     module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){
         Group g,p;const ArrAnyC shape=nb::cast<ArrAnyC>(initial["height"]);g.H=p.H=int(shape.shape(0));g.W=p.W=int(shape.shape(1));
@@ -126,8 +127,14 @@ void bind_local_watershed(nb::module_& module) {
         g.height=field("height");g.strat_top=field("strat_top");g.skel_top=field("skel_top");
         if(initial.contains("loose0_m"))g.loose0=field("loose0_m");g.runoff=field("runoff_mm");g.rain=field("rain_mm");g.pet=field("pet_mm");g.bfi=field("bfi");
         g.island_id=Grid<int16_t>(g.H,g.W);g.island_id.v=anyvec<int16_t>(initial["island_id"]);
-        p.river=Grid<uint8_t>(g.H,g.W);p.river.v=anyvec<uint8_t>(pilot["refine"]);p.lake=Grid<uint8_t>(g.H,g.W,0);
+        p.river=Grid<uint8_t>(g.H,g.W,0);p.lake=Grid<uint8_t>(g.H,g.W,0);std::vector<uint8_t>levels;
+        if(pilot.contains("levels")){
+            if(pilot.contains("refine"))throw std::invalid_argument("local mesh: choose a binary hint or explicit levels, not both");
+            const auto a=nb::cast<ArrAnyC>(pilot["levels"]);
+            if(a.dtype()!=nb::dtype<uint8_t>() || a.ndim()!=2 || a.shape(0)!=size_t(g.H-1) || a.shape(1)!=size_t(g.W-1))throw std::invalid_argument("local mesh: levels must be a uint8 source-quad raster");
+            levels=anyvec<uint8_t>(pilot["levels"]);
+        }else p.river.v=anyvec<uint8_t>(pilot["refine"]);
         g.res_km=num(origin,"res_m")/1000;g.x0=num(origin,"x0_km");g.y0=num(origin,"y0_km");g.islands.resize(island+1);g.islands[island].strat=strat(layer);
-        LocalMesh out;{nb::gil_scoped_release release;out=local_mesh(g,p,island,refinement);}return out;
+        LocalMesh out;{nb::gil_scoped_release release;out=local_mesh(g,p,island,refinement,levels);}return out;
     });
 }

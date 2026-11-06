@@ -6,14 +6,15 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from skyisle_gen import _core
 from skyisle_gen.island.engine import flat_config
 
-def fixture(refinement,height=None):
+def fixture(refinement,height=None,levels=None):
     shape=(7,7);r,c=np.indices(shape);h=100.+3*c-2*r if height is None else np.asarray(height)
     initial=dict(height=h,island_id=np.zeros(shape,dtype=np.int16),strat_top=np.full(shape,200.),
         skel_top=np.zeros(shape),loose0_m=np.full(shape,.4),runoff_mm=np.full(shape,400.),
         rain_mm=np.full(shape,1000.),pet_mm=np.full(shape,500.),bfi=np.full(shape,.3))
     refine=np.zeros(shape,dtype=np.uint8);refine[3,:]=1
     layer=dict(t_cap=0.,t_sed=0.,t_gab=1000.,bed_lime=100.,bed_marl=100.,bed_phase=0.,scale=1.,exhume=0.)
-    return _core.local_mesh_create(initial,dict(refine=refine),layer,0,refinement,dict(res_m=100.,x0_km=0.,y0_km=0.)).hydraulic_mesh()
+    pilot=dict(refine=refine) if levels is None else dict(levels=levels)
+    return _core.local_mesh_create(initial,pilot,layer,0,refinement,dict(res_m=100.,x0_km=0.,y0_km=0.)).hydraulic_mesh()
 
 def config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
@@ -42,6 +43,27 @@ def test_nonplanar_initial_surface_is_identical_across_local_refinement():
     for sample,inventory in zip(samples[1:],inventories[1:]):
         assert np.max(abs(sample-samples[0]))<1e-9
         assert inventory==pytest.approx(inventories[0],abs=1e-6)
+
+
+def test_mixed_quad_levels_preserve_source_surface_stock_and_shared_edges():
+    levels=np.ones((6,6),dtype=np.uint8);levels[1,1]=16;levels[1,2]=2;levels[2,1]=4;levels[3,1]=8
+    r,c=np.indices((7,7));height=100.+3*c-2*r+8*np.sin(.7*r)*np.cos(.9*c)
+    meshes=[fixture(1,height),fixture(16,height,levels)];q=np.array([[x,z,0.] for x in np.linspace(55.,645.,11) for z in np.linspace(55.,645.,11)])
+    probes=[_core.watershed_geometry_probe(np.ascontiguousarray(height),np.zeros((7,7),dtype=np.int16),50.,50.,100.,mesh.geometry([]),q)[:,0] for mesh in meshes]
+    assert np.max(abs(probes[0]-probes[1]))<1e-9
+    states=[mesh.state() for mesh in meshes]
+    for index in (2,3):assert np.dot(states[0]['nodes'][:,6],states[0]['nodes'][:,index])==pytest.approx(np.dot(states[1]['nodes'][:,6],states[1]['nodes'][:,index]),abs=1e-6)
+    state=states[1];tri=state['triangles'][:,:3];edges=np.sort(np.concatenate([tri[:,[0,1]],tri[:,[1,2]],tri[:,[2,0]]]),axis=1);unique,counts=np.unique(edges,axis=0,return_counts=True)
+    assert np.all((counts==1)|(counts==2))
+    boundary=state['nodes'][unique[counts==1],:2]
+    assert np.all(np.any(np.all(boundary==50.,axis=1)|np.all(boundary==650.,axis=1),axis=1))
+    ledger=meshes[1].evolve(config(),42)
+    assert abs(ledger['residual'])<1e-6 and ledger['max_local_fluvial_residual_m3']<1e-6
+
+
+@pytest.mark.parametrize('levels',[np.ones((7,7),dtype=np.uint8),np.ones((6,6),dtype=float),np.full((6,6),3,dtype=np.uint8),np.full((6,6),32,dtype=np.uint8)])
+def test_mixed_quad_levels_reject_invalid_geometry_hints(levels):
+    with pytest.raises(ValueError):fixture(16,levels=levels)
 
 
 def test_terrain_routing_inspection_is_read_only_and_ordered():

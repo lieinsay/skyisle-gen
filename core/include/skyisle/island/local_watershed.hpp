@@ -27,9 +27,10 @@ struct LocalMesh {
     std::vector<LocalCell> cells;
     std::vector<LocalFace> faces;
 };
-// Numerical mesh selection uses pilot rivers/basins only. All elevations and
-// inventories are prolonged from the pre-window source, then evolved directly.
-LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement);
+// Numerical selection uses pilot footprints or explicit per-source-quad
+// subdivision levels. Heights and stocks always start from the pre-window PL.
+LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement,
+    const std::vector<uint8_t>& quad_levels={});
 LocalMesh local_hydraulic_mesh(const LocalMesh& terrain);
 struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
