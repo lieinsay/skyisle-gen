@@ -196,6 +196,8 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 `target.project_terrain(parent)` 将已演化岩底和松散料按原三角面的线性基函数传到真正嵌套的子面，每个母控制体分别核对面积和两份物料积分。返回的节点映射可连续分配给原来的地下入口。`covered_weights` 是各入口在该顶点的受水份额，`covered_soil_per_area` 是已经按份额归属的松散料体积密度，单位 m³/m²。重叠份额受到该顶点的总面积和真实料量限制。地质年代由母模型提供，后续河床若演化，需明确额外的真实天气时段与边界输沙。
 
+`channel_mobile_event` 的可选 `curvature_per_m` 取有符号的河道曲率，横向坐标正向指向沿水流的左侧。`secondary_strength` 和 `transverse_gravity` 控制近床环流与重力分量，同一次搬动从一侧有限砂砾支出并在另一侧入账。试验取论文式 8 的 7 和 1.5，另跑保留重力的零环流对照。原成果含水槽对照，现场的粗砾分选、急弯与三维流速仍需独立验证。[编织河水槽模拟与对照](https://www.mdpi.com/2073-4441/9/9/686) · [Muddy Creek 弯道床沙实测](https://agupubs.onlinelibrary.wiley.com/doi/10.1029/WR020i010p01355)
+
 **坡体滑程试验。** `local.slope_runout=1` 使用原生地形的物理采样间距评估坡脚、连续上坡的坡高和 Culmann 失稳条件。随机触发取决于世界种子、岛群编号 `local.source_group`、岛号和原格的累计失稳暴露。滑面上方实际存在的岩土才能被移走。干摩擦情景按沿程重力落差与材料摩擦约束滑程，受物源面积、可达地形和能量上界限制沉积空间；临空外排单列。复发时间沿用源先验。`local.record_runout` 可保存年、坡脚、落点、滑程、物源面积、岩石、原有松散料、沉积和出岛体积。固体体积不含孔隙。真实发生时刻及岩崩流动性没有在这些岛上标定。分档数值网格可在少数源四边形使用 32 或 64 等分，100 m 源格相应为 3.125 和 1.5625 m，初态仍是同一片线性地形。[HyLands 的失稳与地貌试验](https://gmd.copernicus.org/articles/13/3863/2020/)
 
 `generated_runoff_m3`是已接受步内、扣除实际湿面积后的陆面响应输入，`direct_precip_m3`是实际湿面直接降水，二者之和与`input`核对；`max_source_balance_error_m3`记录已接受步的生成与交接差。它们不是整个气候水循环的降水总量，源雪/快慢库及基质渗漏边界的适用限制仍保留。`surface_controls`为`all_included`或`wet_front`，仅表示数值控制体选择，两者共用同一固定来源方程；`resolve_surface`默认true，false用于核对。

@@ -887,6 +887,10 @@ void bind_island(nb::module_& m) {
         if(p.contains("inlet_stock_m3"))mobile.inlet_stock_m3=dget(p,"inlet_stock_m3");
         if(p.contains("inlet_recharge_m3s"))mobile.inlet_recharge_m3s=dget(p,"inlet_recharge_m3s");
         if(p.contains("inlet_stage_z"))mobile.inlet_stage_z=dget(p,"inlet_stage_z");
+        if(p.contains("curvature_per_m")){
+            mobile.curvature_per_m=nb::cast<std::vector<double>>(p["curvature_per_m"]);
+            mobile.secondary_strength=dget(p,"secondary_strength");mobile.transverse_gravity=dget(p,"transverse_gravity");
+        }
         if(p.contains("initial_area"))mobile.initial_area=nb::cast<std::vector<double>>(p["initial_area"]);
         if(p.contains("initial_flow"))mobile.initial_flow=nb::cast<std::vector<double>>(p["initial_flow"]);
         if(p.contains("terrain_area")){
@@ -909,6 +913,7 @@ void bind_island(nb::module_& m) {
         out["storage_change_m3"]=r.storage_change_m3;out["residual_m3"]=r.residual_m3;
         out["sediment_in_m3"]=r.sediment_in_m3;out["sediment_out_m3"]=r.sediment_out_m3;
         if(std::isfinite(mobile.inlet_stock_m3))out["final_inlet_stock_m3"]=r.final_inlet_stock_m3;
+        if(!mobile.curvature_per_m.empty()){out["internal_transverse_solid_m3"]=r.internal_transverse_solid_m3;out["max_width_times_curvature"]=r.max_width_times_curvature;}
         out["bed_change_m3"]=r.bed_change_m3;out["sediment_residual_m3"]=r.sediment_residual_m3;
         out["bed"]=r.final_bed;out["max_single_update_m"]=r.max_single_update_m;
         out["unavailable_lateral_withdrawal_m3"]=r.unavailable_lateral_withdrawal_m3;

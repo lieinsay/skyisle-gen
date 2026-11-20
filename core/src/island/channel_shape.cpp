@@ -300,12 +300,55 @@ class ReachGravel {
     std::vector<int> source_cell;
     std::vector<std::vector<std::array<double,3>>> terrain_shares;
     std::vector<double> terrain_delta,wet_support;
+    struct LateralStrip {std::vector<double> area,stock,wanted,net,transport;};
+    std::vector<LateralStrip> transverse;
+    std::vector<double> transverse_delta,remaining_soil;
     std::vector<int> first_bin;
     template<class F> void owners(size_t k,size_t j,F&&f)const{
         if(!material.owner_offsets.empty()){
             const int bin=first_bin[k]+int(j);
             for(int p=material.owner_offsets[bin];p<material.owner_offsets[bin+1];++p)f(material.owner_vertices[p],material.owner_area[p]);
         }else for(int i=0;i<3;++i)f(material.terrain_vertices[k][j][i],terrain_shares[k][j][i]);
+    }
+    void move_transverse(const std::vector<Curve>& curves,const std::vector<double>& eta,const std::vector<double>& flow,
+                         double roughness,double dt,ShapeFlow& out){
+        const double solid=1.-material.porosity;
+        std::fill(transverse_delta.begin(),transverse_delta.end(),0.);
+        for(size_t i=0;i<terrain_soil.size();++i)remaining_soil[i]=std::max(0.,terrain_soil[i]-material.terrain_immobile_soil[i]+terrain_delta[i]/(solid*material.terrain_area[i]));
+        for(size_t k=0;k<bed.size();++k){
+            const auto g=curves[k].at(eta[k]);if(g.area<=0 || g.perimeter<=0 || g.top<=0)continue;
+            const double u=.5*(flow[k]+flow[k+1])/g.area,r=g.area/g.perimeter;
+            const double qb=gravel_bedload_capacity(1.,u,r,material.grain_m,roughness,material.skin_fraction);
+            out.max_width_times_curvature=std::max(out.max_width_times_curvature,g.top*std::fabs(material.curvature_per_m[k]));
+            if(qb<=0)continue;
+            const double shields=material.skin_fraction*roughness*roughness*u*u/(std::cbrt(r)*1.65*material.grain_m);
+            const double inward=material.secondary_strength*g.area/g.top*material.curvature_per_m[k];
+            const double downslope=material.transverse_gravity*std::sqrt(.0495/shields);
+            auto& strip=transverse[k];const size_t count=bed[k].size();
+            for(size_t j=0;j<count;++j){strip.area[j]=strip.stock[j]=strip.wanted[j]=strip.net[j]=strip.transport[j]=0.;
+                if(wet_weight[k][j]<=0)continue;
+                const double fraction=wet_weight[k][j]/dual_width[k][j];owners(k,j,[&](int id,double area){
+                    strip.area[j]+=area*fraction;strip.stock[j]+=area*fraction*solid*remaining_soil[id];
+                });
+            }
+            for(size_t j=0;j+1<count;++j){
+                if(eta[k]<=std::max(bed[k][j],bed[k][j+1]) || strip.area[j]<=0 || strip.area[j+1]<=0)continue;
+                const double slope=(bed[k][j+1]-bed[k][j])/(source[k].x[j+1]-source[k].x[j]);
+                const double moving=qb*(inward-downslope*slope)*length[k]*dt;
+                strip.transport[j]=moving;strip.wanted[moving>=0?j:j+1]+=std::fabs(moving);
+            }
+            for(size_t j=0;j+1<count;++j){const double wanted=strip.transport[j];if(wanted==0)continue;
+                const size_t donor=wanted>0?j:j+1;const double moved=wanted*std::min(1.,strip.stock[donor]/strip.wanted[donor]);
+                strip.net[j]-=moved;strip.net[j+1]+=moved;out.internal_transverse_solid_m3+=std::fabs(moved);
+            }
+            for(size_t j=0;j<count;++j){const double change=strip.net[j];if(change==0)continue;
+                const double fraction=wet_weight[k][j]/dual_width[k][j];owners(k,j,[&](int id,double area){
+                    const double share=change>0?area*fraction/strip.area[j]:area*fraction*solid*remaining_soil[id]/strip.stock[j];
+                    transverse_delta[id]+=change*share;
+                });
+            }
+        }
+        for(size_t i=0;i<terrain_delta.size();++i)terrain_delta[i]+=transverse_delta[i];
     }
 public:
     std::vector<std::vector<double>> bed;
@@ -319,6 +362,14 @@ public:
             for(size_t j=1;j<bed[k].size();++j){
                 const double half=.5*(s[k].x[j]-s[k].x[j-1]);
                 dual_width[k][j-1]+=half;dual_width[k][j]+=half;
+            }
+        }
+        if(!p.curvature_per_m.empty()){
+            if(p.terrain_area.empty() || p.curvature_per_m.size()!=s.size() || !(p.secondary_strength>=0 && p.transverse_gravity>=0) ||
+               !std::isfinite(p.secondary_strength+p.transverse_gravity))throw std::invalid_argument("mobile reach: transverse transport requires source geometry and physical coefficients");
+            transverse.resize(s.size());transverse_delta.resize(p.terrain_area.size());remaining_soil.resize(p.terrain_area.size());
+            for(size_t k=0;k<s.size();++k){if(!std::isfinite(p.curvature_per_m[k]))throw std::invalid_argument("mobile reach: invalid curvature");
+                auto& v=transverse[k];const auto nj=s[k].x.size();v.area.resize(nj);v.stock.resize(nj);v.wanted.resize(nj);v.net.resize(nj);v.transport.resize(nj);
             }
         }
         if(p.terrain_area.empty())return;
@@ -456,6 +507,7 @@ public:
             }
         }
         if(!terrain_soil.empty()){
+            if(!transverse.empty())move_transverse(curves,eta,water_flux,roughness,dt,out);
             for(size_t id=0;id<terrain_soil.size();++id){
                 const double old=terrain_soil[id];
                 terrain_soil[id]=std::max(material.terrain_immobile_soil[id],old+terrain_delta[id]/(solid*material.terrain_area[id]));

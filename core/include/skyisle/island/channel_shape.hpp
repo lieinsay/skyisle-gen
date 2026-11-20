@@ -44,12 +44,15 @@ struct MobileShapeInput {
     std::vector<std::vector<std::array<double,3>>> terrain_barycentric;
     std::vector<int> owner_offsets,owner_vertices;
     std::vector<double> owner_area;
+    std::vector<double> curvature_per_m;
+    double secondary_strength=0,transverse_gravity=0;
 };
 struct ShapeFlow:ChannelFlow {
     std::vector<double> stage_z,area_m2,top_width_m;
     std::vector<std::vector<double>> final_bed;
     double sediment_in_m3=0,sediment_out_m3=0,bed_change_m3=0,sediment_residual_m3=0;
     double final_inlet_stock_m3=0;
+    double internal_transverse_solid_m3=0,max_width_times_curvature=0;
     double max_single_update_m=0;
     double unavailable_lateral_withdrawal_m3=0;
     std::vector<double> final_terrain_soil;

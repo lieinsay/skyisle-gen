@@ -605,6 +605,25 @@ def test_region_ledger_rejects_duplicate_or_nonphysical_cells(cells):
         fixture(1).water(dict(forcing(1),audit_cells=cells),water_config(),[],max_step_seconds=21600.)
 
 
+def test_transverse_bedload_reverses_with_curvature_and_conserves_real_material():
+    rows=[];rock=[];soil=[];vertices=[];weights=[]
+    for k in range(6):
+        y=np.array([1.8,.1,0.,.1,1.8])+100.-.24*k;rock.extend(y-1.);soil.extend([1.]*5)
+        rows.append(dict(station=10.*k,flow=5.,x=[-4.,-1.,0.,1.,4.],bed=y.tolist(),immobile_z=(y-1.).tolist()))
+        vertices.append([[5*k+j]*3 for j in range(5)]);weights.append([[1.,0.,0.]]*5)
+    base=dict(grain_m=.006,porosity=.3,skin_fraction=1.,geometry_tolerance_m=.001,sediment_in_m3s=0.,terrain_area=[20.]*30,
+              terrain_rock=rock,terrain_soil=soil,terrain_immobile_soil=[0.]*30,terrain_vertices=vertices,terrain_barycentric=weights,
+              secondary_strength=7.,transverse_gravity=1.5)
+    runs=[_core.channel_mobile_event(rows,.035,[.7]*6,90.,99.45,dict(base,curvature_per_m=[c]*6)) for c in (-.02,.02)]
+    for r in runs:
+        assert r['status']=='interval_complete' and r['internal_transverse_solid_m3']>0
+        change=.7*20.*np.sum(np.array(r['terrain_soil'])-soil)
+        assert abs(change+r['sediment_out_m3'])<1e-7 and np.min(r['terrain_soil'])>=0
+    left,right=(np.array(r['terrain_soil']).reshape(6,5) for r in runs)
+    np.testing.assert_allclose(left,right[:,::-1],atol=1e-8)
+    assert np.max(abs(left-right))>1e-5
+
+
 @pytest.mark.parametrize('conduit',[False,True])
 def test_exact_evaluation_cache_preserves_all_physical_results(conduit):
     if conduit:
