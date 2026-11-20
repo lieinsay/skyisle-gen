@@ -1,7 +1,10 @@
 #include "skyisle/island/channel_shape.hpp"
 #include "skyisle/island/groundwater.hpp"
+#include "skyisle/island/local_bedload.hpp"
 #include <algorithm>
 #include <cmath>
+#include <memory>
+#include <numeric>
 #include <stdexcept>
 namespace skyisle::island {
 double sample_source_grid(const GridD& field,const Grid<int16_t>& ids,double row,double col,
@@ -287,39 +290,291 @@ std::vector<SourceShape> channel_shapes_from_source(const Group& g,const std::ve
     return out;
 }
 
+namespace {
+class ReachGravel {
+    const std::vector<ShapeSection>& source;
+    const MobileShapeInput& material;
+    const std::vector<double>& length;
+    std::vector<std::vector<double>> dual_width,wet_weight;
+    std::vector<double> available,wet_width,net,demand,edge_amount;
+    std::vector<int> source_cell;
+    std::vector<std::vector<std::array<double,3>>> terrain_shares;
+    std::vector<double> terrain_delta,wet_support;
+    std::vector<int> first_bin;
+    template<class F> void owners(size_t k,size_t j,F&&f)const{
+        if(!material.owner_offsets.empty()){
+            const int bin=first_bin[k]+int(j);
+            for(int p=material.owner_offsets[bin];p<material.owner_offsets[bin+1];++p)f(material.owner_vertices[p],material.owner_area[p]);
+        }else for(int i=0;i<3;++i)f(material.terrain_vertices[k][j][i],terrain_shares[k][j][i]);
+    }
+public:
+    std::vector<std::vector<double>> bed;
+    std::vector<double> terrain_soil;
+    double owned_area=0,nominal_area=0,inlet_stock;
+    ReachGravel(const std::vector<ShapeSection>&s,const MobileShapeInput&p,const std::vector<double>&dx):
+        source(s),material(p),length(dx),dual_width(s.size()),wet_weight(s.size()),
+        available(s.size()),wet_width(s.size()),net(s.size()),demand(s.size()),edge_amount(s.size()+1),source_cell(s.size()+1),inlet_stock(p.inlet_stock_m3){
+        for(size_t k=0;k<s.size();++k){
+            bed.push_back(s[k].bed);dual_width[k].resize(bed[k].size());wet_weight[k].resize(bed[k].size());
+            for(size_t j=1;j<bed[k].size();++j){
+                const double half=.5*(s[k].x[j]-s[k].x[j-1]);
+                dual_width[k][j-1]+=half;dual_width[k][j]+=half;
+            }
+        }
+        if(p.terrain_area.empty())return;
+        const size_t vertices=p.terrain_area.size();
+        if(p.terrain_rock.size()!=vertices || p.terrain_soil.size()!=vertices || p.terrain_immobile_soil.size()!=vertices ||
+           p.terrain_vertices.size()!=s.size() || p.terrain_barycentric.size()!=s.size())
+            throw std::invalid_argument("mobile reach: incomplete native control volume mapping");
+        terrain_soil=p.terrain_soil;terrain_delta.resize(vertices);wet_support.resize(s.size());terrain_shares=p.terrain_barycentric;
+        std::vector<double> assigned(vertices);
+        for(size_t id=0;id<vertices;++id)if(!(p.terrain_area[id]>0 && terrain_soil[id]>=p.terrain_immobile_soil[id] &&
+            p.terrain_immobile_soil[id]>=0) || !std::isfinite(p.terrain_area[id]+p.terrain_rock[id]+terrain_soil[id]))
+            throw std::invalid_argument("mobile reach: invalid native inventory");
+        for(size_t k=0;k<s.size();++k){
+            if(p.terrain_vertices[k].size()!=bed[k].size() || terrain_shares[k].size()!=bed[k].size())
+                throw std::invalid_argument("mobile reach: cross-section/support size mismatch");
+            for(size_t j=0;j<bed[k].size();++j){
+                const double strip=dual_width[k][j]*length[k];nominal_area+=strip;
+                double weight=0,initial=0;
+                for(int i=0;i<3;++i){
+                    const int id=p.terrain_vertices[k][j][i];const double w=p.terrain_barycentric[k][j][i];
+                    if(id<0 || size_t(id)>=vertices || !(w>=0 && w<=1 && p.terrain_area[id]>0 &&
+                       terrain_soil[id]>=p.terrain_immobile_soil[id] && p.terrain_immobile_soil[id]>=0))
+                        throw std::invalid_argument("mobile reach: invalid native material or basis weight");
+                    weight+=w;initial+=w*(p.terrain_rock[id]+terrain_soil[id]);terrain_shares[k][j][i]=w*strip;assigned[id]+=w*strip;
+                }
+                if(std::fabs(weight-1)>1e-8 || std::fabs(initial-bed[k][j])>1e-7)
+                    throw std::invalid_argument("mobile reach: station is not on the supplied native bed");
+            }
+        }
+        if(!p.owner_offsets.empty()){
+            int bins=0;for(const auto&row:bed){first_bin.push_back(bins);bins+=int(row.size());}
+            if(p.owner_offsets.size()!=size_t(bins+1) || p.owner_offsets.front()!=0 ||
+               p.owner_offsets.back()!=int(p.owner_vertices.size()) || p.owner_vertices.size()!=p.owner_area.size() ||
+               !std::is_sorted(p.owner_offsets.begin(),p.owner_offsets.end()))
+                throw std::invalid_argument("mobile reach: invalid strip ownership offsets");
+            std::fill(assigned.begin(),assigned.end(),0.);
+            for(size_t i=0;i<p.owner_area.size();++i){
+                const int id=p.owner_vertices[i];const double area=p.owner_area[i];
+                if(id<0 || size_t(id)>=vertices || !(area>0) || !std::isfinite(area))
+                    throw std::invalid_argument("mobile reach: invalid strip ownership share");
+                assigned[id]+=area;owned_area+=area;
+            }
+            for(size_t i=0;i<vertices;++i)if(assigned[i]>p.terrain_area[i]*(1+1e-9))
+                throw std::invalid_argument("mobile reach: duplicate native solid inventory");
+            return;
+        }
+        for(size_t k=0;k<s.size();++k)for(size_t j=0;j<bed[k].size();++j)for(int i=0;i<3;++i){
+            const int id=p.terrain_vertices[k][j][i];
+            if(assigned[id]>p.terrain_area[id])terrain_shares[k][j][i]*=p.terrain_area[id]/assigned[id];
+            owned_area+=terrain_shares[k][j][i];
+        }
+    }
+    bool advance(const std::vector<Curve>&curves,const std::vector<double>&eta,
+                 const std::vector<double>&water_flux,double roughness,double dt,ShapeFlow&out){
+        const size_t count=bed.size();const double solid=1.-material.porosity;
+        inlet_stock+=dt*material.inlet_recharge_m3s;
+        bool active=material.sediment_in_m3s>0;
+        for(size_t k=0;k<count && !active;++k){
+            const auto g=curves[k].at(eta[k]);if(g.area<=0 || g.perimeter<=0)continue;
+            const double flux=std::max(std::fabs(water_flux[k]),std::fabs(water_flux[k+1]));
+            active=gravel_bedload_capacity(g.top,flux/g.area,g.area/g.perimeter,material.grain_m,roughness,material.skin_fraction)>0;
+        }
+        if(!active)return false;
+        std::fill(net.begin(),net.end(),0.);std::fill(demand.begin(),demand.end(),0.);
+        std::fill(edge_amount.begin(),edge_amount.end(),0.);std::fill(source_cell.begin(),source_cell.end(),-1);
+        if(!terrain_soil.empty())std::fill(terrain_delta.begin(),terrain_delta.end(),0.);
+        for(size_t k=0;k<count;++k){
+            auto&w=wet_weight[k];std::fill(w.begin(),w.end(),0.);
+            for(size_t j=1;j<w.size();++j){
+                const double span=source[k].x[j]-source[k].x[j-1],a=eta[k]-bed[k][j-1],b=eta[k]-bed[k][j];
+                if(a<=0 && b<=0)continue;
+                if(a>=0 && b>=0){w[j-1]+=.5*span;w[j]+=.5*span;continue;}
+                const double f=std::max(a,b)/std::fabs(a-b),end=.5*span*f*f,start=span*f-end;
+                w[j-1]+=a>0?start:end;w[j]+=a>0?end:start;
+            }
+            available[k]=0;wet_width[k]=0;
+            for(size_t j=0;j<w.size();++j){
+                available[k]+=w[j]*(bed[k][j]-material.immobile_z[k][j])*length[k]*solid;
+                wet_width[k]+=w[j];
+            }
+            if(!terrain_soil.empty()){
+                available[k]=0;wet_support[k]=0;
+                for(size_t j=0;j<w.size();++j)if(w[j]>0)owners(k,j,[&](int id,double owned){
+                    const double area=owned*w[j]/dual_width[k][j];
+                    wet_support[k]+=area;available[k]+=area*(terrain_soil[id]-material.terrain_immobile_soil[id])*solid;
+                });
+            }
+        }
+        const auto inlet=curves.front().at(eta.front());
+        const double upstream_capacity=(inlet.area>0 && inlet.perimeter>0)?
+            gravel_bedload_capacity(inlet.top,water_flux.front()/inlet.area,inlet.area/inlet.perimeter,
+                                    material.grain_m,roughness,material.skin_fraction):0.;
+        const double supplied=std::min(inlet_stock,(material.sediment_in_m3s+material.inlet_capacity_fraction*upstream_capacity)*dt);
+        inlet_stock-=supplied;
+        out.sediment_in_m3+=supplied;net[0]+=supplied;
+        for(size_t f=1;f<=count;++f){
+            const int donor=water_flux[f]>=0?int(f-1):int(f);
+            if(donor>=int(count) || available[donor]<=0)continue;
+            const auto g=curves[donor].at(eta[donor]);
+            if(g.area<=0 || g.perimeter<=0)continue;
+            const double rate=gravel_bedload_capacity(g.top,water_flux[f]/g.area,g.area/g.perimeter,
+                                                      material.grain_m,roughness,material.skin_fraction);
+            source_cell[f]=donor;edge_amount[f]=dt*rate;demand[donor]+=edge_amount[f];
+        }
+        for(size_t f=1;f<=count;++f){
+            const int donor=source_cell[f];if(donor<0 || demand[donor]<=0)continue;
+            const double amount=edge_amount[f]*std::min(1.,available[donor]/demand[donor]);
+            const int receiver=donor==int(f-1)?int(f):int(f-1);
+            net[donor]-=amount;
+            if(receiver==int(count))out.sediment_out_m3+=amount;else net[receiver]+=amount;
+        }
+        for(size_t k=0;k<count;++k){
+            if(net[k]==0)continue;
+            // A dry receiving front leaves its arriving load at the low point.
+            if(wet_width[k]==0){
+                const size_t j=std::min_element(bed[k].begin(),bed[k].end())-bed[k].begin();
+                wet_weight[k][j]=dual_width[k][j];wet_width[k]=dual_width[k][j];
+                if(!terrain_soil.empty()){wet_support[k]=0;owners(k,j,[&](int,double a){wet_support[k]+=a;});}
+            }
+            if(!terrain_soil.empty()){
+                if(net[k]>0 && wet_support[k]<=0)throw std::runtime_error("mobile reach: wet deposition outside the mapped terrain footprint");
+                for(size_t j=0;j<bed[k].size();++j)if(wet_weight[k][j]>0)owners(k,j,[&](int id,double owned){
+                    const double a=owned*wet_weight[k][j]/dual_width[k][j];
+                    const double share=net[k]>0?a/wet_support[k]:a*(terrain_soil[id]-material.terrain_immobile_soil[id])*solid/available[k];
+                    terrain_delta[id]+=net[k]*share;
+                });
+                continue;
+            }
+            for(size_t j=0;j<bed[k].size();++j){
+                const double share=net[k]>0?wet_weight[k][j]/wet_width[k]:
+                    wet_weight[k][j]*(bed[k][j]-material.immobile_z[k][j])*length[k]*solid/available[k];
+                const double old=bed[k][j],delta=net[k]*share/(length[k]*dual_width[k][j]*solid);
+                bed[k][j]=std::max(material.immobile_z[k][j],old+delta);
+                out.max_single_update_m=std::max(out.max_single_update_m,std::fabs(bed[k][j]-old));
+            }
+        }
+        if(!terrain_soil.empty()){
+            for(size_t id=0;id<terrain_soil.size();++id){
+                const double old=terrain_soil[id];
+                terrain_soil[id]=std::max(material.terrain_immobile_soil[id],old+terrain_delta[id]/(solid*material.terrain_area[id]));
+                out.max_single_update_m=std::max(out.max_single_update_m,std::fabs(terrain_soil[id]-old));
+            }
+            for(size_t k=0;k<count;++k)for(size_t j=0;j<bed[k].size();++j){
+                double z=0;
+                for(int i=0;i<3;++i){const int id=material.terrain_vertices[k][j][i];z+=material.terrain_barycentric[k][j][i]*(material.terrain_rock[id]+terrain_soil[id]);}
+                bed[k][j]=z;
+            }
+        }
+        return true;
+    }
+    double bed_change()const{
+        double change=0;
+        if(!terrain_soil.empty()){
+            for(size_t id=0;id<terrain_soil.size();++id)
+                change+=(terrain_soil[id]-material.terrain_soil[id])*material.terrain_area[id]*(1-material.porosity);
+            return change;
+        }
+        for(size_t k=0;k<bed.size();++k)for(size_t j=0;j<bed[k].size();++j)
+            change+=(bed[k][j]-source[k].bed[j])*dual_width[k][j]*length[k]*(1-material.porosity);
+        return change;
+    }
+};
+}
+
+std::vector<double> channel_critical_depths(const std::vector<ShapeSection>&sections){
+    std::vector<double> depth;depth.reserve(sections.size());
+    for(const auto&s:sections){
+        if(!(s.flow>=0) || !std::isfinite(s.flow))throw std::invalid_argument("channel critical depth: invalid flow");
+        const Curve curve(s.x,s.bed);depth.push_back(curve.critical(s.flow)-curve.floor());
+    }
+    return depth;
+}
+
 ShapeFlow channel_shape_flow(const std::vector<ShapeSection>& s,double n,
-    const std::vector<double>& initial,double seconds,double tolerance,double outlet_stage) {
+    const std::vector<double>& initial,double seconds,double tolerance,double outlet_stage,const MobileShapeInput* mobile) {
     const size_t count=s.size();
     if(count<2 || initial.size()!=count || !(n>0 && seconds>0 && tolerance>0) || !std::isfinite(n+seconds+tolerance))
         throw std::invalid_argument("shape flow: invalid network/state");
+    if(mobile && (mobile->immobile_z.size()!=count || mobile->grain_m<=0 || mobile->geometry_tolerance_m<=0 ||
+       !(mobile->porosity>=0 && mobile->porosity<1 && mobile->skin_fraction>=0 && mobile->skin_fraction<=1 &&
+         mobile->sediment_in_m3s>=0 && mobile->inlet_capacity_fraction>=0 && mobile->inlet_capacity_fraction<=1) ||
+       (mobile->sediment_in_m3s>0 && mobile->inlet_capacity_fraction>0) ||
+       !(mobile->inlet_stock_m3>=0 && mobile->inlet_recharge_m3s>=0 && std::isfinite(mobile->inlet_recharge_m3s)) ||
+       (mobile->inlet_recharge_m3s>0 && !std::isfinite(mobile->inlet_stock_m3)) ||
+       !std::isfinite(mobile->grain_m+mobile->geometry_tolerance_m+mobile->sediment_in_m3s) ||
+       (!mobile->initial_flow.empty() && mobile->initial_flow.size()!=count) ||
+       (!mobile->initial_area.empty() && mobile->initial_area.size()!=count)))
+        throw std::invalid_argument("mobile reach: invalid material, inventory or restart state");
     std::vector<Curve> curve,face;std::vector<double> dx(count),A(count),Q(count),eta(count),lateral(count);
     double volume0=0,wave_time=0;
     for(size_t k=0;k<count;++k) {
-        if(!(s[k].flow>=0 && initial[k]>0) || !std::isfinite(s[k].station+s[k].flow+initial[k]) || (k && s[k].station<=s[k-1].station))
+        if(!(s[k].flow>=0 && (mobile ? initial[k]>=0 : initial[k]>0)) || !std::isfinite(s[k].station+s[k].flow+initial[k]) || (k && s[k].station<=s[k-1].station))
             throw std::invalid_argument("shape flow: invalid section sequence");
         curve.emplace_back(s[k].x,s[k].bed);
+        if(mobile){
+            if(mobile->immobile_z[k].size()!=s[k].bed.size())throw std::invalid_argument("mobile reach: missing solid support");
+            for(size_t j=0;j<s[k].bed.size();++j)if(!(mobile->immobile_z[k][j]<=s[k].bed[j]) || !std::isfinite(mobile->immobile_z[k][j]))
+                throw std::invalid_argument("mobile reach: immobile surface above bed");
+        }
         dx[k]=k==0 ? .5*(s[1].station-s[0].station) : k+1==count ? .5*(s[k].station-s[k-1].station) : .5*(s[k+1].station-s[k-1].station);
-        eta[k]=curve[k].floor()+initial[k];A[k]=curve[k].at(eta[k]).area;Q[k]=s[k].flow;volume0+=A[k]*dx[k];
+        eta[k]=curve[k].floor()+initial[k];A[k]=curve[k].at(eta[k]).area;Q[k]=s[k].flow;
+        if(mobile && !mobile->initial_area.empty()){
+            A[k]=mobile->initial_area[k];if(!(A[k]>=0 && std::isfinite(A[k])))throw std::invalid_argument("mobile reach: invalid restart area");
+            eta[k]=curve[k].stage(A[k]);
+        }
+        if(mobile && !mobile->initial_flow.empty()){
+            Q[k]=mobile->initial_flow[k];if(!std::isfinite(Q[k]))throw std::invalid_argument("mobile reach: invalid restart discharge");
+        }
+        if(A[k]==0){
+            if(mobile && !mobile->initial_flow.empty() && Q[k]!=0)throw std::invalid_argument("mobile reach: dry restart has nonzero momentum");
+            Q[k]=0.;
+        }
+        volume0+=A[k]*dx[k];
         const double l=k ? .5*(s[k-1].flow+s[k].flow) : s[k].flow;
         const double r=k+1<count ? .5*(s[k].flow+s[k+1].flow) : s[k].flow;
         lateral[k]=(r-l)/dx[k];
-        const double wave=std::sqrt(gravity*A[k]/curve[k].at(eta[k]).top);
-        wave_time+=dx[k]/std::max(.1,std::fabs(Q[k]/A[k])+wave);
+        const double speed=A[k]>0 ? std::fabs(Q[k]/A[k])+std::sqrt(gravity*A[k]/curve[k].at(eta[k]).top) : 0.;
+        wave_time+=dx[k]/std::max(.1,speed);
     }
-    face.emplace_back(s.front().x,s.front().bed);
-    for(size_t k=1;k<count;++k) {
-        if(s[k].x.size()!=s[k-1].x.size()) throw std::invalid_argument("shape flow: section ordinate count differs");
-        std::vector<double> x(s[k].x.size()),z(x.size());
-        const double width=.5*(s[k].x.back()-s[k].x.front()+s[k-1].x.back()-s[k-1].x.front());
-        for(size_t j=0;j<x.size();++j) {x[j]=width*(double(j)/(x.size()-1)-.5);z[j]=std::max(s[k-1].bed[j],s[k].bed[j]);}
-        face.emplace_back(x,z);
-    }
-    face.emplace_back(s.back().x,s.back().bed);
+    std::vector<ShapeSection> updated;
+    if(mobile)updated=s;
+    const auto&hydraulic_shape=mobile?updated:s;
+    auto face_curve=[&](size_t k){
+        if(k==0 || k==count){const auto&sec=hydraulic_shape[k==0?0:count-1];return Curve(sec.x,sec.bed);}
+        const auto&l=hydraulic_shape[k-1];const auto&r=hydraulic_shape[k];
+        if(r.x.size()!=l.x.size())throw std::invalid_argument("shape flow: section ordinate count differs");
+        std::vector<double>x(r.x.size()),z(x.size());
+        const double width=.5*(r.x.back()-r.x.front()+l.x.back()-l.x.front());
+        for(size_t j=0;j<x.size();++j){x[j]=width*(double(j)/(x.size()-1)-.5);z[j]=std::max(l.bed[j],r.bed[j]);}
+        return Curve(x,z);
+    };
+    for(size_t k=0;k<=count;++k)face.push_back(face_curve(k));
     const double tail=std::isnan(outlet_stage) ? curve.back().critical(s.back().flow) : outlet_stage;
     if(!std::isfinite(tail) || tail<curve.back().floor()) throw std::invalid_argument("shape flow: outlet below bed");
     struct Flux {double mass,momentum;};
-    std::vector<Flux> flux(count+1);std::vector<double> nextA(count),nextQ(count);
+    std::vector<Flux> flux(count+1);std::vector<double> nextA(count),nextQ(count),accepted_lateral(count);
     ShapeFlow out;out.status="time_budget_exceeded";double settled=0;
+    std::unique_ptr<ReachGravel> gravel;
+    std::vector<double> water_flux(count+1);
+    if(mobile)gravel=std::make_unique<ReachGravel>(s,*mobile,dx);
+    // A dry receiving reach cannot supply the upstream velocity. A supplied
+    // source stage sets incoming momentum; otherwise its critical control is
+    // used until the receiving bed first wets.
+    const bool observed_inlet=mobile && std::isfinite(mobile->inlet_stage_z);
+    const double entry_stage=observed_inlet ? mobile->inlet_stage_z : (mobile ? curve.front().critical(s.front().flow) : 0.);
+    auto refresh_bed=[&](bool final){
+        std::vector<uint8_t> edges(count+1);
+        for(size_t k=0;k<count;++k){
+            double difference=0;
+            for(size_t j=0;j<updated[k].bed.size();++j)
+                difference=std::max(difference,std::fabs(gravel->bed[k][j]-updated[k].bed[j]));
+            if(difference==0 || (!final && difference<mobile->geometry_tolerance_m))continue;
+            updated[k].bed=gravel->bed[k];curve[k]=Curve(updated[k].x,updated[k].bed);edges[k]=edges[k+1]=1;
+        }
+        for(size_t k=0;k<=count;++k)if(edges[k])face[k]=face_curve(k);
+    };
     auto velocity=[&](size_t k) {return A[k]>1e-12 ? Q[k]/A[k] : 0;};
     auto hll=[&](size_t f,double el,double ul,double er,double ur) {
         const auto l=face[f].at(el),r=face[f].at(er);
@@ -338,19 +593,29 @@ ShapeFlow channel_shape_flow(const std::vector<ShapeSection>& s,double n,
             const double wave=g.area>0 ? std::sqrt(gravity*g.area/g.top) : 0;
             dt=std::min(dt,.4*dx[k]/std::max(.01,std::fabs(velocity(k))+wave));
         }
-        const auto inlet=curve.front().at(eta.front()),outlet=curve.back().at(tail);
-        flux.front()={s.front().flow,s.front().flow*s.front().flow/std::max(A.front(),1e-12)+gravity*inlet.pressure};
+        auto inlet=curve.front().at(eta.front());double entry_area=A.front();const auto outlet=curve.back().at(tail);
+        if(mobile && (observed_inlet || A.front()<=1e-12) && s.front().flow>0){
+            inlet=curve.front().at(entry_stage);
+            if(inlet.area<=0)inlet=curve.front().at(curve.front().critical(s.front().flow));
+            entry_area=inlet.area;
+            if(entry_area>0 && inlet.top>0)dt=std::min(dt,.4*dx.front()/(s.front().flow/entry_area+std::sqrt(gravity*entry_area/inlet.top)));
+        }
+        flux.front()={s.front().flow,s.front().flow*s.front().flow/std::max(entry_area,1e-12)+gravity*inlet.pressure};
         for(size_t k=1;k<count;++k) flux[k]=hll(k,eta[k-1],velocity(k-1),eta[k],velocity(k));
-        flux.back()=hll(count,eta.back(),velocity(count-1),tail,s.back().flow/std::max(outlet.area,1e-12));
+        flux.back()=hll(count,eta.back(),velocity(count-1),tail,outlet.area>0?s.back().flow/outlet.area:0.);
         bool accepted=false;
         for(int retry=0;retry<30 && dt>1e-9;++retry) {
             accepted=true;
             for(size_t k=0;k<count;++k) {
-                nextA[k]=A[k]-dt*(flux[k+1].mass-flux[k].mass)/dx[k]+dt*lateral[k];
+                const double transported=A[k]-dt*(flux[k+1].mass-flux[k].mass)/dx[k];
+                accepted_lateral[k]=lateral[k];
+                if(transported>=0 && dt*lateral[k]<-transported){
+                    accepted_lateral[k]=-transported/dt;nextA[k]=0.;
+                }else nextA[k]=transported+dt*lateral[k];
                 if(!(nextA[k]>=0) || !std::isfinite(nextA[k])) {accepted=false;break;}
                 const double source=gravity*(face[k+1].at(eta[k]).pressure-face[k].at(eta[k]).pressure)/dx[k];
                 double q=Q[k]-dt*(flux[k+1].momentum-flux[k].momentum)/dx[k]+dt*source;
-                if(lateral[k]<0 && A[k]>1e-12) q+=dt*lateral[k]*velocity(k);
+                if(accepted_lateral[k]<0 && A[k]>1e-12) q+=dt*accepted_lateral[k]*velocity(k);
                 if(nextA[k]>1e-12) {
                     const auto g=curve[k].at(curve[k].stage(nextA[k]));
                     const double friction=dt*gravity*n*n/(nextA[k]*std::pow(nextA[k]/g.perimeter,4.0/3));
@@ -366,12 +631,24 @@ ShapeFlow channel_shape_flow(const std::vector<ShapeSection>& s,double n,
             out.max_stage_rate=std::max(out.max_stage_rate,std::fabs(curve[k].stage(nextA[k])-eta[k])/dt);
             const double target=k+1<count ? .5*(s[k].flow+s[k+1].flow) : s.back().flow;
             error=std::max(error,std::fabs(flux[k+1].mass-target)/std::max(.1,target));
-            out.lateral_m3+=dt*lateral[k]*dx[k];
+            out.lateral_m3+=dt*accepted_lateral[k]*dx[k];
+            out.unavailable_lateral_withdrawal_m3+=dt*(accepted_lateral[k]-lateral[k])*dx[k];
         }
         out.inflow_m3+=dt*flux.front().mass;out.outflow_m3+=dt*flux.back().mass;
         out.elapsed_seconds+=dt;++out.steps;A.swap(nextA);Q.swap(nextQ);
         settled=out.max_stage_rate<tolerance && error<.002 ? settled+dt : 0;
-        if(out.elapsed_seconds>4*wave_time && settled>100) {out.status="steady";break;}
+        if(mobile){
+            for(size_t k=0;k<=count;++k)water_flux[k]=flux[k].mass;
+            if(gravel->advance(curve,eta,water_flux,n,dt,out))refresh_bed(false);
+        }else if(out.elapsed_seconds>4*wave_time && settled>100) {out.status="steady";break;}
+    }
+    if(mobile){
+        refresh_bed(true);
+        if(out.elapsed_seconds>=seconds)out.status="interval_complete";
+        out.bed_change_m3=gravel->bed_change();out.final_bed=std::move(gravel->bed);
+        out.final_inlet_stock_m3=gravel->inlet_stock;
+        out.final_terrain_soil=std::move(gravel->terrain_soil);out.owned_terrain_area_m2=gravel->owned_area;out.nominal_strip_area_m2=gravel->nominal_area;
+        out.sediment_residual_m3=out.sediment_in_m3-out.sediment_out_m3-out.bed_change_m3;
     }
     double volume1=0;out.depth.resize(count);out.stage_z.resize(count);out.area_m2.resize(count);out.top_width_m.resize(count);
     for(size_t k=0;k<count;++k) {

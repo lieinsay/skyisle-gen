@@ -190,6 +190,8 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 `water` 可从 `start_seconds` 恢复物理库存。在已选定流域中显式设置 `include_largest_surface_basin=false` 时，按指定研究位置、跨盆地下水路和真实溢流扩展计算范围。`fast_supply` 路径输出只描述供水通量，平枯水和连通性采用带地表储水的 `water`。`local.record_final_bedload` 可选存末次接受地貌步的输沙去向、流入及流出量，单位为实料 m³/年。该长期均值用于约束泥沙供给预算，逐洪水的沙量另行求解。
 
+`mobile_bed_step` 按实际淹没面积、面过流、可动砂砾库存和移动上限做一次保守交换。`channel_mobile_event` 在实测断面上联算浅水动量与有限砂砾，经 `reach_ownership` 将各个断面管辖的真实地形面积按三角形基函数分配给共享顶点。岩底及不可动物质单独保留。`inlet_stock_m3` 与 `inlet_recharge_m3s` 可约束上边界的实料库存和供给速率，出口输沙单列。只给局部河段设置开边界时，应连同边界输沙量报告结果。输移率采用 Wong 与 Parker 的均匀砂砾平床实验关系，砾径组成、形态阻力和山区非均匀床料另用情景检验。[作者原稿式 24](https://hydrolab.illinois.edu/people/parkerg/_private/Preprints/MPMWongParkerver.12-05.pdf)
+
 **坡体滑程试验。** `local.slope_runout=1` 使用原生地形的物理采样间距评估坡脚、连续上坡的坡高和 Culmann 失稳条件。随机触发取决于世界种子、岛群编号 `local.source_group`、岛号和原格的累计失稳暴露。滑面上方实际存在的岩土才能被移走。干摩擦情景按沿程重力落差与材料摩擦约束滑程，受物源面积、可达地形和能量上界限制沉积空间；临空外排单列。复发时间沿用源先验。`local.record_runout` 可保存年、坡脚、落点、滑程、物源面积、岩石、原有松散料、沉积和出岛体积。固体体积不含孔隙。真实发生时刻及岩崩流动性没有在这些岛上标定。分档数值网格可在少数源四边形使用 32 或 64 等分，100 m 源格相应为 3.125 和 1.5625 m，初态仍是同一片线性地形。[HyLands 的失稳与地貌试验](https://gmd.copernicus.org/articles/13/3863/2020/)
 
 `generated_runoff_m3`是已接受步内、扣除实际湿面积后的陆面响应输入，`direct_precip_m3`是实际湿面直接降水，二者之和与`input`核对；`max_source_balance_error_m3`记录已接受步的生成与交接差。它们不是整个气候水循环的降水总量，源雪/快慢库及基质渗漏边界的适用限制仍保留。`surface_controls`为`all_included`或`wet_front`，仅表示数值控制体选择，两者共用同一固定来源方程；`resolve_surface`默认true，false用于核对。

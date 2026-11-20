@@ -45,6 +45,19 @@ def test_nonplanar_initial_surface_is_identical_across_local_refinement():
         assert inventory==pytest.approx(inventories[0],abs=1e-6)
 
 
+def test_reach_ownership_covers_real_area_once_at_different_station_spacings():
+    mesh=fixture(4);node_area=mesh.state()['nodes'][:,6]
+    for spacing in (10,20):
+        s=np.arange(0,201,spacing).tolist();centers=[[200+t,350.] for t in s]
+        owned=mesh.reach_ownership(centers,s,[-20.,0.,20.],1.)
+        assert len(owned['offsets'])==3*len(s)+1
+        assert owned['offsets'][-1]==len(owned['vertices'])==len(owned['area_m2'])
+        assert np.all(owned['area_m2']>0)
+        integral=np.bincount(owned['vertices'],weights=owned['area_m2'],minlength=len(node_area))
+        assert np.all(integral<=node_area+1e-7)
+        assert integral.sum()==pytest.approx(200.*40.,rel=.006)
+
+
 def test_mixed_quad_levels_preserve_source_surface_stock_and_shared_edges():
     levels=np.ones((6,6),dtype=np.uint8);levels[1,1]=16;levels[1,2]=2;levels[2,1]=4;levels[3,1]=8
     r,c=np.indices((7,7));height=100.+3*c-2*r+8*np.sin(.7*r)*np.cos(.9*c)
@@ -423,6 +436,56 @@ def test_rock_slope_runout_transfers_actual_scar_material_beyond_a_fine_face():
     np.testing.assert_allclose(e[:,7]+e[:,8],e[:,9]+e[:,10],rtol=1e-10,atol=1e-5)
 
 
+def test_mobile_bed_uses_finite_loose_material_and_signed_fluxes():
+    mesh=fixture(1);s=mesh.state();nodes=s['nodes'];nodes[:,2:4]=[100.,.05]
+    mesh=_core.local_mesh_restore(s)
+    cells=s['cell_metrics'];faces=s['faces']
+    interior=(faces[:,1]>=0)
+    ids=np.flatnonzero(interior & (cells[faces[:,0],0]>200)&(cells[faces[:,0],0]<490))
+    fi=int(ids[len(ids)//2]);flux=np.zeros(len(faces));flux[fi]=250.
+    floor=nodes[:,3]*.4
+    observation=dict(stage=np.full(len(cells),101.),volume=cells[:,2]*.95,face_flow=flux,immobile_soil_m=floor)
+    r=mesh.mobile_bed_step(observation,60.,.03,.035,1.,.1)
+    after=mesh.state()['nodes']
+    assert r['bed_loss_m3']>0 and r['bed_gain_m3']>0 and abs(r['residual_m3'])<1e-8
+    assert (after[:,3]>=floor-1e-10).all() and np.array_equal(nodes[:,2],after[:,2])
+    assert abs(np.dot(after[:,3]-nodes[:,3],nodes[:,6])) < 1e-8
+    flat=_core.local_mesh_restore(s).mobile_bed_step(dict(observation,face_flow=np.zeros_like(flux)),60.,.03,.035,1.,.1)
+    assert flat['bed_loss_m3']==flat['bed_gain_m3']==0 and flat['seconds']==60.
+
+
+def test_mobile_shape_event_conserves_both_inventories_and_stops_at_the_requested_time():
+    rows=[]
+    for k in range(9):
+        z=100.-.15*k
+        bed=np.array([z+3,z+.1,z,z+.1,z+3])
+        rows.append(dict(station=15.*k,flow=4.,x=[-6.,-2.,0.,2.,6.],bed=bed.tolist(),immobile_z=(bed-.6).tolist()))
+    settings=dict(grain_m=.01,porosity=.4,skin_fraction=1.,sediment_in_m3s=0.,geometry_tolerance_m=.005)
+    r=_core.channel_mobile_event(rows,.035,[.5]*len(rows),120.,99.35,settings)
+    assert r['status']=='interval_complete' and r['elapsed_seconds']==120.
+    assert abs(r['residual_m3'])<1e-6 and abs(r['sediment_residual_m3'])<1e-7
+    assert r['sediment_out_m3']>0 and r['bed_change_m3']<0
+    assert np.all(np.asarray(r['bed'])>=np.array([row['immobile_z'] for row in rows])-1e-10)
+    for row,bed in zip(rows,r['bed']):row['bed']=bed
+    same=_core.channel_mobile_event(rows,.035,r['depth'],30.,99.35,
+        dict(settings,initial_area=r['area_m2'],initial_flow=r['discharge'],skin_fraction=0.))
+    assert same['status']=='interval_complete' and same['bed_change_m3']==0.
+    fed=_core.channel_mobile_event(rows,.035,r['depth'],30.,99.35,dict(settings,initial_area=r['area_m2'],
+        initial_flow=r['discharge'],inlet_capacity_fraction=1.,inlet_stock_m3=.0002,inlet_recharge_m3s=.00001))
+    assert fed['sediment_in_m3']>0 and fed['final_inlet_stock_m3']>=0
+    assert fed['final_inlet_stock_m3']+fed['sediment_in_m3']==pytest.approx(.0002+30*.00001,abs=1e-12)
+
+
+def test_mobile_channel_starts_dry_and_accepts_observed_rising_inflow():
+    rows=[dict(station=10.*k,x=[-2.,0.,2.],bed=[2.,0.,2.],immobile_z=[2.,0.,2.],flow=0.) for k in range(5)]
+    ctl=dict(grain_m=.03,porosity=.3,skin_fraction=.5,sediment_in_m3s=0.,geometry_tolerance_m=.001)
+    dry=_core.channel_mobile_event(rows,.035,[0.]*5,40.,0.,ctl)
+    assert dry['status']=='interval_complete' and sum(dry['area_m2'])==0
+    for row in rows:row['flow']=.02
+    wet=_core.channel_mobile_event(rows,.035,dry['depth'],60.,0.,dict(ctl,inlet_stage_z=.3,initial_area=dry['area_m2'],initial_flow=dry['discharge']))
+    assert wet['status']=='interval_complete' and wet['area_m2'][0]>0 and abs(wet['residual_m3'])<1e-9
+
+
 def test_covered_streambed_charges_finite_pores_then_returns_only_stored_water():
     mesh=fixture(1);state=mesh.state();n=state['nodes']
     n[:,2]=110.+.025*n[:,0];n[:,3]=.8
@@ -458,6 +521,28 @@ def test_fractional_day_restart_preserves_cumulative_time_and_water():
     assert second['moment_seconds']==1800. and abs(second['residual'])<1e-6
     with pytest.raises(ValueError,match='fractional restart'):
         mesh.water(dict(w,start_seconds=900.,moment_seconds=1200.,duration_seconds=300.),cfg,[],max_step_seconds=300.)
+
+
+def test_overlapping_reach_samples_use_one_finite_native_inventory():
+    rows=[];ids=[];weights=[];rock=[];soil=[];area=[]
+    for k in range(8):
+        level=105.-.18*k
+        # The middle three samples share one physical bed control. Its area
+        # is deliberately smaller than their combined nominal strip area.
+        indices=[3*k,3*k+1,3*k+1,3*k+1,3*k+2]
+        rock.extend([level+1.8,level-.1,level+1.8]);soil.extend([.2,.1,.2]);area.extend([20.,12.,20.])
+        y=[rock[i]+soil[i] for i in indices]
+        rows.append(dict(station=10.*k,flow=4.,x=[-5.,-2.,0.,2.,5.],bed=y,immobile_z=[rock[i] for i in indices]))
+        ids.append([[i,i,i] for i in indices]);weights.append([[1.,0.,0.] for _ in indices])
+    params=dict(grain_m=.01,porosity=.4,skin_fraction=1.,sediment_in_m3s=0.,geometry_tolerance_m=.002,
+        terrain_vertices=ids,terrain_barycentric=weights,terrain_rock=rock,terrain_soil=soil,
+        terrain_immobile_soil=[0.]*len(soil),terrain_area=area)
+    r=_core.channel_mobile_event(rows,.035,[.5]*len(rows),90.,104.3,params)
+    assert r['status']=='interval_complete' and r['owned_terrain_area_m2']<r['nominal_strip_area_m2']
+    after=np.asarray(r['terrain_soil']);mass=float(np.dot(after-soil,area)*.6)
+    assert min(after)>=0 and r['sediment_out_m3']>0
+    assert abs(mass+r['sediment_out_m3']-r['sediment_in_m3'])<1e-8 and abs(r['residual_m3'])<1e-6
+    for row,bary in zip(r['bed'],ids):np.testing.assert_allclose(row,[rock[i[0]]+after[i[0]] for i in bary],atol=1e-10)
 
 
 @pytest.mark.parametrize('cells',[[0,0],[-1],[1000000]])

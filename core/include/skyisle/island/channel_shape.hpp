@@ -32,8 +32,31 @@ struct SourceShape:BudgetSection {
 std::vector<SourceShape> channel_shapes_from_source(const Group& source,
     const std::vector<int32_t>& cells,const std::vector<double>& flow,size_t days,
     const std::vector<double>& slopes,const Config& config,int iterations=128,int points=61);
-struct ShapeFlow:ChannelFlow {std::vector<double> stage_z,area_m2,top_width_m;};
+struct MobileShapeInput {
+    std::vector<std::vector<double>> immobile_z;
+    std::vector<double> initial_area,initial_flow;
+    double grain_m=0,porosity=0,skin_fraction=0,sediment_in_m3s=0,geometry_tolerance_m=0;
+    double inlet_capacity_fraction=0;
+    double inlet_stock_m3=std::numeric_limits<double>::infinity(),inlet_recharge_m3s=0;
+    double inlet_stage_z=std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> terrain_area,terrain_rock,terrain_soil,terrain_immobile_soil;
+    std::vector<std::vector<std::array<int,3>>> terrain_vertices;
+    std::vector<std::vector<std::array<double,3>>> terrain_barycentric;
+    std::vector<int> owner_offsets,owner_vertices;
+    std::vector<double> owner_area;
+};
+struct ShapeFlow:ChannelFlow {
+    std::vector<double> stage_z,area_m2,top_width_m;
+    std::vector<std::vector<double>> final_bed;
+    double sediment_in_m3=0,sediment_out_m3=0,bed_change_m3=0,sediment_residual_m3=0;
+    double final_inlet_stock_m3=0;
+    double max_single_update_m=0;
+    double unavailable_lateral_withdrawal_m3=0;
+    std::vector<double> final_terrain_soil;
+    double owned_terrain_area_m2=0,nominal_strip_area_m2=0;
+};
+std::vector<double> channel_critical_depths(const std::vector<ShapeSection>& sections);
 ShapeFlow channel_shape_flow(const std::vector<ShapeSection>& sections,double manning,
     const std::vector<double>& initial_depth,double max_seconds,double tolerance,
-    double outlet_stage=std::numeric_limits<double>::quiet_NaN());
+    double outlet_stage=std::numeric_limits<double>::quiet_NaN(),const MobileShapeInput* mobile=nullptr);
 }

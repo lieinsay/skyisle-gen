@@ -40,6 +40,7 @@ add_library(skyisle_core STATIC
     src/island/local_watershed.cpp
     src/island/local_passages.cpp
     src/island/local_runout.cpp
+    src/island/local_bedload.cpp
     src/island/local_water.cpp
   src/island/rivernet.cpp
   src/island/hydro.cpp

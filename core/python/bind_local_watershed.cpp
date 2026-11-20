@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <algorithm>
@@ -7,6 +8,7 @@
 #include "bind_util.hpp"
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/local_passages.hpp"
+#include "skyisle/island/local_bedload.hpp"
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
 namespace {
@@ -62,6 +64,21 @@ void bind_local_watershed(nb::module_& module) {
         .def("state",[](const LocalMesh&m){return state(m);})
         .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
+        .def("reach_ownership",[](const LocalMesh&m,const std::vector<std::array<double,2>>&centers,const std::vector<double>&stations,const std::vector<double>&x,double sampling){
+            LocalReachOwnership o;{nb::gil_scoped_release release;o=local_reach_ownership(m,centers,stations,x,sampling);}
+            nb::dict d;d["offsets"]=arr(o.offsets);d["vertices"]=arr(o.vertices);d["area_m2"]=arr(o.area);return d;
+        })
+        .def("mobile_bed_step",[](LocalMesh&m,nb::dict state,double seconds,double grain,double manning,double skin,double limit){
+            const auto stage=dv(state,"stage"),volume=dv(state,"volume"),flow=dv(state,"face_flow"),floor=dv(state,"immobile_soil_m");
+            LocalBedloadStep r;
+            {nb::gil_scoped_release release;r=local_bedload_step(m,stage,volume,flow,floor,seconds,grain,manning,skin,limit);}
+            nb::dict d;
+            d["seconds"]=r.seconds;d["moved_m3"]=r.moved_m3;d["export_m3"]=r.export_m3;
+            d["bed_loss_m3"]=r.bed_loss_m3;d["bed_gain_m3"]=r.bed_gain_m3;d["residual_m3"]=r.residual_m3;
+            d["max_bed_change_m"]=r.max_bed_change_m;d["max_relative_change"]=r.max_relative_change;
+            d["unjoined_water_m3s"]=r.unjoined_water_m3s;d["mobile_faces"]=r.mobile_faces;d["limited_sources"]=r.limited_sources;
+            d["node_change_m"]=arr(r.node_change_m);return d;
+        },nb::arg("state"),nb::arg("seconds"),nb::arg("grain_m"),nb::arg("manning_n"),nb::arg("skin_fraction"),nb::arg("relative_limit"))
         .def("routing",[](const LocalMesh&m){
             std::vector<double>ground;ground.reserve(m.nodes.size());for(const auto&v:m.nodes)ground.push_back(v.rock+v.soil);LocalRoute route;
             {nb::gil_scoped_release release;route=local_routes(m,ground);}nb::dict d;d["receiver"]=arr(route.receiver);d["order"]=arr(route.order);d["filled"]=arr(route.filled);d["length"]=arr(route.length);d["annual_water_m3"]=arr(route.water);return d;

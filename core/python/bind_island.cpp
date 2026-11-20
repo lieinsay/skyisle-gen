@@ -852,21 +852,70 @@ void bind_island(nb::module_& m) {
         out["rock_area_residual_m2"]=r.rock_area_residual_m2;
         out["ground_area_residual_m2"]=r.ground_area_residual_m2;out["max_slope_excess"]=r.max_slope_excess;return out;
     });
-    m.def("channel_shape_flow", [](nb::list rows,double n,const std::vector<double>& initial,
-            double seconds,double tolerance,double outlet) {
+    auto read_sections=[](nb::list rows){
         std::vector<ShapeSection> sections;
         for(auto item:rows) {
             const auto d=nb::cast<nb::dict>(item);ShapeSection s;
             s.station=dget(d,"station");s.flow=dget(d,"flow");
             s.x=nb::cast<std::vector<double>>(d["x"]);s.bed=nb::cast<std::vector<double>>(d["bed"]);sections.push_back(std::move(s));
         }
+        return sections;
+    };
+    m.def("channel_critical_depths",[read_sections](nb::list rows){
+        const auto sections=read_sections(rows);std::vector<double> depth;
+        {nb::gil_scoped_release release;depth=channel_critical_depths(sections);}
+        return depth;
+    });
+    m.def("channel_shape_flow", [read_sections](nb::list rows,double n,const std::vector<double>& initial,
+            double seconds,double tolerance,double outlet) {
+        const auto sections=read_sections(rows);
         ShapeFlow r;{nb::gil_scoped_release release;r=channel_shape_flow(sections,n,initial,seconds,tolerance,outlet);}
         nb::dict out;out["stage_z"]=r.stage_z;out["depth"]=r.depth;
         out["area_m2"]=r.area_m2;out["top_width_m"]=r.top_width_m;out["discharge"]=r.discharge;
         out["status"]=r.status;out["steps"]=r.steps;out["elapsed_seconds"]=r.elapsed_seconds;
         out["inflow_m3"]=r.inflow_m3;out["outflow_m3"]=r.outflow_m3;out["lateral_m3"]=r.lateral_m3;
         out["storage_change_m3"]=r.storage_change_m3;out["residual_m3"]=r.residual_m3;
-        out["max_stage_rate"]=r.max_stage_rate;return out;
+        out["max_stage_rate"]=r.max_stage_rate;out["unavailable_lateral_withdrawal_m3"]=r.unavailable_lateral_withdrawal_m3;return out;
+    });
+    m.def("channel_mobile_event",[read_sections](nb::list rows,double n,const std::vector<double>&initial,
+            double seconds,double outlet,nb::dict p){
+        const auto sections=read_sections(rows);MobileShapeInput mobile;
+        for(auto item:rows)mobile.immobile_z.push_back(nb::cast<std::vector<double>>(nb::cast<nb::dict>(item)["immobile_z"]));
+        mobile.grain_m=dget(p,"grain_m");mobile.porosity=dget(p,"porosity");mobile.skin_fraction=dget(p,"skin_fraction");
+        mobile.sediment_in_m3s=dget(p,"sediment_in_m3s");mobile.geometry_tolerance_m=dget(p,"geometry_tolerance_m");
+        if(p.contains("inlet_capacity_fraction"))mobile.inlet_capacity_fraction=dget(p,"inlet_capacity_fraction");
+        if(p.contains("inlet_stock_m3"))mobile.inlet_stock_m3=dget(p,"inlet_stock_m3");
+        if(p.contains("inlet_recharge_m3s"))mobile.inlet_recharge_m3s=dget(p,"inlet_recharge_m3s");
+        if(p.contains("inlet_stage_z"))mobile.inlet_stage_z=dget(p,"inlet_stage_z");
+        if(p.contains("initial_area"))mobile.initial_area=nb::cast<std::vector<double>>(p["initial_area"]);
+        if(p.contains("initial_flow"))mobile.initial_flow=nb::cast<std::vector<double>>(p["initial_flow"]);
+        if(p.contains("terrain_area")){
+            mobile.terrain_area=nb::cast<std::vector<double>>(p["terrain_area"]);
+            mobile.terrain_rock=nb::cast<std::vector<double>>(p["terrain_rock"]);
+            mobile.terrain_soil=nb::cast<std::vector<double>>(p["terrain_soil"]);
+            mobile.terrain_immobile_soil=nb::cast<std::vector<double>>(p["terrain_immobile_soil"]);
+            mobile.terrain_vertices=nb::cast<std::vector<std::vector<std::array<int,3>>>>(p["terrain_vertices"]);
+            mobile.terrain_barycentric=nb::cast<std::vector<std::vector<std::array<double,3>>>>(p["terrain_barycentric"]);
+            if(p.contains("owner_offsets")){
+                mobile.owner_offsets=nb::cast<std::vector<int>>(p["owner_offsets"]);mobile.owner_vertices=nb::cast<std::vector<int>>(p["owner_vertices"]);
+                mobile.owner_area=nb::cast<std::vector<double>>(p["owner_area"]);
+            }
+        }
+        ShapeFlow r;
+        {nb::gil_scoped_release release;r=channel_shape_flow(sections,n,initial,seconds,1.e-5,outlet,&mobile);}
+        nb::dict out;out["status"]=r.status;out["elapsed_seconds"]=r.elapsed_seconds;out["steps"]=r.steps;
+        out["stage_z"]=r.stage_z;out["depth"]=r.depth;out["area_m2"]=r.area_m2;out["top_width_m"]=r.top_width_m;out["discharge"]=r.discharge;
+        out["inflow_m3"]=r.inflow_m3;out["outflow_m3"]=r.outflow_m3;out["lateral_m3"]=r.lateral_m3;
+        out["storage_change_m3"]=r.storage_change_m3;out["residual_m3"]=r.residual_m3;
+        out["sediment_in_m3"]=r.sediment_in_m3;out["sediment_out_m3"]=r.sediment_out_m3;
+        if(std::isfinite(mobile.inlet_stock_m3))out["final_inlet_stock_m3"]=r.final_inlet_stock_m3;
+        out["bed_change_m3"]=r.bed_change_m3;out["sediment_residual_m3"]=r.sediment_residual_m3;
+        out["bed"]=r.final_bed;out["max_single_update_m"]=r.max_single_update_m;
+        out["unavailable_lateral_withdrawal_m3"]=r.unavailable_lateral_withdrawal_m3;
+        if(!r.final_terrain_soil.empty()){
+            out["terrain_soil"]=r.final_terrain_soil;out["owned_terrain_area_m2"]=r.owned_terrain_area_m2;out["nominal_strip_area_m2"]=r.nominal_strip_area_m2;
+        }
+        return out;
     });
     m.def("watershed_season", [](nb::dict fields,nb::list source_basins,nb::dict weather,
             nb::handle config,const std::vector<int32_t>& stations,const std::vector<double>& seep,double initial) {
