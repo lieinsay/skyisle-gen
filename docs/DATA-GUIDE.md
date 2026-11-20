@@ -186,6 +186,8 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 **成形期与回放的联系。** `forming_daily_factors` 根据原始雨温、海拔、岩性快慢库算逐日供水，不逐年重归一。`local.passage_side_m` 显式开启地貌试验时，需提供日历秒数与实算的流量分组及频率。已达到源溪涧汇水尺度的上游支流进入石灰岩接触带时，或几何围合的洼底能连到更低的出水口时，才登记候选。每条通路接受的水在原生下游节点返还，超过通量的水继续在地表参与侵蚀。完全落水处沿用有限沉积与旁路，仍有成槽流量的地点让粗床沙沿地表走。每次床面更新后重算去向。回放采用末态输出的物理位置和长度。`1.21 m` 和 `6.05 m` 为斯洛文尼亚两处管段反演所得的对照尺寸，原研究取曼宁糙率 0.035，三者只作为试验输入。[Gabrovšek 等，野外地下水位与通路反演](https://userpage.fu-berlin.de/geodyn/publications/pdf/Gabrovsek-etal2018_JHydrol.pdf)
 
+**坡体滑程试验。** `local.slope_runout=1` 使用原生地形的物理采样间距评估坡脚、连续上坡的坡高和 Culmann 失稳条件。随机触发取决于世界种子、岛群编号 `local.source_group`、岛号和原格的累计失稳暴露。滑面上方实际存在的岩土才能被移走。干摩擦情景按沿程重力落差与材料摩擦约束滑程，受物源面积、可达地形和能量上界限制沉积空间；临空外排单列。复发时间沿用源先验。`local.record_runout` 可保存年、坡脚、落点、滑程、物源面积、岩石、原有松散料、沉积和出岛体积。固体体积不含孔隙。真实发生时刻及岩崩流动性没有在这些岛上标定。分档数值网格可在少数源四边形使用 32 或 64 等分，100 m 源格相应为 3.125 和 1.5625 m，初态仍是同一片线性地形。[HyLands 的失稳与地貌试验](https://gmd.copernicus.org/articles/13/3863/2020/)
+
 `generated_runoff_m3`是已接受步内、扣除实际湿面积后的陆面响应输入，`direct_precip_m3`是实际湿面直接降水，二者之和与`input`核对；`max_source_balance_error_m3`记录已接受步的生成与交接差。它们不是整个气候水循环的降水总量，源雪/快慢库及基质渗漏边界的适用限制仍保留。`surface_controls`为`all_included`或`wet_front`，仅表示数值控制体选择，两者共用同一固定来源方程；`resolve_surface`默认true，false用于核对。
 
 水文模型为`pl-fv-dwe-v5-geometry-anchored-catchment-input`；水力几何契约另为`connected-pl-sublevel-storage-v1`。V5不改源R/S、三角面或材料，不允许旧V4库存检查点静默迁入。具体成因、回归和仍未验收项见[局部守恒计划](PLAN-LOCAL-CONSERVATIVE.md)。

@@ -1,5 +1,7 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/local_passages.hpp"
+#include "skyisle/island/local_runout.hpp"
+#include <memory>
 #include "skyisle/island/channel_shape.hpp"
 #include <algorithm>
 #include <cmath>
@@ -16,7 +18,7 @@ int64_t grid_key(int r,int c) {return int64_t((uint64_t(uint32_t(r))<<32)|uint32
 double cross(double ax,double az,double bx,double bz){return ax*bz-az*bx;}
 }
 LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement,const std::vector<uint8_t>&quad_levels) {
-    if(refinement<1 || refinement>16 || g.H!=pilot.H || g.W!=pilot.W || g.strat_top.size()!=g.height.size()
+    if(refinement<1 || refinement>64 || g.H!=pilot.H || g.W!=pilot.W || g.strat_top.size()!=g.height.size()
        || g.skel_top.size()!=g.height.size() || g.runoff.size()!=g.height.size())
         throw std::invalid_argument("local mesh: incomplete initial source or invalid refinement");
     LocalMesh m;m.island=island;m.refinement=refinement;m.source_res=g.res_km*1000;
@@ -274,6 +276,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     const bool karst=c.get("surface.karst",0)!=0,finite=c.has("local.passage_side_m");
     if(finite && !karst)throw std::invalid_argument("local evolution: finite passage scenario requires karst routing");
     Rng rng=entity_rng(seed,ISLAND_STREAM,"local-conservative-surface:"+std::to_string(m.island));
+    std::unique_ptr<LocalRunout> slope_events;
+    if(c.get("local.slope_runout",0)!=0)slope_events=std::make_unique<LocalRunout>(m,c,seed);
     double time=0,dt=std::min(nominal,end);
     while(time<end-1e-8) {
         dt=std::min(dt,end-time);
@@ -455,7 +459,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         // avoiding more failures merely because the numerical mesh is finer.
         const double recurrence=c.get("surface.slide_return_yr"),angle=c.get("surface.slide_friction_deg")*PI/180;
         const double C4=4*c.get("surface.slide_cohesion_kpa")*1000/(rho*9.81);
-        if(recurrence>0)for(const auto&e:m.edges) {
+        if(slope_events)slope_events->advance(m,time,dt,led);
+        else if(recurrence>0)for(const auto&e:m.edges) {
             int hi=e.a,lo=e.b;if(m.nodes[hi].rock+m.nodes[hi].soil<m.nodes[lo].rock+m.nodes[lo].soil)std::swap(hi,lo);
             auto&a=m.nodes[hi];auto&b=m.nodes[lo];if(a.boundary || b.boundary)continue;
             const double height=(a.rock+a.soil)-(b.rock+b.soil),beta=std::atan(height/e.length);
@@ -493,6 +498,11 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     for(const auto&v:m.nodes){led.rock1+=v.rock*v.area;led.soil1+=v.soil*v.area*solid;}
     for(const auto&t:m.triangles){for(int k:{t.a,t.b,t.c}){geometric_rock+=m.nodes[k].rock*t.area/3;geometric_soil+=m.nodes[k].soil*solid*t.area/3;}}
     led.geometry_rock_error=geometric_rock-led.rock1;led.geometry_soil_error=geometric_soil-led.soil1;
+    if(slope_events){
+        led.max_slide_mass_error_m3=slope_events->max_mass_error_m3;led.max_slide_travel_m=slope_events->max_travel_m;
+        led.deposited_slides=slope_events->deposited_events;led.exported_slides=slope_events->exported_events;
+        led.slide_events=std::move(slope_events->events);
+    }
     led.residual=led.fluvial+led.weather+led.failed-led.bed_out-led.fines_out-led.dissolved-(led.soil1-led.soil0);
     return led;
 }

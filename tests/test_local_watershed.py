@@ -66,6 +66,16 @@ def test_mixed_quad_levels_reject_invalid_geometry_hints(levels):
     with pytest.raises(ValueError):fixture(16,levels=levels)
 
 
+def test_64_way_quad_preserves_the_native_area_and_elevations():
+    levels = np.ones((6,6), dtype=np.uint8)
+    levels[2,3] = 64
+    base = fixture(1).state()['nodes']
+    mesh = fixture(64, levels=levels).state()
+    nodes = mesh['nodes']
+    assert np.sum(nodes[:,6]) == pytest.approx(np.sum(base[:,6]),abs=1e-7)
+    assert np.dot(nodes[:,6],nodes[:,2]+nodes[:,3]) == pytest.approx(np.dot(base[:,6],base[:,2]+base[:,3]),abs=1e-6)
+
+
 def test_terrain_routing_inspection_is_read_only_and_ordered():
     mesh=fixture(2);before=mesh.state();route=mesh.routing();after=mesh.state();receiver=np.asarray(route['receiver']);filled=np.asarray(route['filled'])
     assert np.array_equal(before['nodes'],after['nodes']) and np.array_equal(before['triangles'],after['triangles'])
@@ -394,6 +404,23 @@ def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_m
     for p in result['finite_pipes']:
         assert p['intake_m3'] == pytest.approx(p['return_m3']+p['final_m3'],abs=1e-6)
     assert abs(result['residual']) < 1e-6 and result['max_surface_balance_error'] < 1e-6
+
+
+def test_rock_slope_runout_transfers_actual_scar_material_beyond_a_fine_face():
+    rr,cc=np.indices((7,7))
+    height=100.+np.where(cc>=4,280.,np.where(cc==3,70.,0.))+.05*(rr-3)**2
+    mesh=fixture(4,height)
+    state=mesh.state();state['nodes'][:,3]=0.;state['nodes'][:,5]=0.;mesh=_core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:
+        c=tomllib.load(stream)['island']
+    c['surface'].update(karst=False,window_yr=100.,dt_yr=25.,slide_return_yr=5.,
+                        k_ref=0.,creep_d_m2_yr=0.,soil_p0_m_yr=0.,lime_c_kg_m3=0.)
+    flat=flat_config(c);flat['num'].update({'local.slope_runout':1.,'local.source_group':42.,'local.record_runout':1.})
+    r=mesh.evolve(_core.make_config(flat),42)
+    assert r['bank_events']>0 and r['max_slide_travel_m']>25.
+    assert abs(r['residual'])<1e-4 and r['max_slide_mass_error_m3']<1e-5
+    e=r['slide_events']
+    np.testing.assert_allclose(e[:,7]+e[:,8],e[:,9]+e[:,10],rtol=1e-10,atol=1e-5)
 
 
 @pytest.mark.parametrize('cells',[[0,0],[-1],[1000000]])

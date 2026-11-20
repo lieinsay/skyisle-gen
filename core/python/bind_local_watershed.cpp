@@ -108,6 +108,13 @@ void bind_local_watershed(nb::module_& module) {
             if(c.has("local.passage_side_m")){
                 LEDGER_FIELD(max_forming_water_error_m3yr);LEDGER_FIELD(last_passage_contacts);LEDGER_FIELD(last_passage_depressions);
             }
+            if(c.get("local.slope_runout",0)!=0){
+                LEDGER_FIELD(max_slide_mass_error_m3);LEDGER_FIELD(max_slide_travel_m);
+                LEDGER_FIELD(deposited_slides);LEDGER_FIELD(exported_slides);
+                std::vector<double> rows;
+                for(const auto&e:l.slide_events)rows.insert(rows.end(),{e.year,e.toe_x,e.toe_z,e.deposit_x,e.deposit_z,e.distance_m,e.scar_m2,e.rock_m3,e.loose_solid_m3,e.deposit_m3,e.export_m3});
+                d["slide_events"]=to_np(std::move(rows),{l.slide_events.size(),11});
+            }
 #undef LEDGER_FIELD
             return d;
         },nb::arg("config"),nb::arg("seed"),nb::arg("callback").none()=nb::none())
@@ -210,6 +217,7 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_water_return_control_id",[]{return std::string("mapped-return-closure-v1");});
     module.def("local_finite_pipe_model_id",[]{return std::string("bounded-sloping-passage-v1");});
     module.def("local_fixed_runoff_model_id",[]{return std::string(LOCAL_RUNOFF_SOURCE_MODEL_ID);});
+    module.def("local_slope_runout_model_id",[]{return std::string("source-support-frictional-runout-v1");});
     module.def("local_water_region_audit_model_id",[]{return std::string(LOCAL_WATER_REGION_AUDIT_MODEL_ID);});
     module.def("local_water_exact_cache_model_id",[]{return std::string("same-evaluation-pure-query-cache-v1");});
     module.def("local_water_dry_block_cache_model_id",[]{return std::string("bit-preserving-dry-composite-blocks-v1");});
