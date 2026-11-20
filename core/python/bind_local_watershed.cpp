@@ -240,7 +240,7 @@ void bind_local_watershed(nb::module_& module) {
                     row["inlet_to_cell_floor_m"]=p.inlet_to_cell_floor_m;row["spring_to_cell_floor_m"]=p.spring_to_cell_floor_m;
                     row["covered"]=p.covered;row["recharge_area_m2"]=p.recharge_area_m2;row["mean_cover_m"]=p.mean_cover_m;
                     row["residence_s"]=p.residence_s;
-                    if(p.covered){row["covered_cells"]=p.covered_cells;row["final_patch_m3"]=p.final_patch_m3;row["moment_patch_m3"]=p.moment_patch_m3;}
+                    if(p.covered){row["covered_cells"]=p.covered_cells;row["patch_capacity_m3"]=p.patch_capacity_m3;row["final_patch_m3"]=p.final_patch_m3;row["moment_patch_m3"]=p.moment_patch_m3;}
                     records.append(row);
                 }
                 d["finite_pipes"]=records;

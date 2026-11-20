@@ -509,6 +509,13 @@ def test_covered_streambed_charges_finite_pores_then_returns_only_stored_water()
     assert np.sum(result['volumes'][-1])+store['final_m3']==pytest.approx(result['final'],abs=1e-6)
     assert abs(result['residual'])<1e-6 and abs(result['region_audit']['residual'])<1e-6
     assert store['intake_m3']==pytest.approx(result['region_audit']['ground_out'],abs=1e-6)
+    capacity=store['patch_capacity_m3'];assert sum(capacity)==pytest.approx(store['capacity_m3'],rel=5e-15)
+    full=dict(spec,initial_m3=sum(capacity),initial_patch_m3=capacity)
+    saturated=mesh.water(dict(w,finite_pipes=[full],start_day=2,duration_seconds=10.,initial_volumes=result['moment_volume'],moment_day=2,moment_seconds=10.),cfg,[],max_step_seconds=10.)
+    assert saturated['finite_pipes'][0]['initial_m3']==pytest.approx(sum(capacity),rel=5e-15)
+    excess=capacity.copy();excess[0]=np.nextafter(excess[0],np.inf)
+    with pytest.raises(ValueError,match='invalid patch inventory'):
+        mesh.water(dict(w,finite_pipes=[dict(full,initial_patch_m3=excess)],start_day=2,duration_seconds=10.,initial_volumes=result['moment_volume']),cfg,[],max_step_seconds=10.)
 
 
 def test_fractional_day_restart_preserves_cumulative_time_and_water():

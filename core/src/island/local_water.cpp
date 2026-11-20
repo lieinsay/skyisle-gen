@@ -604,7 +604,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 }
                 double stock_space=0;for(const auto&patch:store.patches){p.recharge_area_m2+=patch.area;stock_space+=patch.soil_m3;}
                 if(!(stock_space>0 && p.recharge_area_m2>0))throw std::invalid_argument("local water: covered reach has no sediment inventory");
-                p.covered=true;p.mean_cover_m=stock_space/p.recharge_area_m2;p.capacity_m3=store.yield*stock_space;
+                p.covered=true;p.mean_cover_m=stock_space/p.recharge_area_m2;p.capacity_m3=0.;
                 if((!spec.initial_patch_m3.empty() && spec.initial_patch_m3.size()!=store.patches.size()) ||
                    (p.initial_m3>0 && spec.initial_patch_m3.empty()))
                     throw std::invalid_argument("local water: covered restart needs the individual sediment pore inventories");
@@ -612,17 +612,20 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                     auto&part=store.patches[pi];const double thickness=part.soil_m3/part.area;
                     const auto&site=m.cells[part.cell];const auto&outlet=m.cells[s];
                     part.base_z=bottom[part.cell]-thickness;part.capacity=store.yield*part.soil_m3;
+                    p.capacity_m3+=part.capacity;p.patch_capacity_m3.push_back(part.capacity);
                     part.tau=store.yield*thickness/store.flux_m_s+std::hypot(site.x-outlet.x,site.z-outlet.z)/spec.ground_speed_m_s;
                     if(!(part.tau>0))throw std::invalid_argument("local water: empty or zero-length covered store");
                     part.stock=spec.initial_patch_m3.empty()?0.:spec.initial_patch_m3[pi];
                     if(!(part.stock>=0 && part.stock<=part.capacity))throw std::invalid_argument("local water: invalid patch inventory");
                     store.stock+=part.stock;p.residence_s+=part.tau*part.area/p.recharge_area_m2;p.covered_cells.push_back(part.cell);
                 }
-                if(!std::isfinite(p.residence_s) || p.initial_m3>p.capacity_m3 || (w.initial_volumes.empty() && p.initial_m3!=0))
+                if(!std::isfinite(p.residence_s) || !(p.initial_m3>=0 && std::isfinite(p.initial_m3)) || (w.initial_volumes.empty() && p.initial_m3!=0))
                     throw std::invalid_argument("local water: invalid covered groundwater stock");
                 if(std::fabs(store.stock-p.initial_m3)>std::max(1e-7,p.initial_m3*1e-10))
                     throw std::invalid_argument("local water: covered patch stocks differ from supplied total");
-                store.record=p;covered.push_back(std::move(store));
+                // Capacity and filled stock use the same positive patch sums,
+                // including at saturation. Each physical patch was validated.
+                p.initial_m3=store.stock;store.record=p;covered.push_back(std::move(store));
                 continue;
             }
             const double excess=p.initial_m3-p.capacity_m3;

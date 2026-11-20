@@ -100,7 +100,7 @@ struct LocalPipeRecord {
     bool covered=false;
     double recharge_area_m2=0,mean_cover_m=0,residence_s=0;
     std::vector<int> covered_cells;
-    std::vector<double> final_patch_m3,moment_patch_m3;
+    std::vector<double> patch_capacity_m3,final_patch_m3,moment_patch_m3;
 };
 struct LocalWaterForcing {
     std::vector<double> rain_mm,temp_c,reference_temp_c;
