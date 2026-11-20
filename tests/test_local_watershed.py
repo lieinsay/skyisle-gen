@@ -58,6 +58,22 @@ def test_reach_ownership_covers_real_area_once_at_different_station_spacings():
         assert integral.sum()==pytest.approx(200.*40.,rel=.006)
 
 
+def test_coarser_water_preserves_source_bed_registered_cells_and_separate_pockets():
+    original=fixture(4,levels=np.full((6,6),4,np.uint8));s=original.state();xy=s['nodes'][:,:2]
+    protected=int(s['cell_metrics'][0,3]);portal=int(np.argmin(np.linalg.norm(xy-[175.,175.],axis=1)))
+    m=original.coarsen_water(100.,[protected],[portal]);v=m.state()
+    assert len(v['cell_metrics'])<len(s['cell_metrics'])
+    assert np.array_equal(s['nodes'],v['nodes']) and np.array_equal(s['triangles'][:,:3],v['triangles'][:,:3])
+    np.testing.assert_allclose(s['cell_metrics'][:,2].sum(),v['cell_metrics'][:,2].sum())
+    assert sum(v['cell_metrics'][:,3]==protected)==sum(s['cell_metrics'][:,3]==protected)
+    np.testing.assert_array_equal(original.geometry([105.]*len(s['cell_metrics'])),m.geometry([105.]*len(v['cell_metrics'])))
+    s['nodes'][:,2]=110.;s['nodes'][:,3]=0.
+    for pt in ([263.,263.],[337.,337.]):s['nodes'][np.argmin(np.linalg.norm(xy-pt,axis=1)),2]=95.
+    native=_core.local_mesh_restore(s);joined=native.coarsen_water(100.,[],[]).state();tri=joined['triangles'];bed=joined['nodes'][:,2]
+    left,right=np.flatnonzero(bed==95.)
+    assert not set(tri[np.any(tri[:,:3]==left,axis=1),3])&set(tri[np.any(tri[:,:3]==right,axis=1),3])
+
+
 def test_mixed_quad_levels_preserve_source_surface_stock_and_shared_edges():
     levels=np.ones((6,6),dtype=np.uint8);levels[1,1]=16;levels[1,2]=2;levels[2,1]=4;levels[3,1]=8
     r,c=np.indices((7,7));height=100.+3*c-2*r+8*np.sin(.7*r)*np.cos(.9*c)
@@ -278,7 +294,9 @@ def test_region_ledger_is_passive_and_complements_close_the_whole_surface_budget
     base=m.water(w,cfg,[0],initial_depth=.01,max_step_seconds=21600.)
     first=np.flatnonzero(s['cell_metrics'][:,0]<350);second=np.flatnonzero(s['cell_metrics'][:,0]>=350);audits=[]
     for cells in (first,second,np.arange(nc)):
-        r=m.water(dict(w,audit_cells=cells.tolist()),cfg,[0],initial_depth=.01,max_step_seconds=21600.);audit=r['region_audit'];audits.append(audit)
+        r=m.water(dict(w,audit_cells=cells.tolist(),audit_daily=True),cfg,[0],initial_depth=.01,max_step_seconds=21600.);audit=r['region_audit'];audits.append(audit)
+        keys=('final','input','evap','seep','surface_in','surface_out','ground_in','ground_out')
+        assert audit['daily_cumulative']==[[audit[k] for k in keys]]
         for key in ('stages','stages_low','volumes','total_storage','mean_transfer_m3s','mean_ground_transfer_m3s','input_m3','evap_m3','seep_m3'):assert np.array_equal(r[key],base[key]),key
         for key in ('initial','final','input','evap','seep','outlet','substeps','retries','iterations'):assert r[key]==base[key],key
         assert audit['model_id']==_core.local_water_region_audit_model_id()

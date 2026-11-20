@@ -63,6 +63,7 @@ void bind_local_watershed(nb::module_& module) {
     nb::class_<LocalMesh>(module,"LocalWatershed")
         .def("state",[](const LocalMesh&m){return state(m);})
         .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
+        .def("coarsen_water",[](const LocalMesh&m,double span,const std::vector<int>&preserve,const std::vector<int>&portals){nb::gil_scoped_release release;return local_coarsen_water(m,span,preserve,portals);},nb::arg("span_m"),nb::arg("preserved_source_quads"),nb::arg("portal_nodes"))
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
         .def("reach_ownership",[](const LocalMesh&m,const std::vector<std::array<double,2>>&centers,const std::vector<double>&stations,const std::vector<double>&x,double sampling){
             LocalReachOwnership o;{nb::gil_scoped_release release;o=local_reach_ownership(m,centers,stations,x,sampling);}
@@ -176,6 +177,7 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("duration_seconds"))w.duration_seconds=num(weather,"duration_seconds");
             if(weather.contains("resolve_surface"))w.resolve_surface=nb::cast<bool>(weather["resolve_surface"]);
             if(weather.contains("audit_cells"))w.audit_cells=nb::cast<std::vector<int>>(weather["audit_cells"]);
+            if(weather.contains("audit_daily"))w.audit_daily=nb::cast<bool>(weather["audit_daily"]);
             if(weather.contains("closed_return_cells"))w.closed_return_cells=nb::cast<std::vector<int>>(weather["closed_return_cells"]);
             if(weather.contains("source_passages"))w.source_passages=nb::cast<bool>(weather["source_passages"]);
             if(weather.contains("finite_pipes")){
@@ -218,6 +220,7 @@ void bind_local_watershed(nb::module_& module) {
 #define REGION_FIELD(x) region[#x]=r.region_audit.x
                 REGION_FIELD(initial);REGION_FIELD(final);REGION_FIELD(input);REGION_FIELD(evap);REGION_FIELD(seep);REGION_FIELD(surface_in);REGION_FIELD(surface_out);REGION_FIELD(ground_in);REGION_FIELD(ground_out);REGION_FIELD(residual);REGION_FIELD(max_step_residual);
 #undef REGION_FIELD
+                if(w.audit_daily)region["daily_cumulative"]=r.region_audit.daily_cumulative;
                 d["region_audit"]=region;
             }
             d["complete_forcing_interval"]=w.duration_seconds<=0 || w.start_day*w.day_seconds+w.start_seconds+w.duration_seconds>=w.rain_mm.size()*w.day_seconds-1e-6;

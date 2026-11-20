@@ -1117,6 +1117,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             if(int(day)==w.moment_day && result.moment_day<0 && std::fabs(elapsed-w.moment_seconds)<1e-6)capture_moment(int(day));
             if(day_frame && day>=size_t(std::max(0,w.evaluation_start_day)) && !midday_saved && std::fabs(elapsed-w.day_seconds*.5)<1e-6){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}emit_frame(int(day),high,ids,step,low,elapsed);midday_saved=true;}
         }
+        if(w.audit_daily && !audit.cells.empty())audit.daily_cumulative.push_back({audit.final,audit.input,audit.evap,audit.seep,audit.surface_in,audit.surface_out,audit.ground_in,audit.ground_out});
         const double stock=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock(),day_out=day_surface_out+day_ground_out+day_direct_out;
         result.total_storage.push_back(stock);result.exit_m3.push_back(day_out);result.input_m3.push_back(day_input);result.evap_m3.push_back(day_evap);result.seep_m3.push_back(day_seep);result.ground_external_m3.push_back(day_ground_out);result.direct_runoff_outlet_m3.push_back(day_direct_out);
         result.input+=day_input;result.evap+=day_evap;result.seep+=day_seep;result.outlet+=day_out;result.outlet_faces.emplace_back();result.outlet_volumes.emplace_back();for(const auto&entry:face_out){result.outlet_faces.back().push_back(entry.first);result.outlet_volumes.back().push_back(entry.second);}

@@ -38,6 +38,8 @@ struct LocalMesh {
 LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement,
     const std::vector<uint8_t>& quad_levels={});
 LocalMesh local_hydraulic_mesh(const LocalMesh& terrain,const std::vector<int>& portal_nodes={});
+LocalMesh local_coarsen_water(const LocalMesh& hydraulic,double span_m,const std::vector<int>& preserved_quads,
+                             const std::vector<int>& portal_nodes);
 struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
@@ -124,6 +126,7 @@ struct LocalWaterForcing {
     std::vector<double> seep_m_day;
     // Passive physical-surface control region. It never changes the solve.
     std::vector<int> audit_cells;
+    bool audit_daily=false;
     // Diagnostic interception of a complete mapped fast path. Its existing
     // rainfall / hillslope inlets stay fixed while the surface is released.
     std::vector<int> closed_return_cells;
@@ -132,6 +135,7 @@ struct LocalWaterForcing {
 };
 struct LocalWaterRegionLedger {
     std::vector<int> cells;
+    std::vector<std::array<double,8>> daily_cumulative;
     double initial=0,final=0,input=0,evap=0,seep=0;
     double surface_in=0,surface_out=0,ground_in=0,ground_out=0;
     double residual=0,max_step_residual=0;
