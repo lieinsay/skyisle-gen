@@ -296,6 +296,106 @@ def test_closing_a_mapped_return_keeps_its_weather_sources_and_frees_its_surface
         mesh.water(dict(weather, closed_return_cells=[-1]), cfg, [], max_step_seconds=.25)
 
 
+def test_bounded_passage_stores_water_separately_and_returns_it_to_the_surface():
+    mesh = fixture(1)
+    state = mesh.state()
+    nodes = state['nodes']
+    nodes[:, 2] = 100. + .02 * nodes[:, 0]
+    nodes[:, 3] = 0.
+    limestone = (nodes[:, 0] >= 250) & (nodes[:, 0] <= 550)
+    nodes[:, 4] = nodes[:, 2] + np.where(limestone, 5., 15.)
+    state['strat'].update(t_sed=1000., bed_lime=10., bed_marl=10.)
+    mesh = _core.local_mesh_restore(state)
+    weather = dict(forcing(2), moment_day=1, moment_seconds=86400.)
+    cfg = water_config()
+    ideal = mesh.water(dict(weather, duration_seconds=1., moment_day=0, moment_seconds=1.),
+                       cfg, [], max_step_seconds=1.)
+    returns = np.asarray(ideal['conduit_return'])
+    bottom = mesh.dry_levels()
+    candidates = np.flatnonzero((returns >= 0) & (bottom > bottom[np.maximum(0, returns)]))
+    inlet = int(candidates[np.argmax(bottom[candidates]-bottom[returns[candidates]])])
+    spring = int(returns[inlet])
+    spec = dict(inlet=inlet, spring=spring, side_m=1., manning_n=.035)
+    result = mesh.water(dict(weather, finite_pipes=[spec], audit_cells=[inlet]),
+                        cfg, [0, 1], max_step_seconds=3600.)
+    pipe, = result['finite_pipes']
+    assert result['initial'] == pipe['initial_m3'] == 0
+    assert pipe['return_m3'] > 0 and 0 < pipe['final_m3'] <= pipe['capacity_m3']+1e-8
+    assert pipe['intake_m3'] == pytest.approx(pipe['return_m3']+pipe['final_m3'],abs=1e-6)
+    assert pipe['intake_m3'] == pytest.approx(result['region_audit']['ground_out']-result['region_audit']['ground_in'],abs=1e-6)
+    assert abs(result['region_audit']['residual']) < 1e-6 and abs(result['residual']) < 1e-6
+    assert pipe['moment_m3'] == pipe['day_end_m3'][-1] == pipe['final_m3']
+    for volumes, total, buried in zip(result['volumes'], result['total_storage'], pipe['day_end_m3']):
+        assert len(volumes) == len(bottom)
+        assert sum(volumes) + buried == pytest.approx(total,abs=1e-6)
+    continuation = dict(weather, start_day=1, initial_volumes=np.array(result['volumes'][0]),
+                        finite_pipes=[dict(spec,initial_m3=pipe['day_end_m3'][0])])
+    resumed = mesh.water(continuation,cfg,[1],max_step_seconds=3600.)
+    assert resumed['initial'] == pytest.approx(result['total_storage'][0],abs=1e-6)
+    assert abs(resumed['residual']) < 1e-6
+
+
+def test_forming_floods_overtop_a_finite_contact_and_conserve_source_water():
+    mesh = fixture(2)
+    state = mesh.state()
+    nodes = state['nodes']
+    nodes[:, 2] = 100. + .04*nodes[:, 0] + .01*abs(nodes[:, 1]-350.)
+    nodes[:, 3] = 0.
+    band = (nodes[:, 0] >= 250) & (nodes[:, 0] <= 450)
+    nodes[:, 4] = nodes[:, 2] + np.where(band, 5., 15.)
+    state['strat'].update(t_sed=1000., bed_lime=10., bed_marl=10.)
+    mesh = _core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:
+        c = tomllib.load(stream)['island']
+    flat = flat_config(c)
+    flat['num'].update({'hydro.stream_min_km2':0.,'local.passage_side_m':.15,
+                        'local.passage_manning_n':.035,'local.seconds_per_year':336*86400.})
+    flat['vec'].update({'local.forming_flow_factors':[.1,6.],'local.forming_flow_weights':[.8,.2]})
+    result = mesh.passage_routing(_core.make_config(flat))
+    assert result['contacts'] > 0 and result['max_budget_difference_m3yr'] < 1e-7
+    assert result['input_m3yr'] == pytest.approx(result['exit_m3yr'],abs=1e-7)
+    assert np.any(result['captured_m3yr']>0)
+    flat['num']['local.passage_side_m'] = 0.
+    bypass = mesh.passage_routing(_core.make_config(flat))
+    assert not np.any(bypass['captured_m3yr'])
+    assert result['input_m3yr'] == bypass['input_m3yr']
+    # Identical mean input in a single regime need not deliver the same
+    # surface-forming power when a finite passage spills during rare floods.
+    flat['num']['local.passage_side_m'] = .15
+    flat['vec'].update({'local.forming_flow_factors':[1.28],'local.forming_flow_weights':[1.]})
+    mean = mesh.passage_routing(_core.make_config(flat))
+    assert np.max(np.abs(result['area_power']-mean['area_power'])) > .01
+
+
+def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_map():
+    solid = fixture(2)
+    state = solid.state()
+    n = state['nodes']
+    n[:,2] = 200. + .05*n[:,0] + .01*abs(n[:,1]-350.)
+    n[:,3] = 0.
+    n[:,4] = n[:,2] + np.where((n[:,0]>=250.)&(n[:,0]<=450.),5.,15.)
+    state['strat'].update(t_sed=1000.,bed_lime=10.,bed_marl=10.)
+    solid = _core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:
+        c=tomllib.load(stream)['island']
+    flat=flat_config(c)
+    flat['num'].update({'local.passage_side_m':.5,'local.passage_manning_n':.035,
+                        'local.seconds_per_year':336*86400.,'hydro.stream_min_km2':0.})
+    flat['vec'].update({'local.forming_flow_factors':[1.],'local.forming_flow_weights':[1.]})
+    cfg=_core.make_config(flat);r=solid.passage_routing(cfg)
+    ins=np.flatnonzero(r['destination']>=0)
+    specs=[dict(inlet_node=int(k),spring_node=int(r['destination'][k]),mapped_length_m=float(r['length_m'][k]),
+                side_m=.5,manning_n=.035) for k in ins]
+    assert len(specs)>1
+    water=solid.hydraulic_mesh(np.unique(np.r_[ins,r['destination'][ins]]).tolist())
+    result=water.water(dict(forcing(1),source_passages=True,finite_pipes=specs),cfg,[0],max_step_seconds=3600.)
+    assert np.all(result['conduit_return']==-2)
+    assert len(result['finite_pipes'])==len(specs)
+    for p in result['finite_pipes']:
+        assert p['intake_m3'] == pytest.approx(p['return_m3']+p['final_m3'],abs=1e-6)
+    assert abs(result['residual']) < 1e-6 and result['max_surface_balance_error'] < 1e-6
+
+
 @pytest.mark.parametrize('cells',[[0,0],[-1],[1000000]])
 def test_region_ledger_rejects_duplicate_or_nonphysical_cells(cells):
     with pytest.raises(ValueError,match='audit'):

@@ -38,6 +38,7 @@ add_library(skyisle_core STATIC
     src/island/channel_shape.cpp
     src/island/watershed_geometry.cpp
     src/island/local_watershed.cpp
+    src/island/local_passages.cpp
     src/island/local_water.cpp
   src/island/rivernet.cpp
   src/island/hydro.cpp

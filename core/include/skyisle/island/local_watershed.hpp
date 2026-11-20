@@ -36,7 +36,7 @@ struct LocalMesh {
 // subdivision levels. Heights and stocks always start from the pre-window PL.
 LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement,
     const std::vector<uint8_t>& quad_levels={});
-LocalMesh local_hydraulic_mesh(const LocalMesh& terrain);
+LocalMesh local_hydraulic_mesh(const LocalMesh& terrain,const std::vector<int>& portal_nodes={});
 struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
@@ -61,11 +61,30 @@ struct LocalSolidLedger {
     // Throughput subsets, not additional export or newly created material.
     double karst_in_solid_m3=0,karst_deposited_solid_m3=0,karst_out_solid_m3=0,karst_cap_bypass_solid_m3=0;
     int64_t fluvial_losing_layer_stop_events=0;
+    double max_forming_water_error_m3yr=0;
+    int last_passage_contacts=0,last_passage_depressions=0;
     int steps=0,retries=0,bank_events=0;
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,
     const std::function<void(int,double)>& progress={});
 double local_coefficient_bound(const LocalMesh& mesh,const Config& cfg,double dt);
+// One possible mapped underground passage, expressed as a square equivalent
+// section. Dimensions are explicit scenario inputs, not inferred from rain.
+struct LocalPipeSpec {
+    int spring=-1,inlet=-1;
+    double side_m=0,manning_n=0,length_factor=1,initial_m3=0;
+    int inlet_node=-1,spring_node=-1;
+    double mapped_length_m=0;
+};
+struct LocalPipeRecord {
+    int spring=-1,inlet=-1;
+    double length_m=0,inlet_z=0,spring_z=0,side_m=0,capacity_m3=0,manning_n=0;
+    double initial_m3=0,final_m3=0,intake_m3=0,return_m3=0;
+    double moment_m3=0,moment_return_m3s=0;
+    std::vector<double> day_end_m3;
+    int inlet_node=-1,spring_node=-1;
+    double inlet_to_cell_floor_m=0,spring_to_cell_floor_m=0;
+};
 struct LocalWaterForcing {
     std::vector<double> rain_mm,temp_c,reference_temp_c;
     double climate_rain_mm=0,reference_height_m=0,lapse_c_km=0,day_seconds=86400;
@@ -89,6 +108,8 @@ struct LocalWaterForcing {
     // Diagnostic interception of a complete mapped fast path. Its existing
     // rainfall / hillslope inlets stay fixed while the surface is released.
     std::vector<int> closed_return_cells;
+    std::vector<LocalPipeSpec> finite_pipes;
+    bool source_passages=false;
 };
 struct LocalWaterRegionLedger {
     std::vector<int> cells;
@@ -98,6 +119,7 @@ struct LocalWaterRegionLedger {
 };
 struct LocalWaterResult {
     LocalWaterRegionLedger region_audit;
+    std::vector<LocalPipeRecord> finite_pipes;
     std::vector<int> snapshot_days;
     std::vector<std::vector<double>> stages,volumes;
     std::vector<std::vector<double>> stages_low;

@@ -5,6 +5,7 @@
 #include <numeric>
 #include "bind_util.hpp"
 #include "skyisle/island/local_watershed.hpp"
+#include "skyisle/island/local_passages.hpp"
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
 namespace {
@@ -51,13 +52,43 @@ LocalMesh restore(const nb::dict&d) {
 void bind_local_watershed(nb::module_& module) {
     nb::class_<LocalMesh>(module,"LocalWatershed")
         .def("state",[](const LocalMesh&m){return state(m);})
-        .def("hydraulic_mesh",[](const LocalMesh&m){nb::gil_scoped_release release;return local_hydraulic_mesh(m);})
+        .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
         .def("routing",[](const LocalMesh&m){
             std::vector<double>ground;ground.reserve(m.nodes.size());for(const auto&v:m.nodes)ground.push_back(v.rock+v.soil);LocalRoute route;
             {nb::gil_scoped_release release;route=local_routes(m,ground);}nb::dict d;d["receiver"]=arr(route.receiver);d["order"]=arr(route.order);d["filled"]=arr(route.filled);d["length"]=arr(route.length);d["annual_water_m3"]=arr(route.water);return d;
         })
         .def("depression_at",[](const LocalMesh&m,int node){LocalDepression result;{nb::gil_scoped_release release;result=local_depression(m,node);}nb::dict d;d["spill_level_m"]=result.spill_level;d["bottom_m"]=result.bottom;d["nodes"]=arr(result.nodes);return d;})
+        .def("forming_daily_factors",[](const LocalMesh&m,nb::dict weather,nb::handle config){
+            Config tmp;const auto&c=cfg_of(config,tmp);
+            LocalWaterForcing w;
+            w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);
+            w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);
+            w.climate_rain_mm=num(weather,"climate_rain_mm");w.lapse_c_km=num(weather,"lapse_c_km");w.reference_height_m=num(weather,"reference_height_m");
+            std::vector<double> factors;
+            {nb::gil_scoped_release release;factors=local_runoff_factors(m,c,w);}
+            return arr(factors);
+        })
+        .def("passage_routing",[](const LocalMesh&m,nb::handle config){
+            Config tmp;const auto&c=cfg_of(config,tmp);
+            LocalPassageRouting route;
+            {
+                nb::gil_scoped_release release;
+                std::vector<double> ground;std::vector<uint8_t> lith;double water=0,area=0;
+                for(const auto&v:m.nodes){
+                    ground.push_back(v.rock+v.soil);lith.push_back(lith_at(v.rock,v.top,v.floor,m.strat));
+                    water+=v.runoff_mm*.001*v.area;area+=v.area;
+                }
+                const auto topology=local_routes(m,ground);
+                route=local_route_passages(m,topology,lith,ground,c,std::max(1e-6,water/area));
+            }
+            nb::dict d;
+            d["destination"]=arr(route.destination);d["capacity_m3s"]=arr(route.capacity_m3s);d["length_m"]=arr(route.length_m);
+            d["surface_m3yr"]=arr(route.surface_m3yr);d["captured_m3yr"]=arr(route.captured_m3yr);
+            d["area_power"]=arr(route.area_power);d["input_m3yr"]=route.input_m3yr;d["exit_m3yr"]=route.exit_m3yr;
+            d["max_budget_difference_m3yr"]=route.max_budget_difference_m3yr;d["contacts"]=route.contacts;d["depressions"]=route.depressions;
+            return d;
+        })
         .def("face_flux",[](const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){const auto q=local_face_flux(m,face,ah,al,bh,bl,n);return arr(std::vector<double>(q.begin(),q.end()));})
         .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
         .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){
@@ -74,6 +105,9 @@ void bind_local_watershed(nb::module_& module) {
             LEDGER_FIELD(fluvial_reversal_time_yr);LEDGER_FIELD(fluvial_reversal_step_yr);LEDGER_FIELD(fluvial_intermediate_reversal_observations);
             LEDGER_FIELD(karst_in_solid_m3);LEDGER_FIELD(karst_deposited_solid_m3);LEDGER_FIELD(karst_out_solid_m3);LEDGER_FIELD(karst_cap_bypass_solid_m3);
             LEDGER_FIELD(fluvial_losing_layer_stop_events);
+            if(c.has("local.passage_side_m")){
+                LEDGER_FIELD(max_forming_water_error_m3yr);LEDGER_FIELD(last_passage_contacts);LEDGER_FIELD(last_passage_depressions);
+            }
 #undef LEDGER_FIELD
             return d;
         },nb::arg("config"),nb::arg("seed"),nb::arg("callback").none()=nb::none())
@@ -96,6 +130,22 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("resolve_surface"))w.resolve_surface=nb::cast<bool>(weather["resolve_surface"]);
             if(weather.contains("audit_cells"))w.audit_cells=nb::cast<std::vector<int>>(weather["audit_cells"]);
             if(weather.contains("closed_return_cells"))w.closed_return_cells=nb::cast<std::vector<int>>(weather["closed_return_cells"]);
+            if(weather.contains("source_passages"))w.source_passages=nb::cast<bool>(weather["source_passages"]);
+            if(weather.contains("finite_pipes")){
+                for(nb::handle value:nb::cast<nb::list>(weather["finite_pipes"])){
+                    auto spec=nb::cast<nb::dict>(value);
+                    LocalPipeSpec p;
+                    if(spec.contains("spring"))p.spring=nb::cast<int>(spec["spring"]);
+                    if(spec.contains("inlet"))p.inlet=nb::cast<int>(spec["inlet"]);
+                    if(spec.contains("inlet_node"))p.inlet_node=nb::cast<int>(spec["inlet_node"]);
+                    if(spec.contains("spring_node"))p.spring_node=nb::cast<int>(spec["spring_node"]);
+                    if(spec.contains("mapped_length_m"))p.mapped_length_m=num(spec,"mapped_length_m");
+                    p.side_m=num(spec,"side_m");p.manning_n=num(spec,"manning_n");
+                    if(spec.contains("length_factor"))p.length_factor=num(spec,"length_factor");
+                    if(spec.contains("initial_m3"))p.initial_m3=num(spec,"initial_m3");
+                    w.finite_pipes.push_back(p);
+                }
+            }
             if(weather.contains("study_points"))w.study_points=nb::cast<std::vector<double>>(weather["study_points"]);
             if(weather.contains("extra_basins"))w.extra_basins=nb::cast<std::vector<int>>(weather["extra_basins"]);
             if(weather.contains("moment_day"))w.moment_day=nb::cast<int>(weather["moment_day"]);
@@ -122,6 +172,22 @@ void bind_local_watershed(nb::module_& module) {
             d["mean_absolute_transfer_m3s"]=arr(r.mean_absolute_transfer_m3s);
             d["conduit_return"]=arr(r.conduit_return);d["ground_from"]=arr(r.ground_from);d["ground_to"]=arr(r.ground_to);d["mean_ground_transfer_m3s"]=arr(r.mean_ground_transfer_m3s);
             if(!w.closed_return_cells.empty())d["closed_return_cells"]=w.closed_return_cells;
+            if(w.source_passages)d["source_passages"]=true;
+            if(!r.finite_pipes.empty()){
+                nb::list records;
+                for(const auto&p:r.finite_pipes){
+                    nb::dict row;
+                    row["inlet"]=p.inlet;row["spring"]=p.spring;row["inlet_z"]=p.inlet_z;row["spring_z"]=p.spring_z;
+                    row["length_m"]=p.length_m;row["side_m"]=p.side_m;row["capacity_m3"]=p.capacity_m3;
+                    row["initial_m3"]=p.initial_m3;row["final_m3"]=p.final_m3;row["intake_m3"]=p.intake_m3;
+                    row["return_m3"]=p.return_m3;row["moment_m3"]=p.moment_m3;row["moment_return_m3s"]=p.moment_return_m3s;
+                    row["day_end_m3"]=p.day_end_m3;
+                    row["inlet_node"]=p.inlet_node;row["spring_node"]=p.spring_node;
+                    row["inlet_to_cell_floor_m"]=p.inlet_to_cell_floor_m;row["spring_to_cell_floor_m"]=p.spring_to_cell_floor_m;
+                    records.append(row);
+                }
+                d["finite_pipes"]=records;
+            }
             d["ground_external_m3"]=arr(r.ground_external_m3);d["direct_runoff_outlet_m3"]=arr(r.direct_runoff_outlet_m3);
             d["runoff_inlet"]=arr(r.runoff_inlet);d["runoff_source_model"]=LOCAL_RUNOFF_SOURCE_MODEL_ID;d["surface_controls"]=w.resolve_surface?"all_included":"wet_front";
             d["minimum_volume"]=arr(r.minimum_volume);d["minimum_stage"]=arr(r.minimum_stage);d["minimum_low"]=arr(r.minimum_low);d["minimum_sampling"]="accepted_substep_boundaries_including_evaluation_start";
@@ -142,6 +208,7 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_mesh_restore",[](nb::dict d){return restore(d);});
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
     module.def("local_water_return_control_id",[]{return std::string("mapped-return-closure-v1");});
+    module.def("local_finite_pipe_model_id",[]{return std::string("bounded-sloping-passage-v1");});
     module.def("local_fixed_runoff_model_id",[]{return std::string(LOCAL_RUNOFF_SOURCE_MODEL_ID);});
     module.def("local_water_region_audit_model_id",[]{return std::string(LOCAL_WATER_REGION_AUDIT_MODEL_ID);});
     module.def("local_water_exact_cache_model_id",[]{return std::string("same-evaluation-pure-query-cache-v1");});
