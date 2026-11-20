@@ -435,6 +435,21 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     // Freeze this source contract BEFORE any restart/numerical active-set hints.
     std::vector<int>runoff_inlet(nc,-1),source_offsets(nc+1),source_cells;
     for(int k:order)if(included[k]){runoff_inlet[k]=(active[k] || sink[k])?k:(receiver[k]>=0?runoff_inlet[receiver[k]]:-1);if(runoff_inlet[k]>=0)++source_offsets[runoff_inlet[k]+1];}
+    if(!w.closed_return_cells.empty()){
+        std::set<int> pending(w.closed_return_cells.begin(),w.closed_return_cells.end());
+        if(pending.size()!=w.closed_return_cells.size())
+            throw std::invalid_argument("local water: duplicate fast-path return control");
+        std::set<int> found;
+        for(size_t k=0;k<nc;++k){
+            if(included[k] && sink[k] && spring[k]>=0 && pending.count(spring[k])){
+                found.insert(spring[k]);
+                sink[k]=0;
+                spring[k]=-1;
+                active[k]=1;
+            }
+        }
+        if(found!=pending)throw std::invalid_argument("local water: unknown or unmodeled fast-path return control");
+    }
     for(size_t k=0;k<nc;++k)source_offsets[k+1]+=source_offsets[k];
     source_cells.resize(source_offsets.back());auto source_cursor=source_offsets;
     for(size_t k=0;k<nc;++k)if(runoff_inlet[k]>=0)source_cells[source_cursor[runoff_inlet[k]]++]=int(k);

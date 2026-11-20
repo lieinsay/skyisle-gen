@@ -178,6 +178,8 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 局部共享PL库存试验的V5水文（独立于下述早期断面试验）返回`runoff_inlet`：每个物理水力单元的固定集水交接单元编号，域外或原未解析沿岸直排为−1，须结合`model_cells`区分。落水单元先交给自身的实际开口，再按已有`conduit_return / ground_from / ground_to`处理；这些转交不重复算新增来水。该表在源几何的河网、盆地、泉口和既有邻域上生成，不随数值激活集合变动。
 
+在冻结床面的归因试验中，forcing 可指定 `closed_return_cells` 为本次网格的返回泉单元编号。汇入这些泉的原概念快通路同时关闭，各原落水单元独立蓄水并可地表过流。降水、基质渗漏、坡面径流的固定交接位置以及其余泉继续按原方程计算。结果保留控制清单。续算须继承同一网格上的物理水量并据新控制关系恢复水头，单列干预起始日期。这是局部零快通量的对照，管道的实际容量需另行提供。
+
 `generated_runoff_m3`是已接受步内、扣除实际湿面积后的陆面响应输入，`direct_precip_m3`是实际湿面直接降水，二者之和与`input`核对；`max_source_balance_error_m3`记录已接受步的生成与交接差。它们不是整个气候水循环的降水总量，源雪/快慢库及基质渗漏边界的适用限制仍保留。`surface_controls`为`all_included`或`wet_front`，仅表示数值控制体选择，两者共用同一固定来源方程；`resolve_surface`默认true，false用于核对。
 
 水文模型为`pl-fv-dwe-v5-geometry-anchored-catchment-input`；水力几何契约另为`connected-pl-sublevel-storage-v1`。V5不改源R/S、三角面或材料，不允许旧V4库存检查点静默迁入。具体成因、回归和仍未验收项见[局部守恒计划](PLAN-LOCAL-CONSERVATIVE.md)。

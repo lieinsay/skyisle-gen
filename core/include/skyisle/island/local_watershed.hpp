@@ -86,6 +86,9 @@ struct LocalWaterForcing {
     std::vector<double> seep_m_day;
     // Passive physical-surface control region. It never changes the solve.
     std::vector<int> audit_cells;
+    // Diagnostic interception of a complete mapped fast path. Its existing
+    // rainfall / hillslope inlets stay fixed while the surface is released.
+    std::vector<int> closed_return_cells;
 };
 struct LocalWaterRegionLedger {
     std::vector<int> cells;

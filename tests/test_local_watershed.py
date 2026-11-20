@@ -278,6 +278,24 @@ def test_region_ledger_counts_conduit_exchange_without_surface_shortcuts():
     assert audit['final']==pytest.approx(r['volumes'][0][cell],abs=1e-8)
 
 
+def test_closing_a_mapped_return_keeps_its_weather_sources_and_frees_its_surface():
+    mesh, _, cell = backed_up_limestone_fixture()
+    weather = dict(forcing(1), initial_level_z=130., day_seconds=1., audit_cells=[cell])
+    cfg = water_config()
+    before = mesh.water(weather, cfg, [0], max_step_seconds=.25)
+    spring = int(before['conduit_return'][cell])
+    assert spring >= 0
+    closed = mesh.water(dict(weather, closed_return_cells=[spring]), cfg, [0], max_step_seconds=.25)
+    np.testing.assert_array_equal(before['runoff_inlet'], closed['runoff_inlet'])
+    expected = np.where(before['conduit_return'] == spring, -2, before['conduit_return'])
+    np.testing.assert_array_equal(closed['conduit_return'], expected)
+    assert closed['closed_return_cells'] == [spring]
+    assert closed['region_audit']['ground_in'] == closed['region_audit']['ground_out'] == 0
+    assert abs(closed['residual']) < 1e-6
+    with pytest.raises(ValueError, match='return control'):
+        mesh.water(dict(weather, closed_return_cells=[-1]), cfg, [], max_step_seconds=.25)
+
+
 @pytest.mark.parametrize('cells',[[0,0],[-1],[1000000]])
 def test_region_ledger_rejects_duplicate_or_nonphysical_cells(cells):
     with pytest.raises(ValueError,match='audit'):
