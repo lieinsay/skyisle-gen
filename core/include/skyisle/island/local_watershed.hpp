@@ -40,6 +40,12 @@ LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refi
 LocalMesh local_hydraulic_mesh(const LocalMesh& terrain,const std::vector<int>& portal_nodes={});
 LocalMesh local_coarsen_water(const LocalMesh& hydraulic,double span_m,const std::vector<int>& preserved_quads,
                              const std::vector<int>& portal_nodes);
+struct LocalTerrainProjection {
+    std::vector<std::array<int,3>> vertices;
+    std::vector<std::array<double,3>> weights;
+    double max_quad_rock_error_m3=0,max_quad_soil_error_m3=0;
+};
+LocalTerrainProjection local_project_terrain(const LocalMesh& parent,LocalMesh& target);
 struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
@@ -89,6 +95,9 @@ struct LocalPipeSpec {
     double mapped_length_m=0;
     double covered_flux_m_s=0,specific_yield=0,ground_speed_m_s=0;
     std::vector<int> covered_nodes;
+    // A refined source vertex can belong fractionally to neighbouring fields.
+    // The soil value is already weighted, in m3 of bulk sediment per m2.
+    std::vector<double> covered_weights,covered_soil_per_area;
     std::vector<double> initial_patch_m3;
 };
 struct LocalPipeRecord {

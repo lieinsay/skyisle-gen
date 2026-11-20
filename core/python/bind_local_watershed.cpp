@@ -64,6 +64,11 @@ void bind_local_watershed(nb::module_& module) {
         .def("state",[](const LocalMesh&m){return state(m);})
         .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
         .def("coarsen_water",[](const LocalMesh&m,double span,const std::vector<int>&preserve,const std::vector<int>&portals){nb::gil_scoped_release release;return local_coarsen_water(m,span,preserve,portals);},nb::arg("span_m"),nb::arg("preserved_source_quads"),nb::arg("portal_nodes"))
+        .def("project_terrain",[](LocalMesh& target,const LocalMesh& source){LocalTerrainProjection p;{nb::gil_scoped_release release;p=local_project_terrain(source,target);}
+            std::vector<int32_t> ids;std::vector<double> w;ids.reserve(p.vertices.size()*3);w.reserve(p.weights.size()*3);
+            for(const auto& row:p.vertices)ids.insert(ids.end(),row.begin(),row.end());for(const auto& row:p.weights)w.insert(w.end(),row.begin(),row.end());
+            nb::dict out;out["vertices"]=to_np(std::move(ids),{p.vertices.size(),3});out["weights"]=to_np(std::move(w),{p.weights.size(),3});
+            out["max_quad_rock_error_m3"]=p.max_quad_rock_error_m3;out["max_quad_soil_error_m3"]=p.max_quad_soil_error_m3;return out;})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
         .def("reach_ownership",[](const LocalMesh&m,const std::vector<std::array<double,2>>&centers,const std::vector<double>&stations,const std::vector<double>&x,double sampling){
             LocalReachOwnership o;{nb::gil_scoped_release release;o=local_reach_ownership(m,centers,stations,x,sampling);}
@@ -196,6 +201,8 @@ void bind_local_watershed(nb::module_& module) {
                         p.covered_flux_m_s=num(spec,"covered_flux_m_s");p.specific_yield=num(spec,"specific_yield");
                         p.ground_speed_m_s=num(spec,"ground_speed_m_s");
                         if(spec.contains("covered_nodes"))p.covered_nodes=nb::cast<std::vector<int>>(spec["covered_nodes"]);
+                        if(spec.contains("covered_weights"))p.covered_weights=nb::cast<std::vector<double>>(spec["covered_weights"]);
+                        if(spec.contains("covered_soil_per_area"))p.covered_soil_per_area=nb::cast<std::vector<double>>(spec["covered_soil_per_area"]);
                         if(spec.contains("initial_patch_m3"))p.initial_patch_m3=nb::cast<std::vector<double>>(spec["initial_patch_m3"]);
                     }
                     w.finite_pipes.push_back(p);

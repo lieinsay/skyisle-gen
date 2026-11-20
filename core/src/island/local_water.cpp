@@ -173,7 +173,7 @@ struct FlowEdge {int a,b,face;bool one_way=false;double invert=-1e100;int orient
 struct CoveredPatch {
     int cell=-1;double area=0,soil_m3=0,request_m3=0;int log_edge=-1;
     double base_z=0,capacity=0,stock=0,tau=0,release=0;
-    std::vector<std::pair<int,uint8_t>> polygons;
+    std::vector<std::pair<int,std::array<double,3>>> polygons;
 };
 struct CoveredStore {
     LocalPipeRecord record;
@@ -480,20 +480,36 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 throw std::invalid_argument("local water: source conduit needs distinct resolved controls and a valid length");
         }
         if(with_cover){
-            std::vector<int>owner(m.nodes.size(),-1);
+            struct Membership {int owner,next;double weight,soil;};
+            std::vector<int> first(m.nodes.size(),-1);std::vector<Membership> membership;
             std::vector<std::map<int,CoveredPatch>> shares(specs.size());
-            for(size_t i=0;i<specs.size();++i)for(int k:specs[i].covered_nodes){
-                if(k<0 || size_t(k)>=owner.size() || owner[k]>=0 || specs[i].covered_flux_m_s<=0)
-                    throw std::invalid_argument("local water: invalid or duplicate source cover node");
-                owner[k]=int(i);
+            for(size_t i=0;i<specs.size();++i){const auto& spec=specs[i];const size_t count=spec.covered_nodes.size();
+                if((!spec.covered_weights.empty() && spec.covered_weights.size()!=count) ||
+                   (!spec.covered_soil_per_area.empty() && spec.covered_soil_per_area.size()!=count))
+                    throw std::invalid_argument("local water: inconsistent source cover weights");
+                for(size_t j=0;j<count;++j){const int k=spec.covered_nodes[j];
+                    if(k<0 || size_t(k)>=first.size() || spec.covered_flux_m_s<=0)throw std::invalid_argument("local water: invalid source cover node");
+                    const double weight=spec.covered_weights.empty()?1.:spec.covered_weights[j];
+                    const double soil=spec.covered_soil_per_area.empty()?weight*m.nodes[k].soil:spec.covered_soil_per_area[j];
+                    if(!(weight>0 && weight<=1 && soil>=0 && std::isfinite(soil)))throw std::invalid_argument("local water: invalid source cover weight or sediment");
+                    double total=weight,stock=soil;
+                    for(int p=first[k];p>=0;p=membership[p].next){
+                        if(membership[p].owner==int(i))throw std::invalid_argument("local water: duplicate source cover node");
+                        total+=membership[p].weight;stock+=membership[p].soil;
+                    }
+                    if(total>1.+1e-12 || stock>m.nodes[k].soil+1e-11*std::max(1.,m.nodes[k].soil))
+                        throw std::invalid_argument("local water: source cover exceeds physical area or sediment inventory");
+                    membership.push_back({int(i),first[k],weight,soil});first[k]=int(membership.size()-1);
+                }
             }
             for(size_t ti=0;ti<m.triangles.size();++ti){
                 const auto&t=m.triangles[ti];const int vertex[]={t.a,t.b,t.c};
                 for(int j=0;j<3;++j){
-                    const int k=vertex[j];if(owner[k]<0)continue;
-                    auto&part=shares[owner[k]][t.cell];part.cell=t.cell;part.area+=t.area/3;part.soil_m3+=t.area*m.nodes[k].soil/3;
-                    if(part.polygons.empty() || part.polygons.back().first!=int(ti))part.polygons.emplace_back(int(ti),0);
-                    part.polygons.back().second|=uint8_t(1<<j);
+                    for(int p=first[vertex[j]];p>=0;p=membership[p].next){const auto& share=membership[p];
+                        auto&part=shares[share.owner][t.cell];part.cell=t.cell;part.area+=t.area*share.weight/3;part.soil_m3+=t.area*share.soil/3;
+                        if(part.polygons.empty() || part.polygons.back().first!=int(ti))part.polygons.emplace_back(int(ti),std::array<double,3>{});
+                        part.polygons.back().second[j]=share.weight;
+                    }
                 }
             }
             for(size_t i=0;i<specs.size();++i)for(auto& item:shares[i]){
@@ -852,10 +868,10 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                         double wet_contact=cell_wet;
                         if(cell_wet>0 && !part.polygons.empty()){
                             wet_contact=0;
-                            for(auto[ti,mask]:part.polygons){
+                            for(const auto& [ti,weights]:part.polygons){
                                 const auto&t=m.triangles[ti];const auto&a=m.nodes[t.a];const auto&b=m.nodes[t.b];const auto&v=m.nodes[t.c];
                                 const auto area=local_wet_vertex_areas(t,{a.rock+a.soil,b.rock+b.soil,v.rock+v.soil},level[k].hi+level[k].lo);
-                                for(int j=0;j<3;++j)if(mask&(1<<j))wet_contact+=area[j];
+                                for(int j=0;j<3;++j)if(weights[j]>0)wet_contact+=area[j]*weights[j];
                             }
                         }
                         const double fraction=cell_wet>0?std::clamp(wet_contact/cell_wet,0.,1.):0.;

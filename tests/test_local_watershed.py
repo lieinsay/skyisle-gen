@@ -74,6 +74,35 @@ def test_coarser_water_preserves_source_bed_registered_cells_and_separate_pocket
     assert not set(tri[np.any(tri[:,:3]==left,axis=1),3])&set(tri[np.any(tri[:,:3]==right,axis=1),3])
 
 
+def test_projection_preserves_evolved_material_and_each_groundwater_source_footprint():
+    raw=fixture(1).state();raw['hydraulic']=False;n=raw['nodes'];n[:,2]=100.+.04*n[:,0]+.65*np.sin(n[:,1]/28.)
+    n[:,3]=.3+.001*n[:,0]+.12*np.cos(n[:,0]/31.);source=_core.local_mesh_restore(raw)
+    state=fixture(4,levels=np.full((6,6),4,np.uint8)).state();state['hydraulic']=False;target=_core.local_mesh_restore(state)
+    mapping=target.project_terrain(source);s=target.state();ids=mapping['vertices'];w=mapping['weights']
+    assert np.max(abs(w.sum(axis=1)-1))<1e-12 and np.all(w>=0)
+    np.testing.assert_allclose(s['nodes'][:,2:4],np.sum(n[ids,2:4]*w[:,:,None],axis=1),rtol=0,atol=1e-10)
+    assert mapping['max_quad_rock_error_m3']<1e-7 and mapping['max_quad_soil_error_m3']<1e-7
+    cover=(n[:,0]>=300.)&(n[:,1]<400.);part=np.sum(w*cover[ids],axis=1);soil=np.sum(w*cover[ids]*n[ids,3],axis=1)
+    records=[];weather=dict(forcing(1),moment_day=0,moment_seconds=1.,duration_seconds=1.,source_passages=True)
+    for mesh,mask,extra in ((source,cover,{}),(target,part>0,dict(covered_weights=part[part>0].tolist(),covered_soil_per_area=soil[part>0].tolist()))):
+        xy=mesh.state()['nodes'][:,:2];a=int(np.argmin(np.linalg.norm(xy-[450,350],axis=1)));b=int(np.argmin(np.linalg.norm(xy-[150,350],axis=1)))
+        p=dict(inlet_node=a,spring_node=b,mapped_length_m=400.,side_m=1.,manning_n=.035,covered_flux_m_s=6.5e-6,specific_yield=.2,ground_speed_m_s=.06,covered_nodes=np.flatnonzero(mask).tolist(),**extra)
+        result=mesh.hydraulic_mesh([a,b]).water(dict(weather,finite_pipes=[p]),water_config(),[],max_step_seconds=1.)
+        records.append(result['finite_pipes'][0])
+    for key in ('recharge_area_m2','capacity_m3'):assert records[0][key]==pytest.approx(records[1][key],rel=1e-12)
+
+
+def test_terrain_projection_checks_every_fine_parent_and_rejects_a_coarsening():
+    parent=fixture(2,levels=np.full((6,6),2,np.uint8)).state();parent['hydraulic']=False
+    n=parent['nodes'];n[:,2]+=np.sin(n[:,0]/17)*np.cos(n[:,1]/29);source=_core.local_mesh_restore(parent)
+    finer=fixture(4,levels=np.full((6,6),4,np.uint8)).state();finer['hydraulic']=False;fine=_core.local_mesh_restore(finer)
+    result=fine.project_terrain(source);assert result['max_quad_rock_error_m3']<1e-7
+    before=source.state()['nodes'].copy()
+    with pytest.raises(ValueError,match='crosses a parent triangle'):
+        source.project_terrain(fine)
+    np.testing.assert_array_equal(source.state()['nodes'],before)
+
+
 def test_mixed_quad_levels_preserve_source_surface_stock_and_shared_edges():
     levels=np.ones((6,6),dtype=np.uint8);levels[1,1]=16;levels[1,2]=2;levels[2,1]=4;levels[3,1]=8
     r,c=np.indices((7,7));height=100.+3*c-2*r+8*np.sin(.7*r)*np.cos(.9*c)
