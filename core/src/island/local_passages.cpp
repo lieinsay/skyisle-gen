@@ -214,11 +214,18 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
     return o;
 }
 
-LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const LocalWaterForcing&w,const std::vector<int>&gauges){
+LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const LocalWaterForcing&w,const std::vector<int>&gauges,
+        const std::vector<int>&lake_nodes,const std::vector<double>&lake_support_area){
     if(c.get("local.covered_flux_m_s",0)>0)throw std::invalid_argument("supply screen: diffuse bank stores require explicit wet areas");
     if(!(w.day_seconds>0) || !std::isfinite(w.day_seconds))throw std::invalid_argument("supply screen: invalid day");
     const size_t n=m.nodes.size(),days=w.rain_mm.size();const double dt=w.day_seconds;
-    std::vector<double> z(n),area(n),pond(n);std::vector<uint8_t> lith(n),special(n);
+    std::vector<double> z(n),area(n),pond(n);std::vector<uint8_t> lith(n),special(n),lake;
+    if(!lake_nodes.empty() || !lake_support_area.empty()){
+        if(lake_nodes.empty() || lake_support_area.size()!=n)throw std::invalid_argument("lake supply: incomplete basin footprint");
+        lake.resize(n);
+        for(int k:lake_nodes){if(k<0 || size_t(k)>=n || lake[k])throw std::invalid_argument("lake supply: invalid intake node");lake[k]=special[k]=1;}
+        for(size_t k=0;k<n;++k)if(!(lake_support_area[k]>=0 && lake_support_area[k]<=m.nodes[k].area*(1+1e-12)))throw std::invalid_argument("lake supply: basin area exceeds terrain support");
+    }
     double water=0,land=0;
     for(size_t k=0;k<n;++k){
         const auto&v=m.nodes[k];z[k]=v.rock+v.soil;area[k]=v.area;lith[k]=lith_at(v.rock,v.top,v.floor,m.strat);
@@ -243,8 +250,16 @@ LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const Local
     std::vector<std::vector<double>> climate;
     local_runoff_factors(m,c,w,&bins,&climate);
     std::vector<std::vector<double>> weights(controls.size(),std::vector<double>(climate.size()));
-    for(size_t k=0;k<n;++k)weights[index[k]][bins[k]]+=m.nodes[k].area*m.nodes[k].runoff_mm*.001;
+    std::vector<double> lake_band(climate.size());
+    for(size_t k=0;k<n;++k){const auto& v=m.nodes[k];const double own=lake.empty()?0.:std::min(v.area,lake_support_area[k]);
+        weights[index[k]][bins[k]]+=(v.area-own)*v.runoff_mm*.001;
+        if(own>0)lake_band[bins[k]]+=own*v.runoff_mm*.001;
+    }
     LocalSupplySeries out;out.graph_nodes=int(controls.size());out.flow_m3s.resize(gauges.size(),std::vector<double>(days));
+    if(!lake.empty()){
+        out.lake_in_m3.resize(days);out.lake_land_runoff_m3.resize(days);
+        for(int k:lake_nodes)if(passages.destination[k]>=0)++out.lake_internal_conduits;
+    }
     for(int g:gauges){out.geometric_pond_m3.push_back(pond[g]);out.topographic_area_m2.push_back(area[g]);}
     std::vector<double> routed(controls.size()),surface(controls.size()),stock(controls.size());
     const double side=c.get("local.passage_side_m");
@@ -254,8 +269,11 @@ LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const Local
             double v=0;for(size_t b=0;b<climate.size();++b)v+=weights[i][b]*climate[b][day];
             routed[i]=v;inputs+=v;
         }
+        if(!lake.empty())for(size_t b=0;b<climate.size();++b)out.lake_land_runoff_m3[day]+=lake_band[b]*climate[b][day];
+        double accepted_lake=0.;
         for(size_t p=controls.size();p-->0;){
             const int k=controls[p];double available=routed[p];
+            if(!lake.empty() && lake[k]){accepted_lake+=available;available=0.;}
             if(passages.destination[k]>=0){
                 const double rate=passages.capacity_m3s[k],maximum=side*side*passages.length_m[k];
                 const double uptake=std::min(available,rate*dt);available-=uptake;
@@ -268,7 +286,8 @@ LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const Local
         }
         for(size_t g=0;g<gauges.size();++g)out.flow_m3s[g][day]=surface[index[gauges[g]]];
         const double end=std::accumulate(stock.begin(),stock.end(),0.);
-        out.max_day_residual_m3=std::max(out.max_day_residual_m3,std::fabs(old+inputs-exits-end));
+        if(!lake.empty())out.lake_in_m3[day]=accepted_lake;
+        out.max_day_residual_m3=std::max(out.max_day_residual_m3,std::fabs(old+inputs-exits-accepted_lake-end));
         out.input_m3+=inputs;out.exit_m3+=exits;out.final_pipe_m3=end;
     }
     return out;

@@ -12,11 +12,14 @@ std::vector<double> local_runoff_factors(const LocalMesh& mesh,const Config& cfg
 struct LocalSupplySeries {
     std::vector<std::vector<double>> flow_m3s;
     std::vector<double> geometric_pond_m3,topographic_area_m2;
+    std::vector<double> lake_in_m3,lake_land_runoff_m3;
+    int lake_internal_conduits=0;
     double input_m3=0,exit_m3=0,final_pipe_m3=0,max_day_residual_m3=0;
     int graph_nodes=0;
 };
 LocalSupplySeries local_fast_supply(const LocalMesh&,const Config&,const LocalWaterForcing&,
-                                   const std::vector<int>& gauges);
+                                   const std::vector<int>& gauges,const std::vector<int>& lake_nodes={},
+                                   const std::vector<double>& lake_support_area={});
 
 struct LocalPassageRouting {
     std::vector<int> destination;

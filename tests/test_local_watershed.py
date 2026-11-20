@@ -437,6 +437,18 @@ def test_forming_floods_overtop_a_finite_contact_and_conserve_source_water():
     assert np.max(np.abs(result['area_power']-mean['area_power'])) > .01
 
 
+def test_lake_supply_removes_shore_runoff_and_intercepts_each_external_parcel_once():
+    mesh=fixture(1);s=mesh.state();r=mesh.routing()['receiver'];mouths=np.flatnonzero(r<0)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    flat=flat_config(c);flat['num'].update({'local.passage_side_m':0.,'local.passage_manning_n':.035,'local.seconds_per_year':336*86400.})
+    flat['vec'].update({'local.forming_flow_factors':[1.],'local.forming_flow_weights':[1.]});cfg=_core.make_config(flat);w=forcing(9)
+    ref=mesh.fast_supply(w,cfg,mouths.tolist());foot=s['nodes'][:,6]*.2
+    trial=mesh.lake_supply(w,cfg,mouths.tolist(),foot.tolist())
+    assert sum(trial['land_runoff_m3'])==pytest.approx(ref['input_m3']*.2,rel=1e-11)
+    assert trial['exit_m3']==0. and sum(trial['lake_in_m3'])==pytest.approx(ref['input_m3']*.8,rel=1e-11)
+    assert trial['max_day_residual_m3']<1e-7
+
+
 def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_map():
     solid = fixture(2)
     state = solid.state()

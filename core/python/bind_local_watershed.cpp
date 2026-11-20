@@ -105,6 +105,12 @@ void bind_local_watershed(nb::module_& module) {
             d["final_pipe_m3"]=r.final_pipe_m3;d["max_day_residual_m3"]=r.max_day_residual_m3;d["graph_nodes"]=r.graph_nodes;
             return d;
         })
+        .def("lake_supply",[](const LocalMesh&m,nb::dict weather,nb::handle config,const std::vector<int>& lake,const std::vector<double>& footprint){
+            auto w=climate_forcing(weather);Config tmp;const auto& c=cfg_of(config,tmp);LocalSupplySeries r;
+            {nb::gil_scoped_release release;r=local_fast_supply(m,c,w,{},lake,footprint);}
+            nb::dict d;d["lake_in_m3"]=arr(r.lake_in_m3);d["land_runoff_m3"]=arr(r.lake_land_runoff_m3);d["internal_conduits"]=r.lake_internal_conduits;
+            d["input_m3"]=r.input_m3;d["exit_m3"]=r.exit_m3;d["final_pipe_m3"]=r.final_pipe_m3;d["max_day_residual_m3"]=r.max_day_residual_m3;return d;
+        })
         .def("passage_routing",[](const LocalMesh&m,nb::handle config){
             Config tmp;const auto&c=cfg_of(config,tmp);
             LocalPassageRouting route;
