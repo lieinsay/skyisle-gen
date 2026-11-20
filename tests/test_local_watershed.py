@@ -423,6 +423,43 @@ def test_rock_slope_runout_transfers_actual_scar_material_beyond_a_fine_face():
     np.testing.assert_allclose(e[:,7]+e[:,8],e[:,9]+e[:,10],rtol=1e-10,atol=1e-5)
 
 
+def test_covered_streambed_charges_finite_pores_then_returns_only_stored_water():
+    mesh=fixture(1);state=mesh.state();n=state['nodes']
+    n[:,2]=110.+.025*n[:,0];n[:,3]=.8
+    n[:,4]=n[:,2]+np.where((n[:,0]>=250.)&(n[:,0]<=550.),5.,15.)
+    state['strat'].update(t_sed=1000.,bed_lime=10.,bed_marl=10.)
+    mesh=_core.local_mesh_restore(state);cfg=water_config()
+    w=dict(forcing(3),moment_day=2,moment_seconds=86400.)
+    baseline=mesh.water(dict(w,duration_seconds=1.,moment_day=0,moment_seconds=1.),cfg,[],max_step_seconds=1.)
+    target=baseline['conduit_return'];bottom=mesh.dry_levels()
+    options=np.flatnonzero((target>=0)&(bottom>bottom[np.maximum(target,0)]))
+    inlet=int(options[np.argmax(bottom[options]-bottom[target[options]])])
+    spring=int(target[inlet]);members=np.flatnonzero(target==spring).tolist()
+    spec=dict(inlet=inlet,spring=spring,side_m=1.,manning_n=.035,
+              covered_flux_m_s=6.5e-6,specific_yield=.2,ground_speed_m_s=.1)
+    result=mesh.water(dict(w,finite_pipes=[spec],audit_cells=members),cfg,[0,1,2],max_step_seconds=1800.)
+    store,=result['finite_pipes']
+    assert store['covered'] and store['initial_m3']==0 and store['return_m3']>0
+    assert store['capacity_m3']==pytest.approx(.2*store['recharge_area_m2']*.8)
+    assert 0 < store['final_m3'] <= store['capacity_m3']
+    assert store['intake_m3'] == pytest.approx(store['return_m3']+store['final_m3'],abs=1e-6)
+    assert np.sum(result['volumes'][-1])+store['final_m3']==pytest.approx(result['final'],abs=1e-6)
+    assert abs(result['residual'])<1e-6 and abs(result['region_audit']['residual'])<1e-6
+    assert store['intake_m3']==pytest.approx(result['region_audit']['ground_out'],abs=1e-6)
+
+
+def test_fractional_day_restart_preserves_cumulative_time_and_water():
+    mesh=fixture(1);cfg=water_config();w=dict(forcing(1),moment_day=0,resolve_surface=True)
+    first=mesh.water(dict(w,moment_seconds=900.,duration_seconds=900.),cfg,[],max_step_seconds=300.)
+    second=mesh.water(dict(w,start_seconds=900.,moment_seconds=1800.,duration_seconds=900.,
+                          initial_volumes=first['moment_volume']),cfg,[],max_step_seconds=300.)
+    assert first['simulated_seconds']==second['simulated_seconds']==900.
+    assert second['initial']==pytest.approx(first['final'],abs=1e-8)
+    assert second['moment_seconds']==1800. and abs(second['residual'])<1e-6
+    with pytest.raises(ValueError,match='fractional restart'):
+        mesh.water(dict(w,start_seconds=900.,moment_seconds=1200.,duration_seconds=300.),cfg,[],max_step_seconds=300.)
+
+
 @pytest.mark.parametrize('cells',[[0,0],[-1],[1000000]])
 def test_region_ledger_rejects_duplicate_or_nonphysical_cells(cells):
     with pytest.raises(ValueError,match='audit'):

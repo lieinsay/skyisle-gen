@@ -170,6 +170,17 @@ struct EdgeCurve {
     }
 };
 struct FlowEdge {int a,b,face;bool one_way=false;double invert=-1e100;int orientation=1;};
+struct CoveredPatch {
+    int cell=-1;double area=0,soil_m3=0,request_m3=0;int log_edge=-1;
+    double base_z=0,capacity=0,stock=0,tau=0,release=0;
+    std::vector<std::pair<int,uint8_t>> polygons;
+};
+struct CoveredStore {
+    LocalPipeRecord record;
+    std::vector<CoveredPatch> patches;
+    double flux_m_s=0,yield=0,stock=0,release=0;
+    int log_return=-1;
+};
 std::array<double,3> edge_flux(const FlowEdge&e,const EdgeCurve&g,Head a,Head b) {
     if(e.b<0 && e.invert<-1e90){const auto q=g.outlet(a);return {q.first,q.second,0};}
     auto q=g.flux(a,max_head(Head(e.invert),b),e.one_way);if(e.b>=0 && b<e.invert)q[2]=0;return q;
@@ -443,6 +454,9 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     }});
     for(size_t k=0;k<nc;++k){minheight=std::min(minheight,height[k]);maxheight=std::max(maxheight,height[k]);mean_ro+=annual[k];total_area+=m.cells[k].area;}
     auto specs=w.finite_pipes;
+    std::vector<std::vector<CoveredPatch>> source_cover;
+    const bool with_cover=std::any_of(specs.begin(),specs.end(),[](const auto&p){return p.covered_flux_m_s!=0;});
+    if(with_cover)source_cover.resize(specs.size());
     if(w.source_passages){
         if(!w.closed_return_cells.empty())throw std::invalid_argument("local water: source passages and legacy closures cannot share a run");
         std::vector<int> cell_at(m.nodes.size(),-1);
@@ -461,9 +475,32 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 throw std::invalid_argument("local water: invalid source passage endpoints");
             spec.inlet=cell_at[a];spec.spring=cell_at[b];
             const auto&u=m.nodes[a];const auto&v=m.nodes[b];
-            if(spec.inlet<0 || spec.spring<0 || spec.inlet==spec.spring ||
+            if(spec.inlet<0 || spec.spring<0 || (spec.inlet==spec.spring && spec.covered_flux_m_s==0) ||
                !(spec.mapped_length_m+1e-7>=std::hypot(u.x-v.x,u.z-v.z,u.rock+u.soil-v.rock-v.soil)))
                 throw std::invalid_argument("local water: source conduit needs distinct resolved controls and a valid length");
+        }
+        if(with_cover){
+            std::vector<int>owner(m.nodes.size(),-1);
+            std::vector<std::map<int,CoveredPatch>> shares(specs.size());
+            for(size_t i=0;i<specs.size();++i)for(int k:specs[i].covered_nodes){
+                if(k<0 || size_t(k)>=owner.size() || owner[k]>=0 || specs[i].covered_flux_m_s<=0)
+                    throw std::invalid_argument("local water: invalid or duplicate source cover node");
+                owner[k]=int(i);
+            }
+            for(size_t ti=0;ti<m.triangles.size();++ti){
+                const auto&t=m.triangles[ti];const int vertex[]={t.a,t.b,t.c};
+                for(int j=0;j<3;++j){
+                    const int k=vertex[j];if(owner[k]<0)continue;
+                    auto&part=shares[owner[k]][t.cell];part.cell=t.cell;part.area+=t.area/3;part.soil_m3+=t.area*m.nodes[k].soil/3;
+                    if(part.polygons.empty() || part.polygons.back().first!=int(ti))part.polygons.emplace_back(int(ti),0);
+                    part.polygons.back().second|=uint8_t(1<<j);
+                }
+            }
+            for(size_t i=0;i<specs.size();++i)for(auto& item:shares[i]){
+                auto&part=item.second;
+                if(std::fabs(part.area-m.cells[part.cell].area)<=1e-12*m.cells[part.cell].area)part.polygons.clear();
+                source_cover[i].push_back(std::move(part));
+            }
         }
     }
     std::vector<double>filled(nc,1e100),acc=annual;std::vector<int>order;using Item=std::pair<double,int>;std::priority_queue<Item,std::vector<Item>,std::greater<Item>>heap;
@@ -483,7 +520,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         if(w.study_points.size()%2)throw std::invalid_argument("local water: invalid study points");
         auto delivered=annual;for(auto it=order.rbegin();it!=order.rend();++it){const int k=*it,r=sink[k]?spring[k]:receiver[k];if(r>=0)delivered[r]+=delivered[k];if(sink[k])delivered[k]=0;}
         int main=-1;for(size_t k=0;k<nc;++k)if(receiver[k]<0 && !sink[k] && (main<0 || delivered[k]>delivered[main]))main=int(k);
-        if(main>=0)selected.insert(basin[main]);
+        if(main>=0 && w.include_largest_surface_basin)selected.insert(basin[main]);
         for(size_t p=0;p<w.study_points.size();p+=2){const double x=w.study_points[p],z=w.study_points[p+1];int best=-1;double distance=1e100;
             for(size_t k=0;k<nc;++k){const auto&cell=m.cells[k];const double d=std::hypot(cell.x-x,cell.z-z);bool inside=false;
                 for(int ti:cell.triangles){const auto&t=m.triangles[ti];const auto&a=m.nodes[t.a];const auto&b=m.nodes[t.b];const auto&c=m.nodes[t.c];auto cross=[&](const LocalNode&p,const LocalNode&q){return(q.x-p.x)*(z-p.z)-(q.z-p.z)*(x-p.x);};const double ca=cross(a,b),cb=cross(b,c),cc=cross(c,a),eps=1e-8*t.area;if(std::min({ca,cb,cc})>=-eps || std::max({ca,cb,cc})<=eps){inside=true;break;}}
@@ -493,6 +530,11 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         bool changed=true;while(changed){changed=false;for(size_t k=0;k<nc;++k)if(sink[k] && spring[k]>=0 && selected.count(basin[k])!=selected.count(basin[spring[k]])){changed|=selected.insert(basin[k]).second;changed|=selected.insert(basin[spring[k]]).second;}
             if(w.source_passages)for(const auto&p:specs)if(selected.count(basin[p.inlet])!=selected.count(basin[p.spring])){
                 changed|=selected.insert(basin[p.inlet]).second;changed|=selected.insert(basin[p.spring]).second;
+            }
+            if(w.source_passages && with_cover)for(size_t i=0;i<specs.size();++i)for(const auto&p:source_cover[i]){
+                if(selected.count(basin[p.cell])!=selected.count(basin[specs[i].spring])){
+                    changed|=selected.insert(basin[p.cell]).second;changed|=selected.insert(basin[specs[i].spring]).second;
+                }
             }
         }
         for(size_t k=0;k<nc;++k)included[k]=selected.count(basin[k])!=0;
@@ -506,11 +548,14 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     std::vector<int>runoff_inlet(nc,-1),source_offsets(nc+1),source_cells;
     for(int k:order)if(included[k]){runoff_inlet[k]=(active[k] || sink[k])?k:(receiver[k]>=0?runoff_inlet[receiver[k]]:-1);if(runoff_inlet[k]>=0)++source_offsets[runoff_inlet[k]+1];}
     std::vector<LocalPipeRecord> pipes;
+    std::vector<CoveredStore> covered;
+    std::vector<std::pair<int,double>> restart_excess;
     if(!w.closed_return_cells.empty() || !specs.empty()){
         std::set<int> pending(w.closed_return_cells.begin(),w.closed_return_cells.end());
         if(pending.size()!=w.closed_return_cells.size())
             throw std::invalid_argument("local water: duplicate fast-path return control");
-        for(const auto&spec:specs){
+        for(size_t si=0;si<specs.size();++si){
+            const auto&spec=specs[si];
             const int s=spec.spring;
             if(w.source_passages && !included[s])continue;
             if(s<0 || s>=int(nc) || !included[s] || (!w.source_passages && !pending.insert(s).second) ||
@@ -527,7 +572,8 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                     }
                 }
             }
-            if(inlet<0 || inlet>=int(nc) || !included[inlet] || (!w.source_passages && spring[inlet]!=s) || !(bottom[inlet]>bottom[s]))
+            if(inlet<0 || inlet>=int(nc) || !included[inlet] || (!w.source_passages && spring[inlet]!=s) ||
+               (spec.covered_flux_m_s==0 && !(bottom[inlet]>bottom[s])))
                 throw std::invalid_argument("local water: finite passage requires a descending mapped intake");
             double length=w.source_passages?spec.mapped_length_m:0;
             for(int k=inlet;!w.source_passages && k!=s;){
@@ -537,7 +583,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 length+=std::hypot(a.x-b.x,a.z-b.z,bottom[k]-bottom[r]);k=r;
             }
             LocalPipeRecord p;
-            p.inlet=inlet;p.spring=s;p.inlet_z=bottom[inlet];p.spring_z=bottom[s];
+            p.inlet=inlet;p.spring=s;p.order_index=int(si);p.inlet_z=bottom[inlet];p.spring_z=bottom[s];
             p.manning_n=spec.manning_n;
             if(w.source_passages){
                 const auto&a=m.nodes[spec.inlet_node];const auto&b=m.nodes[spec.spring_node];
@@ -546,9 +592,44 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             }
             p.length_m=length*spec.length_factor;p.side_m=spec.side_m;p.capacity_m3=p.side_m*p.side_m*p.length_m;
             p.initial_m3=spec.initial_m3;
-            if(!(p.length_m>0 && p.initial_m3<=p.capacity_m3) || !std::isfinite(p.capacity_m3) ||
+            if(spec.covered_flux_m_s!=0){
+                if(!(spec.covered_flux_m_s>0 && spec.specific_yield>0 && spec.specific_yield<=m.porosity &&
+                     spec.ground_speed_m_s>0) || !std::isfinite(spec.covered_flux_m_s+spec.specific_yield+spec.ground_speed_m_s))
+                    throw std::invalid_argument("local water: invalid covered streambed material");
+                CoveredStore store;store.flux_m_s=spec.covered_flux_m_s;store.yield=spec.specific_yield;
+                if(w.source_passages)store.patches=std::move(source_cover[si]);
+                else for(size_t k=0;k<nc;++k)if(sink[k] && spring[k]==s){
+                    double soil=0;for(int ti:m.cells[k].triangles){const auto&t=m.triangles[ti];soil+=t.area*(m.nodes[t.a].soil+m.nodes[t.b].soil+m.nodes[t.c].soil)/3;}
+                    if(soil>0)store.patches.push_back({int(k),m.cells[k].area,soil});
+                }
+                double stock_space=0;for(const auto&patch:store.patches){p.recharge_area_m2+=patch.area;stock_space+=patch.soil_m3;}
+                if(!(stock_space>0 && p.recharge_area_m2>0))throw std::invalid_argument("local water: covered reach has no sediment inventory");
+                p.covered=true;p.mean_cover_m=stock_space/p.recharge_area_m2;p.capacity_m3=store.yield*stock_space;
+                if((!spec.initial_patch_m3.empty() && spec.initial_patch_m3.size()!=store.patches.size()) ||
+                   (p.initial_m3>0 && spec.initial_patch_m3.empty()))
+                    throw std::invalid_argument("local water: covered restart needs the individual sediment pore inventories");
+                for(size_t pi=0;pi<store.patches.size();++pi){
+                    auto&part=store.patches[pi];const double thickness=part.soil_m3/part.area;
+                    const auto&site=m.cells[part.cell];const auto&outlet=m.cells[s];
+                    part.base_z=bottom[part.cell]-thickness;part.capacity=store.yield*part.soil_m3;
+                    part.tau=store.yield*thickness/store.flux_m_s+std::hypot(site.x-outlet.x,site.z-outlet.z)/spec.ground_speed_m_s;
+                    if(!(part.tau>0))throw std::invalid_argument("local water: empty or zero-length covered store");
+                    part.stock=spec.initial_patch_m3.empty()?0.:spec.initial_patch_m3[pi];
+                    if(!(part.stock>=0 && part.stock<=part.capacity))throw std::invalid_argument("local water: invalid patch inventory");
+                    store.stock+=part.stock;p.residence_s+=part.tau*part.area/p.recharge_area_m2;p.covered_cells.push_back(part.cell);
+                }
+                if(!std::isfinite(p.residence_s) || p.initial_m3>p.capacity_m3 || (w.initial_volumes.empty() && p.initial_m3!=0))
+                    throw std::invalid_argument("local water: invalid covered groundwater stock");
+                if(std::fabs(store.stock-p.initial_m3)>std::max(1e-7,p.initial_m3*1e-10))
+                    throw std::invalid_argument("local water: covered patch stocks differ from supplied total");
+                store.record=p;covered.push_back(std::move(store));
+                continue;
+            }
+            const double excess=p.initial_m3-p.capacity_m3;
+            if(!(p.length_m>0 && excess<=std::max(1e-8,p.capacity_m3*1e-12)) || !std::isfinite(p.capacity_m3) ||
                (w.initial_volumes.empty() && p.initial_m3!=0.))
                 throw std::invalid_argument("local water: invalid finite passage inventory or length");
+            if(excess>0){restart_excess.emplace_back(inlet,excess);p.initial_m3=p.capacity_m3;}
             pipes.push_back(p);
         }
         std::set<int> found;
@@ -577,6 +658,8 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     for(size_t k=0;k<nc;++k)if(included[k]){result.model_cells.push_back(int(k));result.modeled_area_m2+=m.cells[k].area;}
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
     if((!w.initial_head_hi.empty() || !w.initial_head_lo.empty()) && (w.initial_head_hi.size()!=nc || w.initial_head_lo.size()!=nc))throw std::invalid_argument("local water: invalid compensated restart head size");
+    if(!(w.start_seconds>=0 && w.start_seconds<w.day_seconds) || (w.start_seconds>0 && w.initial_volumes.empty()))
+        throw std::invalid_argument("local water: fractional restart requires its physical inventory and an in-day time");
     result.runoff_inlet=runoff_inlet;
     auto& audit=result.region_audit;audit.cells=w.audit_cells;
     std::sort(audit.cells.begin(),audit.cells.end());
@@ -603,7 +686,9 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         normal_active[p.inlet]=1;normal_active[p.spring]=1;
         face_geometry.push_back({p.spring_z,p.spring_z,p.side_m,p.side_m,p.length_m,p.manning_n,p.side_m});
     }
+    for(const auto&store:covered)normal_active[store.record.spring]=1;
     if(!w.initial_volumes.empty())for(size_t k=0;k<nc;++k){const double v=w.initial_volumes[k];if(!(v>=0) || !std::isfinite(v) || (!included[k] && v>0) || (sink[k] && spring[k]<0 && v>0))throw std::invalid_argument("local water: invalid restart surface inventory");volume[k]=v;if(v>0 && !sink[k])normal_active[k]=1;}
+    for(const auto&entry:restart_excess)volume[entry.first]+=entry.second;
     std::vector<uint8_t>checkpoint_active(nc);
     for(int k:w.initial_active){if(k<0 || k>=int(nc) || !included[k] || (sink[k] && (spring[k]<0 || ground_rep[spring[k]]!=k)))throw std::invalid_argument("local water: invalid storage-control representative");checkpoint_active[k]=1;if(!sink[k])normal_active[k]=1;}
     if(w.resolve_surface)for(size_t k=0;k<nc;++k)if(included[k] && !sink[k])normal_active[k]=1;
@@ -637,7 +722,8 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         if(!std::isfinite(h.hi+h.lo) || h<bottom[r])throw std::invalid_argument("local water: invalid initial control head");
         for(int k:members[r]){const double geometric=curve(k).at(h)[0];if(!w.initial_volumes.empty() && std::fabs(geometric-volume[k])>std::max(1e-6,volume[k]*1e-8))throw std::invalid_argument("local water: restart head/surface-volume mismatch");if(w.initial_volumes.empty())volume[k]=geometric;level[k]=h;}
     }
-    result.initial=std::accumulate(volume.begin(),volume.end(),0.0);
+    auto covered_stock=[&](){double sum=0;for(const auto&s:covered)sum+=s.stock;return sum;};
+    result.initial=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock();
     for(size_t i=0;i<pipes.size();++i)pipes[i].initial_m3=volume[nc+i];
     if(!audit.cells.empty())audit.initial=sum_cells(audit.cells,volume);
     result.conduit_return.assign(nc,-2);int next_junction=int(nc);
@@ -649,6 +735,13 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         const int tank=next_junction++;
         finite_intake_edges.push_back(int(result.ground_from.size()));result.ground_from.push_back(p.inlet);result.ground_to.push_back(tank);
         finite_return_edges.push_back(int(result.ground_from.size()));result.ground_from.push_back(tank);result.ground_to.push_back(p.spring);
+    }
+    for(auto&store:covered){
+        const int tank=next_junction++;
+        for(auto&part:store.patches){
+            part.log_edge=int(result.ground_from.size());result.ground_from.push_back(part.cell);result.ground_to.push_back(tank);
+        }
+        store.log_return=int(result.ground_from.size());result.ground_from.push_back(tank);result.ground_to.push_back(store.record.spring);
     }
     result.mean_ground_transfer_m3s.assign(result.ground_from.size(),0);
     result.mean_transfer_m3s.assign(m.faces.size(),0);result.mean_absolute_transfer_m3s.assign(m.faces.size(),0);result.face_from.resize(m.faces.size());result.face_to.resize(m.faces.size());
@@ -691,23 +784,32 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 pipes[i].moment_return_m3s=q[0];pipes[i].moment_m3=volume[nc+i];
             }
         }
+        for(auto&store:covered){
+            auto&p=store.record;
+            p.moment_m3=store.stock;p.moment_return_m3s=0;p.moment_patch_m3.clear();
+            for(const auto&part:store.patches){
+                const double back=std::clamp((level[p.spring]-Head(part.base_z))*store.yield*part.area,0.,part.capacity);
+                p.moment_return_m3s+=std::max(0.,part.stock-back)/part.tau;p.moment_patch_m3.push_back(part.stock);
+            }
+        }
     };
     auto minimum_sample=[&](){
         if(result.minimum_volume.empty()){result.minimum_volume.assign(volume.begin(),volume.begin()+nc);result.minimum_stage.resize(nc);result.minimum_low.resize(nc);for(size_t k=0;k<nc;++k){result.minimum_stage[k]=level[k].hi;result.minimum_low[k]=level[k].lo;}}
         else for(size_t k=0;k<nc;++k){result.minimum_volume[k]=std::min(result.minimum_volume[k],volume[k]);if(level[k]<Head(result.minimum_stage[k],result.minimum_low[k])){result.minimum_stage[k]=level[k].hi;result.minimum_low[k]=level[k].lo;}}
         ++result.minimum_sampled_states;
     };
-    const double solve_stop=w.duration_seconds>0?std::min(nd*w.day_seconds,w.start_day*w.day_seconds+w.duration_seconds):nd*w.day_seconds;
+    const double solve_start=w.start_day*w.day_seconds+w.start_seconds;
+    const double solve_stop=w.duration_seconds>0?std::min(nd*w.day_seconds,solve_start+w.duration_seconds):nd*w.day_seconds;
     auto emit_frame=[&](int day,const std::vector<double>&high,const std::vector<int>&controls,double next_step,const std::vector<double>&low,double elapsed){
         if(pipes.empty())day_frame(day,high,volume,controls,next_step,low,elapsed);
         else day_frame(day,high,std::vector<double>(volume.begin(),volume.begin()+nc),controls,next_step,low,elapsed);
     };
     result.setup_seconds=std::chrono::duration<double>(Clock::now()-setup_start).count();
     for(size_t day=size_t(w.start_day);day<nd && day*w.day_seconds<solve_stop-1e-6;++day){
-        double elapsed=0,day_input=0,day_evap=0,day_seep=0,day_surface_out=0,day_ground_out=0,day_direct_out=0;int mode_rounds=0;
+        double elapsed=day==size_t(w.start_day)?w.start_seconds:0.,day_input=0,day_evap=0,day_seep=0,day_surface_out=0,day_ground_out=0,day_direct_out=0;int mode_rounds=0;
         const double interval_stop=std::min(w.day_seconds,solve_stop-day*w.day_seconds);
         if(result.minimum_sampled_states==0 && day>=size_t(std::max(0,w.evaluation_start_day)))minimum_sample();
-        bool midday_saved=false;if(int(day)==w.moment_day && w.moment_seconds==0)capture_moment(int(day));std::map<int,double>face_out;
+        bool midday_saved=false;if(int(day)==w.moment_day && w.moment_seconds==elapsed)capture_moment(int(day));std::map<int,double>face_out;
         std::vector<double>evap_depth(nc);
         independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)if(included[k] && heat[k]>0)evap_depth[k]=pet[k]*std::pow(std::max(0.0,w.temp_c[day]+lapse*(w.reference_height_m-height[k])/1000),1.514)/heat[k];});
         while(elapsed<interval_stop-1e-6){
@@ -729,8 +831,43 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             double direct=0,open_input=0;
             for(size_t k=0;k<nc;++k)if(included[k]){if(runoff_inlet[k]<0)direct+=runoff_source[k];if(sink[k] && spring[k]<0)open_input+=physical_input[k];}
             const double source_error=std::fabs(generated_runoff+direct_precip-sum_cells(order,physical_input)-direct);
+            std::vector<double>cover_loss,cover_credit,cover_ratio;
+            double returned_from_cover=0;
+            if(!covered.empty()){
+                cover_loss.resize(nc);cover_credit.resize(nc);cover_ratio.resize(nc);
+                for(auto&store:covered){
+                    const auto&p=store.record;
+                    store.release=0;
+                    for(auto&part:store.patches){
+                        const int k=part.cell;const double thickness=part.soil_m3/part.area;
+                        const double back=std::clamp((level[p.spring]-Head(part.base_z))*store.yield*part.area,0.,part.capacity);
+                        part.release=std::max(0.,part.stock-back)*(-std::expm1(-dt/part.tau));
+                        store.release+=part.release;
+                        const Head underside(part.base_z),aquifer=underside+part.stock/(store.yield*part.area);
+                        const double gate=thickness>0?std::clamp((level[k]-max_head(underside,aquifer))/thickness,0.,1.):0.;
+                        const double cell_wet=curve(k).at(level[k])[1];
+                        double wet_contact=cell_wet;
+                        if(cell_wet>0 && !part.polygons.empty()){
+                            wet_contact=0;
+                            for(auto[ti,mask]:part.polygons){
+                                const auto&t=m.triangles[ti];const auto&a=m.nodes[t.a];const auto&b=m.nodes[t.b];const auto&v=m.nodes[t.c];
+                                const auto area=local_wet_vertex_areas(t,{a.rock+a.soil,b.rock+b.soil,v.rock+v.soil},level[k].hi+level[k].lo);
+                                for(int j=0;j<3;++j)if(mask&(1<<j))wet_contact+=area[j];
+                            }
+                        }
+                        const double fraction=cell_wet>0?std::clamp(wet_contact/cell_wet,0.,1.):0.;
+                        // Basal seepage already pays for part of the observed
+                        // vertical flux; only the remaining rate feeds this store.
+                        const double request=gate*std::max(0.,store.flux_m_s*dt*wet_contact-fraction*requested_seep[k]);
+                        part.request_m3=std::min(request,std::max(0.,part.capacity-part.stock+part.release));
+                        cover_loss[k]+=part.request_m3;
+                    }
+                    cover_credit[p.spring]+=store.release;returned_from_cover+=store.release;
+                }
+            }
             independent(n,[&](size_t first,size_t last){for(size_t j=first;j<last;++j){const int rep=ids[j];old[j]=sum_cells(members[rep],volume);h[j]=guess[rep];
                 for(int k:members[rep])if(size_t(k)<nc){input[j]+=physical_input[k];requested_loss[j]+=requested_evap[k]+requested_seep[k];}
+                if(!covered.empty())for(int k:members[rep])if(size_t(k)<nc){input[j]+=cover_credit[k];requested_loss[j]+=cover_loss[k];}
                 loss[j]=std::min(requested_loss[j],old[j]+input[j]);
             }});
             if(dt>1 && std::accumulate(old.begin(),old.end(),0.0)==0 && std::accumulate(input.begin(),input.end(),0.0)>0){step=1;continue;}
@@ -900,7 +1037,16 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             std::vector<double>candidate_volume(volume.size()),physical_loss(nc),actual_evap(nc),actual_seep(nc);std::vector<Head>candidate_level;for(double value:physical_bottom)candidate_level.emplace_back(value);
             for(const auto&p:pipes)candidate_level.emplace_back(p.spring_z);
             double correction=0,scatter_error=0;
-            for(size_t j=0;j<n;++j){const int rep=ids[j];const double actual_loss=std::min(std::max(0.0,next[j]),loss[j]);next[j]=std::max(0.0,next[j]-actual_loss);const Head inverse=storage.level(rep,next[j],h[j]);correction=std::max(correction,std::fabs(inverse-h[j]));positive&=storage.scatter(rep,h[j],next[j],candidate_volume,candidate_level,scatter_error);const double ratio=requested_loss[j]>0?actual_loss/requested_loss[j]:0;for(int k:members[rep])if(size_t(k)<nc){actual_evap[k]=ratio*requested_evap[k];actual_seep[k]=ratio*requested_seep[k];physical_loss[k]=actual_evap[k]+actual_seep[k];}}
+            for(size_t j=0;j<n;++j){const int rep=ids[j];const double actual_loss=std::min(std::max(0.0,next[j]),loss[j]);next[j]=std::max(0.0,next[j]-actual_loss);const Head inverse=storage.level(rep,next[j],h[j]);correction=std::max(correction,std::fabs(inverse-h[j]));positive&=storage.scatter(rep,h[j],next[j],candidate_volume,candidate_level,scatter_error);const double ratio=requested_loss[j]>0?actual_loss/requested_loss[j]:0;for(int k:members[rep])if(size_t(k)<nc){actual_evap[k]=ratio*requested_evap[k];actual_seep[k]=ratio*requested_seep[k];physical_loss[k]=actual_evap[k]+actual_seep[k];if(!cover_ratio.empty())cover_ratio[k]=ratio;}}
+            for(size_t i=0;i<pipes.size();++i){
+                const auto&p=pipes[i];const double excess=candidate_volume[nc+i]-p.capacity_m3;
+                if(excess>0){
+                    // Scatter's conservative roundoff belongs on the wet
+                    // surface once the buried space reaches its physical cap.
+                    if(excess>std::max(1e-6,p.capacity_m3*1e-9))positive=false;
+                    candidate_volume[nc+i]=p.capacity_m3;candidate_volume[p.inlet]+=excess;
+                }
+            }
             if(!positive || correction>c.get("surface.gs_tol_m")){guess=level;step=dt*.5;++result.retries;if(step<.25)throw std::runtime_error("local water: surface stock/geometry mismatch");continue;}
             std::vector<double>ground_transfer(nc),spring_transfer(nc);double ground_out=0;
             for(size_t k=0;k<nc;++k)if(included[k] && sink[k]){ground_transfer[k]=volume[k]+physical_input[k]-physical_loss[k]-divergence[k]-candidate_volume[k];if(spring[k]<0)ground_out+=ground_transfer[k];else spring_transfer[spring[k]]+=ground_transfer[k];}
@@ -925,6 +1071,20 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                     result.mean_ground_transfer_m3s[finite_return_edges[i]]+=returned;
                 }
             }
+            for(auto&store:covered){
+                auto&p=store.record;double eaten=0,stock=0;
+                for(auto&part:store.patches){
+                    const double actual=part.request_m3*cover_ratio[part.cell];
+                    part.stock=std::clamp(part.stock+actual-part.release,0.,part.capacity);stock+=part.stock;
+                    eaten+=actual;ground_transfer[part.cell]+=actual;
+                    if(day>=size_t(std::max(w.start_day,w.evaluation_start_day)))result.mean_ground_transfer_m3s[part.log_edge]+=actual;
+                }
+                if(std::fabs(store.stock+eaten-store.release-stock)>std::max(1e-7,p.capacity_m3*1e-12))
+                    throw std::runtime_error("local water: covered groundwater exceeded its finite inventory");
+                store.stock=stock;
+                spring_transfer[p.spring]+=store.release;p.intake_m3+=eaten;p.return_m3+=store.release;
+                if(day>=size_t(std::max(w.start_day,w.evaluation_start_day)))result.mean_ground_transfer_m3s[store.log_return]+=store.release;
+            }
             for(size_t k=0;k<nc;++k)if(included[k]){double residual=volume[k]+physical_input[k]-physical_loss[k]-divergence[k]-candidate_volume[k];residual+=spring_transfer[k]-ground_transfer[k];if(cell_index[k]>=0 || sink[k])result.max_surface_balance_error=std::max(result.max_surface_balance_error,std::fabs(residual));}
             result.max_junction_balance_error=std::max(result.max_junction_balance_error,junction_error);result.max_spring_head_violation=std::max(result.max_spring_head_violation,head_violation);result.max_storage_scatter_error=std::max(result.max_storage_scatter_error,scatter_error);result.max_surface_jump=std::max(result.max_surface_jump,correction);
             // Observe ONLY accepted transfers. Rejected nonlinear/spring/front
@@ -948,25 +1108,32 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 for(size_t j=0;j<surface_edges;++j){const auto&e=edges[j];const double transfer=std::fabs(q[j])*dt;result.mean_transfer_m3s[e.face]+=q[j]*dt*e.orientation;result.mean_absolute_transfer_m3s[e.face]+=transfer;if(e.b>=0 && !e.one_way && transfer>0){const auto&fg=face_geometry[e.face];const Head head=q[j]>0?h[e.a]:h[e.b];const double d=head.difference(Head(fg.lo));if(d>0){const bool partial=head<fg.hi;const double width=partial?fg.length*d/(fg.hi-fg.lo):fg.length,area=partial?.5*width*d:fg.length*(d+head.difference(Head(fg.hi)))*.5;if(area>0 && width>0){const double froude=std::fabs(q[j])/(area*std::sqrt(9.81*area/width));result.maximum_surface_froude=std::max(result.maximum_surface_froude,froude);result.surface_face_transfer_m3+=transfer;if(froude>1)result.supercritical_face_transfer_m3+=transfer;}}}}
             }
             for(size_t j=0;j<surface_edges;++j)if(m.faces[edges[j].face].b<0)face_out[edges[j].face]+=q[j]*dt*edges[j].orientation;
-            day_input+=std::accumulate(input.begin(),input.end(),0.0)+open_input+direct;day_evap+=std::accumulate(actual_evap.begin(),actual_evap.end(),0.0);day_seep+=std::accumulate(actual_seep.begin(),actual_seep.end(),0.0);day_surface_out+=surface_out;day_ground_out+=ground_out;day_direct_out+=direct;
+            day_input+=std::accumulate(input.begin(),input.end(),0.0)+open_input+direct-returned_from_cover;day_evap+=std::accumulate(actual_evap.begin(),actual_evap.end(),0.0);day_seep+=std::accumulate(actual_seep.begin(),actual_seep.end(),0.0);day_surface_out+=surface_out;day_ground_out+=ground_out;day_direct_out+=direct;
             volume.swap(candidate_volume);level.swap(candidate_level);guess=level;elapsed+=dt;result.simulated_seconds+=dt;++result.substeps;step=std::min(max_step,dt*1.5);mode_rounds=0;
             if(day>=size_t(std::max(0,w.evaluation_start_day)))minimum_sample();
             if(int(day)==w.moment_day && result.moment_day<0 && std::fabs(elapsed-w.moment_seconds)<1e-6)capture_moment(int(day));
             if(day_frame && day>=size_t(std::max(0,w.evaluation_start_day)) && !midday_saved && std::fabs(elapsed-w.day_seconds*.5)<1e-6){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}emit_frame(int(day),high,ids,step,low,elapsed);midday_saved=true;}
         }
-        const double stock=std::accumulate(volume.begin(),volume.end(),0.0),day_out=day_surface_out+day_ground_out+day_direct_out;
+        const double stock=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock(),day_out=day_surface_out+day_ground_out+day_direct_out;
         result.total_storage.push_back(stock);result.exit_m3.push_back(day_out);result.input_m3.push_back(day_input);result.evap_m3.push_back(day_evap);result.seep_m3.push_back(day_seep);result.ground_external_m3.push_back(day_ground_out);result.direct_runoff_outlet_m3.push_back(day_direct_out);
         result.input+=day_input;result.evap+=day_evap;result.seep+=day_seep;result.outlet+=day_out;result.outlet_faces.emplace_back();result.outlet_volumes.emplace_back();for(const auto&entry:face_out){result.outlet_faces.back().push_back(entry.first);result.outlet_volumes.back().push_back(entry.second);}
         const bool snapshot=std::find(snapshots.begin(),snapshots.end(),int(day))!=snapshots.end(),frame=day_frame && (day>=size_t(std::max(0,w.evaluation_start_day)) || day%20==0 || day+1==nd);
         if(snapshot || frame){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}if(snapshot){result.stages.push_back(high);result.stages_low.push_back(low);result.volumes.emplace_back(volume.begin(),volume.begin()+nc);}if(frame)emit_frame(int(day),high,ids,step,low,elapsed);}
         if(progress)progress(int(day),stock,elapsed);
         for(size_t i=0;i<pipes.size();++i)pipes[i].day_end_m3.push_back(volume[nc+i]);
+        for(auto&store:covered)store.record.day_end_m3.push_back(store.stock);
     }
     for(size_t i=0;i<pipes.size();++i)pipes[i].final_m3=volume[nc+i];
     result.finite_pipes=std::move(pipes);
+    for(auto&store:covered){
+        store.record.final_m3=store.stock;
+        for(const auto&part:store.patches)store.record.final_patch_m3.push_back(part.stock);
+        result.finite_pipes.push_back(std::move(store.record));
+    }
+    std::sort(result.finite_pipes.begin(),result.finite_pipes.end(),[](const auto&a,const auto&b){return a.order_index<b.order_index;});
     result.cached_dry_member_queries=storage.dry_member_queries.load(std::memory_order_relaxed);
-    const double duration=solve_stop-std::max(w.start_day,w.evaluation_start_day)*w.day_seconds;
+    const double duration=solve_stop-std::max(solve_start,w.evaluation_start_day*w.day_seconds);
     for(auto&v:result.mean_transfer_m3s)v/=std::max(1.0,duration);for(auto&v:result.mean_absolute_transfer_m3s)v/=std::max(1.0,duration);for(auto&v:result.mean_ground_transfer_m3s)v/=std::max(1.0,duration);
-    result.final=std::accumulate(volume.begin(),volume.end(),0.0);result.residual=result.initial+result.input-result.evap-result.seep-result.outlet-result.final;return result;
+    result.final=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock();result.residual=result.initial+result.input-result.evap-result.seep-result.outlet-result.final;return result;
 }
 }

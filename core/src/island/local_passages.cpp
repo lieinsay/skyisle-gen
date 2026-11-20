@@ -6,7 +6,31 @@
 #include <stdexcept>
 
 namespace skyisle::island {
-std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const LocalWaterForcing&w){
+LocalBankSurvey::LocalBankSurvey(const LocalMesh&m):ox(INFINITY),oz(INFINITY),spacing(m.source_res){
+    double xmax=-INFINITY,zmax=-INFINITY;
+    for(const auto&v:m.nodes){ox=std::min(ox,v.x);oz=std::min(oz,v.z);xmax=std::max(xmax,v.x);zmax=std::max(zmax,v.z);}
+    columns=int(std::lround((xmax-ox)/spacing))+1;rows=int(std::lround((zmax-oz)/spacing))+1;
+    nodes.assign(size_t(columns)*rows,-1);
+    for(size_t k=0;k<m.nodes.size();++k){
+        const double u=(m.nodes[k].x-ox)/spacing,v=(m.nodes[k].z-oz)/spacing;
+        const int i=int(std::lround(u)),j=int(std::lround(v));
+        if(std::fabs(i-u)<1e-7 && std::fabs(j-v)<1e-7)nodes[j*columns+i]=int(k);
+    }
+}
+double LocalBankSurvey::elevation(double x,double z,const std::vector<double>&ground)const{
+    const double u=(x-ox)/spacing,v=(z-oz)/spacing;
+    const int i=int(std::floor(u)),j=int(std::floor(v));
+    if(i<0 || j<0 || i+1>=columns || j+1>=rows)return NAN;
+    double h=0;
+    for(int y=0;y<2;++y)for(int a=0;a<2;++a){
+        const double w=(a?u-i:1-u+i)*(y?v-j:1-v+j);
+        if(w==0)continue;
+        const int k=nodes[(j+y)*columns+i+a];if(k<0)return NAN;h+=w*ground[k];
+    }
+    return h;
+}
+std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const LocalWaterForcing&w,
+        std::vector<int>*node_bands,std::vector<std::vector<double>>*daily_band_response){
     const size_t days=w.rain_mm.size();
     if(!days || days!=w.temp_c.size() || !(w.climate_rain_mm>0) || w.reference_temp_c.empty())
         throw std::invalid_argument("forming flow: missing actual climate history");
@@ -15,15 +39,19 @@ std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const 
     const int bands=std::max(1,c.geti("rivers.bands"));
     struct Band {double annual=0,height=0,baseflow=0;};
     std::vector<Band> groups(LI_COUNT*bands);
+    if(node_bands){node_bands->clear();node_bands->reserve(m.nodes.size());}
     double low=INFINITY,high=-INFINITY,annual=0;
     for(const auto&n:m.nodes){low=std::min(low,n.rock+n.soil);high=std::max(high,n.rock+n.soil);}
     for(const auto&n:m.nodes){
         const double z=n.rock+n.soil,v=n.runoff_mm*.001*n.area;
         const int li=lith_at(n.rock,n.top,n.floor,m.strat);
-        auto&g=groups[li*bands+std::min(bands-1,int(bands*(z-low)/std::max(1.,high-low)))];
+        const int bin=li*bands+std::min(bands-1,int(bands*(z-low)/std::max(1.,high-low)));
+        if(node_bands)node_bands->push_back(bin);
+        auto&g=groups[bin];
         g.annual+=v;g.height+=v*z;g.baseflow+=v*n.bfi;annual+=v;
     }
     std::vector<double> factors(days);
+    if(daily_band_response)daily_band_response->assign(groups.size(),std::vector<double>(days));
     if(annual==0)return factors;
     const auto&recession=c.list("water.recession_days");
     const double fast_fraction=-std::expm1(-1/c.get("rivers.quick_min_days"));
@@ -42,6 +70,7 @@ std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const 
             snow-=melt;liquid=(liquid+melt)/w.climate_rain_mm;
             fast+=(1-base)*liquid;slow+=base*liquid;
             const double delivered=fast_fraction*fast+slow_fraction*slow;
+            if(daily_band_response)(*daily_band_response)[i][day]=delivered;
             fast*=1-fast_fraction;slow*=1-slow_fraction;
             factors[day]+=g.annual/annual*delivered*double(w.reference_temp_c.size());
         }
@@ -50,7 +79,7 @@ std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const 
 }
 
 LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
-        const std::vector<uint8_t>&lith,const std::vector<double>&z,const Config&c,double rbar){
+        const std::vector<uint8_t>&lith,const std::vector<double>&z,const Config&c,double rbar,const LocalBankSurvey*banks){
     const size_t n=m.nodes.size();
     const double side=c.get("local.passage_side_m"),roughness=c.get("local.passage_manning_n");
     const double year=c.get("local.seconds_per_year"),exponent=c.get("surface.spl_m");
@@ -73,9 +102,24 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
         endpoint[k]=lith[j]==LI_LIME?endpoint[j]:j;
         length_to_exit[k]=std::hypot(r.length[k],z[k]-z[j])+(lith[j]==LI_LIME?length_to_exit[j]:0.);
     }
+    const double flux=c.get("local.covered_flux_m_s",0.);
+    if(!(flux>=0) || !std::isfinite(flux))throw std::invalid_argument("forming flow: invalid bed infiltration rate");
+    const double minimum_cover=flux>0?c.list("hydro.reach_lith_grain_mm").at(LI_LIME-1)*.001:0.;
+    std::vector<double> resolved_bottom;
+    if(banks && flux>0){
+        resolved_bottom.assign(n,-INFINITY);
+        for(const auto&t:m.triangles){
+            const double low=std::min({z[t.a],z[t.b],z[t.c]});
+            for(int k:{t.a,t.b,t.c})resolved_bottom[k]=std::max(resolved_bottom[k],low);
+        }
+    }
+    int unresolved=0;
     auto offer=[&](int k,double supply,bool contact){
         const int e=endpoint[k];
         if(e<0 || e==k || z[k]<=z[e] || area[k]<min_area)return;
+        if(!resolved_bottom.empty() && m.nodes[k].soil<minimum_cover && resolved_bottom[k]<=z[e]+tolerance){
+            ++unresolved;return;
+        }
         // Prefer a resolved external stream entering the carbonate layer.
         // In its absence use an actual enclosed floor, not all carbonate cells.
         if((contact && !allogenic[e]) || (contact==bool(allogenic[e]) && supply>score[e])){
@@ -93,12 +137,51 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
     }
     LocalPassageRouting o;
     o.destination.assign(n,-1);o.capacity_m3s.resize(n);o.length_m.resize(n);o.surface_m3yr.resize(n);
+    o.covered_inlet.resize(n);o.cover_owner.assign(n,-1);
     o.captured_m3yr.resize(n);o.area_power.resize(n);
+    o.unresolved_open_candidates=unresolved;
     for(size_t e=0;e<n;++e)if(inlet[e]>=0 && side>0){
         const int k=inlet[e];o.destination[k]=int(e);
         o.length_m[k]=length_to_exit[k];
-        o.capacity_m3s[k]=side*side*std::pow(side/4,2./3)*std::sqrt((z[k]-z[e])/length_to_exit[k])/roughness;
+        o.covered_inlet[k]=flux>0 && m.nodes[k].soil>=minimum_cover;
+        if(!o.covered_inlet[k])o.capacity_m3s[k]=side*side*std::pow(side/4,2./3)*std::sqrt((z[k]-z[e])/length_to_exit[k])/roughness;
         if(allogenic[e])++o.contacts;else ++o.depressions;
+    }
+    if(flux>0)for(size_t k=0;k<n;++k)if(endpoint[k]>=0){
+        const int portal=inlet[endpoint[k]];
+        if(portal>=0 && o.covered_inlet[portal] && m.nodes[k].soil>=minimum_cover &&
+           (area[k]>=min_area || r.filled[k]-z[k]>tolerance)){
+            o.cover_owner[k]=portal;
+            // Formation uses the entire control area as a conservative
+            // possible wetted footprint; weather replay integrates wet area.
+            o.capacity_m3s[k]=flux*m.nodes[k].area;
+        }
+    }
+    std::vector<int>carrier;
+    std::vector<double>width_coefficient,area_ceiling;
+    if(banks && flux>0){
+        carrier.assign(n,-1);width_coefficient.resize(n);area_ceiling.resize(n);
+        std::vector<double> group_area(n);
+        for(size_t i=0;i<n;++i)if(o.cover_owner[i]>=0)group_area[o.cover_owner[i]]+=m.nodes[i].area;
+        for(size_t p=0;p<n;++p)if(o.covered_inlet[p]){
+            const int e=o.destination[p];const double reach_slope=(z[p]-z[e])/length_to_exit[p];
+            for(int k=int(p);k!=e;k=r.receiver[k]){
+                const int j=r.receiver[k];if(j<0)throw std::logic_error("covered channel left before its return");
+                if(o.cover_owner[k]!=int(p))continue;
+                carrier[k]=int(p);
+                const double dx=r.length[k],offset=m.source_res;
+                area_ceiling[k]=group_area[p]*dx/length_to_exit[p];
+                const double nx=-(m.nodes[j].z-m.nodes[k].z)/dx,nz=(m.nodes[j].x-m.nodes[k].x)/dx;
+                const double left=banks->elevation(m.nodes[k].x+offset*nx,m.nodes[k].z+offset*nz,z)-z[k];
+                const double right=banks->elevation(m.nodes[k].x-offset*nx,m.nodes[k].z-offset*nz,z)-z[k];
+                if(!(left>tolerance && right>tolerance)){++o.unconfined_bank_sections;continue;}
+                const double l=offset/left,b=offset/right,top=l+b;
+                const double perimeter=std::hypot(1.,l)+std::hypot(1.,b);
+                const double K=.5*top*std::pow(.5*top/perimeter,2./3)*std::sqrt(reach_slope)/c.get("hydro.reach_manning_n");
+                width_coefficient[k]=top*std::pow(1./K,3./8);
+                ++o.bounded_bank_sections;
+            }
+        }
     }
     const double own=std::accumulate(rain.begin(),rain.end(),0.);
     std::vector<double> q(n);
@@ -109,9 +192,17 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
         std::fill(q.begin(),q.end(),0.);
         for(auto it=r.order.rbegin();it!=r.order.rend();++it){
             const int k=*it,j=r.receiver[k];double available=q[k]+rain[k]*factors[b];
-            if(o.destination[k]>=0){
-                const double lost=std::min(available,o.capacity_m3s[k]*year);
-                q[o.destination[k]]+=lost;o.captured_m3yr[k]+=weights[b]*lost;available-=lost;
+            const int covered=carrier.empty()?o.cover_owner[k]:carrier[k];
+            const int target=covered>=0?o.destination[covered]:!o.covered_inlet[k]?o.destination[k]:-1;
+            if(target>=0 && target!=k){
+                double capacity=o.capacity_m3s[k];
+                if(covered>=0 && !carrier.empty()){
+                    const double wet=width_coefficient[k]>0?
+                        width_coefficient[k]*std::pow(available/year,3./8)*r.length[k]:area_ceiling[k];
+                    capacity=flux*std::min(wet,area_ceiling[k]);
+                }
+                const double lost=std::min(available,capacity*year);
+                q[target]+=lost;o.captured_m3yr[k]+=weights[b]*lost;available-=lost;
             }
             if(j>=0)q[j]+=available;else export_q+=available;
             o.surface_m3yr[k]+=weights[b]*available;
@@ -121,5 +212,65 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
         o.max_budget_difference_m3yr=std::max(o.max_budget_difference_m3yr,std::fabs(export_q-own*factors[b]));
     }
     return o;
+}
+
+LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const LocalWaterForcing&w,const std::vector<int>&gauges){
+    if(c.get("local.covered_flux_m_s",0)>0)throw std::invalid_argument("supply screen: diffuse bank stores require explicit wet areas");
+    if(!(w.day_seconds>0) || !std::isfinite(w.day_seconds))throw std::invalid_argument("supply screen: invalid day");
+    const size_t n=m.nodes.size(),days=w.rain_mm.size();const double dt=w.day_seconds;
+    std::vector<double> z(n),area(n),pond(n);std::vector<uint8_t> lith(n),special(n);
+    double water=0,land=0;
+    for(size_t k=0;k<n;++k){
+        const auto&v=m.nodes[k];z[k]=v.rock+v.soil;area[k]=v.area;lith[k]=lith_at(v.rock,v.top,v.floor,m.strat);
+        water+=v.runoff_mm*.001*v.area;land+=v.area;
+    }
+    const auto r=local_routes(m,z);
+    const auto passages=local_route_passages(m,r,lith,z,c,std::max(1e-6,water/land));
+    for(size_t k=0;k<n;++k){
+        if(passages.destination[k]>=0){special[k]=1;special[passages.destination[k]]=1;}
+        if(r.receiver[k]<0)special[k]=1;
+        pond[k]=std::max(0.,r.filled[k]-z[k])*area[k];
+    }
+    for(int g:gauges){if(g<0 || size_t(g)>=n)throw std::invalid_argument("supply screen: gauge outside terrain");special[g]=1;}
+    for(auto it=r.order.rbegin();it!=r.order.rend();++it){
+        const int k=*it,j=r.receiver[k];if(j>=0){area[j]+=area[k];pond[j]+=pond[k];}
+    }
+    std::vector<int> index(n,-1),controls,bins;
+    for(int k:r.order){
+        if(special[k]){index[k]=int(controls.size());controls.push_back(k);}
+        else index[k]=index[r.receiver[k]];
+    }
+    std::vector<std::vector<double>> climate;
+    local_runoff_factors(m,c,w,&bins,&climate);
+    std::vector<std::vector<double>> weights(controls.size(),std::vector<double>(climate.size()));
+    for(size_t k=0;k<n;++k)weights[index[k]][bins[k]]+=m.nodes[k].area*m.nodes[k].runoff_mm*.001;
+    LocalSupplySeries out;out.graph_nodes=int(controls.size());out.flow_m3s.resize(gauges.size(),std::vector<double>(days));
+    for(int g:gauges){out.geometric_pond_m3.push_back(pond[g]);out.topographic_area_m2.push_back(area[g]);}
+    std::vector<double> routed(controls.size()),surface(controls.size()),stock(controls.size());
+    const double side=c.get("local.passage_side_m");
+    for(size_t day=0;day<days;++day){
+        double inputs=0,exits=0;const double old=std::accumulate(stock.begin(),stock.end(),0.);
+        for(size_t i=0;i<controls.size();++i){
+            double v=0;for(size_t b=0;b<climate.size();++b)v+=weights[i][b]*climate[b][day];
+            routed[i]=v;inputs+=v;
+        }
+        for(size_t p=controls.size();p-->0;){
+            const int k=controls[p];double available=routed[p];
+            if(passages.destination[k]>=0){
+                const double rate=passages.capacity_m3s[k],maximum=side*side*passages.length_m[k];
+                const double uptake=std::min(available,rate*dt);available-=uptake;
+                const double tau=maximum/rate,decay=std::exp(-dt/tau);
+                const double next=std::min(maximum,stock[p]*decay+uptake/dt*tau*(-std::expm1(-dt/tau)));
+                routed[index[passages.destination[k]]]+=stock[p]+uptake-next;stock[p]=next;
+            }
+            surface[p]=available/dt;
+            if(r.receiver[k]>=0)routed[index[r.receiver[k]]]+=available;else exits+=available;
+        }
+        for(size_t g=0;g<gauges.size();++g)out.flow_m3s[g][day]=surface[index[gauges[g]]];
+        const double end=std::accumulate(stock.begin(),stock.end(),0.);
+        out.max_day_residual_m3=std::max(out.max_day_residual_m3,std::fabs(old+inputs-exits-end));
+        out.input_m3+=inputs;out.exit_m3+=exits;out.final_pipe_m3=end;
+    }
+    return out;
 }
 }

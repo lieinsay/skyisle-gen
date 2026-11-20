@@ -190,6 +190,26 @@ LocalDepression local_depression(const LocalMesh&m,int node) {
     while(!pending.empty()){const int k=pending.back();pending.pop_back();result.nodes.push_back(k);for(int p=m.offsets[k];p<m.offsets[k+1];++p){const int j=m.adjacent[p];if(!closed[j] && ground[j]<result.spill_level){closed[j]=1;pending.push_back(j);}}}
     std::sort(result.nodes.begin(),result.nodes.end());return result;
 }
+// Integrate each linear vertex basis over the actual inundated polygon. The
+// disjoint shares are used for both seepage and exchange of mobile sediment.
+std::array<double,3> local_wet_vertex_areas(const LocalTriangle&t,const std::array<double,3>&bed,double head){
+    using Weight=std::array<double,3>;
+    if(head<=std::min({bed[0],bed[1],bed[2]}))return {};
+    if(head>=std::max({bed[0],bed[1],bed[2]}))return {t.area/3,t.area/3,t.area/3};
+    std::array<Weight,4> polygon{};int n=0;
+    for(int i=0;i<3;++i){
+        const int j=(i+1)%3;const bool a=bed[i]<head,b=bed[j]<head;
+        if(a){Weight point{};point[i]=1;polygon[n++]=point;}
+        if(a!=b){const double f=(head-bed[i])/(bed[j]-bed[i]);Weight point{};point[i]=1-f;point[j]=f;polygon[n++]=point;}
+    }
+    Weight result{};
+    for(int j=1;j+1<n;++j){
+        const auto&a=polygon[0];const auto&b=polygon[j];const auto&c=polygon[j+1];
+        const double area=t.area*std::fabs((b[1]-a[1])*(c[2]-a[2])-(c[1]-a[1])*(b[2]-a[2]));
+        for(int i=0;i<3;++i)result[i]+=area*(a[i]+b[i]+c[i])/3;
+    }
+    return result;
+}
 std::vector<WaterBedFace> local_faces(const LocalMesh&m,const std::vector<double>&stage) {
     if(!stage.empty() && stage.size()!=m.cells.size())throw std::invalid_argument("local faces: stage/cell mismatch");
     std::vector<WaterBedFace> out;out.reserve(m.triangles.size());
@@ -275,6 +295,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     std::vector<uint8_t>lith(n),wet(n),losing(n);std::vector<int>destination(n),spring(n);
     const bool karst=c.get("surface.karst",0)!=0,finite=c.has("local.passage_side_m");
     if(finite && !karst)throw std::invalid_argument("local evolution: finite passage scenario requires karst routing");
+    std::unique_ptr<LocalBankSurvey> channel_banks;
+    if(c.get("local.survey_wetted_width",0)!=0)channel_banks=std::make_unique<LocalBankSurvey>(m);
     Rng rng=entity_rng(seed,ISLAND_STREAM,"local-conservative-surface:"+std::to_string(m.island));
     std::unique_ptr<LocalRunout> slope_events;
     if(c.get("local.slope_runout",0)!=0)slope_events=std::make_unique<LocalRunout>(m,c,seed);
@@ -287,13 +309,13 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         std::fill(Q.begin(),Q.end(),0);
         LocalPassageRouting passages;
         if(finite){
-            passages=local_route_passages(m,route,lith,z,c,rbar);
+            passages=local_route_passages(m,route,lith,z,c,rbar,channel_banks.get());
             Q.swap(passages.surface_m3yr);
             for(size_t k=0;k<n;++k){
                 // Gravel remains on the surface while at least one formative
                 // flow class traverses the inlet. A wholly losing inlet uses
                 // the existing bounded deposition and sediment bypass rule.
-                losing[k]=passages.destination[k]>=0 && Q[k]==0;
+                losing[k]=passages.destination[k]>=0 && !passages.covered_inlet[k] && Q[k]==0;
                 destination[k]=losing[k]?passages.destination[k]:route.receiver[k];
             }
         }else{
@@ -490,6 +512,10 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         if(finite){
             led.max_forming_water_error_m3yr=std::max(led.max_forming_water_error_m3yr,passages.max_budget_difference_m3yr);
             led.last_passage_contacts=passages.contacts;led.last_passage_depressions=passages.depressions;
+        }
+        if(c.get("local.record_final_bedload",0)!=0 && time+dt>=end-1e-8){
+            led.final_sediment_receiver=destination;
+            led.final_bed_solid_in_m3yr=previous;led.final_bed_solid_out_m3yr=out;
         }
         time+=dt;led.years=time;dt=std::min(nominal,dt*2);
         if(progress && (led.steps%10==0 || time>=end-1e-8))progress(led.steps,time);

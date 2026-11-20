@@ -16,6 +16,7 @@ struct LocalNode {
     int source_cell=-1;bool boundary=false;
 };
 struct LocalTriangle {int a=0,b=0,c=0,cell=0;double area=0;};
+std::array<double,3> local_wet_vertex_areas(const LocalTriangle&,const std::array<double,3>& bed,double head);
 struct LocalEdge {int a=0,b=0;double length=0,width=0;};
 struct LocalCell {std::vector<int> vertices,triangles;double x=0,z=0,area=0;int source_cell=-1;};
 struct LocalFace {int a=-1,b=-1,u=0,v=0;double length=0,distance=0;};
@@ -70,6 +71,8 @@ struct LocalSolidLedger {
     std::vector<LocalSlideRecord> slide_events;
     double max_slide_mass_error_m3=0,max_slide_travel_m=0;
     int deposited_slides=0,exported_slides=0;
+    std::vector<int> final_sediment_receiver;
+    std::vector<double> final_bed_solid_in_m3yr,final_bed_solid_out_m3yr;
     int steps=0,retries=0,bank_events=0;
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,
@@ -82,21 +85,29 @@ struct LocalPipeSpec {
     double side_m=0,manning_n=0,length_factor=1,initial_m3=0;
     int inlet_node=-1,spring_node=-1;
     double mapped_length_m=0;
+    double covered_flux_m_s=0,specific_yield=0,ground_speed_m_s=0;
+    std::vector<int> covered_nodes;
+    std::vector<double> initial_patch_m3;
 };
 struct LocalPipeRecord {
-    int spring=-1,inlet=-1;
+    int spring=-1,inlet=-1,order_index=-1;
     double length_m=0,inlet_z=0,spring_z=0,side_m=0,capacity_m3=0,manning_n=0;
     double initial_m3=0,final_m3=0,intake_m3=0,return_m3=0;
     double moment_m3=0,moment_return_m3s=0;
     std::vector<double> day_end_m3;
     int inlet_node=-1,spring_node=-1;
     double inlet_to_cell_floor_m=0,spring_to_cell_floor_m=0;
+    bool covered=false;
+    double recharge_area_m2=0,mean_cover_m=0,residence_s=0;
+    std::vector<int> covered_cells;
+    std::vector<double> final_patch_m3,moment_patch_m3;
 };
 struct LocalWaterForcing {
     std::vector<double> rain_mm,temp_c,reference_temp_c;
     double climate_rain_mm=0,reference_height_m=0,lapse_c_km=0,day_seconds=86400;
     int evaluation_start_day=0;
     int start_day=0;
+    double start_seconds=0;
     double initial_level_z=std::numeric_limits<double>::quiet_NaN();
     std::vector<double> initial_volumes;
     std::vector<double> initial_head_hi,initial_head_lo;
@@ -106,6 +117,7 @@ struct LocalWaterForcing {
     // Numerical control-set choice; catchment source targets do not depend on it.
     bool resolve_surface=true;
     std::vector<double> study_points;
+    bool include_largest_surface_basin=true;
     std::vector<int> extra_basins;
     int moment_day=-1;
     double moment_seconds=0;
