@@ -41,6 +41,7 @@ add_library(skyisle_core STATIC
     src/island/local_passages.cpp
     src/island/local_runout.cpp
     src/island/local_bedload.cpp
+    src/island/accepted_bedload.cpp
     src/island/reach_landform.cpp
     src/island/reach_drainage.cpp
     src/island/colluvial_storm.cpp

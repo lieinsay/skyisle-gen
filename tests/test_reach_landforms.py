@@ -78,6 +78,23 @@ def test_two_rock_reconstructions_cannot_create_unsupported_detail():
     assert np.all(np.abs(dz) <= np.minimum(abs(a), abs(b))+1e-9)
 
 
+def test_accepted_sediment_is_passive_for_water_and_respects_finite_stock():
+    m = fixture(1); s = m.state(); n = s['nodes']; nc = len(s['cell_metrics'])
+    w = dict(forcing(1), duration_seconds=50., moment_day=0, moment_seconds=50.)
+    options = dict(sediment_cells=np.arange(nc), sediment_feed_faces=np.empty(0,int), immobile_soil_m=n[:,3]-.02,
+                   grain_m=.001, skin_fraction=.7, feed_solid_m3_per_water_m3=0.)
+    before = m.water(w, config(), [], initial_depth=.8, max_step_seconds=25.)
+    after = m.water(dict(w, **options), config(), [], initial_depth=.8, max_step_seconds=25.)
+    np.testing.assert_array_equal(before['moment_volume'], after['moment_volume'])
+    dz = after['sediment_change_m']; solid = 1.-s['porosity']
+    assert after['sediment_routed_m3'] > 0 and np.all(dz>=-.02-1e-9)
+    assert abs(dz@n[:,6]*solid+after['sediment_out_m3'])<1e-7
+    assert abs(after['sediment_residual_m3'])<1e-7
+    options['immobile_soil_m']=n[:,3].copy()
+    locked=m.water(dict(w,**options),config(),[],initial_depth=.8,max_step_seconds=25.)
+    np.testing.assert_array_equal(locked['sediment_change_m'], np.zeros(len(n)))
+
+
 def test_slope_stores_close_water_and_solids_for_wet_and_dry_material():
     m=fixture(1); state=m.state(); n=state['nodes']; n[:,2]=50.+.57*n[:,0]; n[:,3]=2.; n[:,7]=n[:,8]; n[:,10]=.9
     m=_core.local_mesh_restore(state); w=forcing(3); w['rain_mm']=[300.]*3

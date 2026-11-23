@@ -157,6 +157,10 @@ struct LocalWaterForcing {
     // Passive physical-surface control region. It never changes the solve.
     std::vector<int> audit_cells;
     bool audit_daily=false;
+    // Optional finite coarse-material inventory on selected physical cells.
+    std::vector<int> sediment_cells,sediment_feed_faces;
+    std::vector<double> immobile_soil_m;
+    double grain_m=0,skin_fraction=0,feed_solid_m3_per_water_m3=0;
     // Diagnostic interception of a complete mapped fast path. Its existing
     // rainfall / hillslope inlets stay fixed while the surface is released.
     std::vector<int> closed_return_cells;
@@ -172,6 +176,10 @@ struct LocalWaterRegionLedger {
 };
 struct LocalWaterResult {
     LocalWaterRegionLedger region_audit;
+    std::vector<double> sediment_change_m;
+    double sediment_in_m3=0,sediment_out_m3=0,sediment_routed_m3=0,sediment_residual_m3=0;
+    double sediment_max_change_m=0,sediment_supercritical_water_m3=0,sediment_wet_face_water_m3=0;
+    double sediment_feed_water_m3=0,sediment_free_overfall_water_m3=0;
     std::vector<LocalPipeRecord> finite_pipes;
     std::vector<int> snapshot_days;
     std::vector<std::vector<double>> stages,volumes;

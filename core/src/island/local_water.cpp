@@ -1,5 +1,6 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/build.hpp"
+#include "accepted_bedload.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -673,6 +674,8 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         for(size_t d=0;d<nd;++d){const double t=w.temp_c[d]+lapse*(w.reference_height_m-bh)/1000;double liquid=t<=c.get("rivers.snow_t_c")?0:w.rain_mm[d];if(t<=c.get("rivers.snow_t_c"))snow+=w.rain_mm[d];const double melt=std::min(snow,c.get("rivers.ddf_mm")*std::max(0.0,t-c.get("rivers.melt_t_c")));snow-=melt;liquid+=melt;fast+=(1-bf)*liquid/w.climate_rain_mm;slow+=bf*liquid/w.climate_rain_mm;response[b][d]=af*fast+as*slow;fast*=1-af;slow*=1-as;}}
     std::vector<double>heat(nc);independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)for(double t:w.reference_temp_c)heat[k]+=std::pow(std::max(0.0,t+lapse*(w.reference_height_m-height[k])/1000),1.514);});
     LocalWaterResult result;result.snapshot_days=snapshots;std::sort(result.snapshot_days.begin(),result.snapshot_days.end());result.snapshot_days.erase(std::unique(result.snapshot_days.begin(),result.snapshot_days.end()),result.snapshot_days.end());
+    std::unique_ptr<AcceptedBedload> sediment;
+    if(!w.sediment_cells.empty())sediment=std::make_unique<AcceptedBedload>(m,w,result,manning);
     result.full_domain_area_m2=total_area;result.selected_basins.assign(selected.begin(),selected.end());
     for(size_t k=0;k<nc;++k)if(included[k]){result.model_cells.push_back(int(k));result.modeled_area_m2+=m.cells[k].area;}
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
@@ -1108,6 +1111,11 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             result.max_junction_balance_error=std::max(result.max_junction_balance_error,junction_error);result.max_spring_head_violation=std::max(result.max_spring_head_violation,head_violation);result.max_storage_scatter_error=std::max(result.max_storage_scatter_error,scatter_error);result.max_surface_jump=std::max(result.max_surface_jump,correction);
             // Observe ONLY accepted transfers. Rejected nonlinear/spring/front
             // attempts never enter this passive physical-surface ledger.
+            if(sediment && int(day)>=w.evaluation_start_day){
+                for(size_t j=0;j<surface_edges;++j){const auto& e=edges[j];const auto& f=m.faces[e.face];
+                    sediment->face(e.face,q[j]*e.orientation,candidate_level[f.a].hi,f.b>=0?candidate_level[f.b].hi:0.,dt);}
+                sediment->advance();
+            }
             if(!audit.cells.empty()){
                 const double old_stock=sum_cells(audit.cells,volume),new_stock=sum_cells(audit.cells,candidate_volume);
                 const double incoming=sum_cells(audit.cells,physical_input),evap=sum_cells(audit.cells,actual_evap),seep=sum_cells(audit.cells,actual_seep);
@@ -1154,6 +1162,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     result.cached_dry_member_queries=storage.dry_member_queries.load(std::memory_order_relaxed);
     const double duration=solve_stop-std::max(solve_start,w.evaluation_start_day*w.day_seconds);
     for(auto&v:result.mean_transfer_m3s)v/=std::max(1.0,duration);for(auto&v:result.mean_absolute_transfer_m3s)v/=std::max(1.0,duration);for(auto&v:result.mean_ground_transfer_m3s)v/=std::max(1.0,duration);
+    if(sediment)sediment->finish();
     result.final=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock();result.residual=result.initial+result.input-result.evap-result.seep-result.outlet-result.final;return result;
 }
 }
