@@ -20,6 +20,7 @@ struct ReachLandformSurvey {
     std::vector<double> owned_area;
     ReachDrainageSupport drainage;
     std::vector<int> local_section;
+    std::vector<double> curvature_per_m;
 };
 struct ReachLandformForcing {
     std::vector<double> discharge, frequency;
@@ -28,6 +29,7 @@ struct ReachLandformForcing {
     double seconds_per_year=336.*86400., bedload_supply_m3yr=0;
     double carbonate_kg_m3=0, equilibrium_kg_m3=0, mineral_transfer_m_s=0;
     double upstream_activated_fraction=0, outlet_slope=0, mineral_wear_m3_j=0;
+    double secondary_flow_factor=0, grain_friction_tangent=0;
     bool move_gravel=true,record_stages=false;
 };
 struct ReachLandformResult {
@@ -36,6 +38,7 @@ struct ReachLandformResult {
     double years=0, gravel_in=0, gravel_out=0, mineral_in_kg=0, mineral_out_kg=0;
     double mineral_precipitated_m3=0,mineral_eroded_m3=0,gravel_residual=0,mineral_residual=0;
     double max_single_change=0, wet_lateral_edge_ratio=0;
+    double transverse_solid_m3=0;
     int steps=0;
 };
 struct ReachWaterSurvey {

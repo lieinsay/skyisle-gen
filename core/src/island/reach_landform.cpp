@@ -1,6 +1,7 @@
 #include "skyisle/island/reach_landform.hpp"
 #include "skyisle/island/local_bedload.hpp"
 #include "section_rating.hpp"
+#include "reach_lateral_load.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -35,6 +36,11 @@ void check_survey(const ReachLandformSurvey& s,const ReachLandformForcing& f,
         throw std::invalid_argument("reach formation: inconsistent measured reach boundary");
     for(double q:f.local_discharge)if(!(q>=0 && std::isfinite(q)))throw std::invalid_argument("reach formation: invalid station discharge");
     for(double h:f.downstream_stage)if(!std::isfinite(h))throw std::invalid_argument("reach formation: invalid measured downstream stage");
+    if(!s.curvature_per_m.empty()){
+        if(s.curvature_per_m.size()!=nr || !(f.secondary_flow_factor>=0 && f.grain_friction_tangent>0) ||
+           !std::isfinite(f.secondary_flow_factor+f.grain_friction_tangent))throw std::invalid_argument("reach formation: invalid transverse grain forcing");
+        for(double k:s.curvature_per_m)if(!std::isfinite(k))throw std::invalid_argument("reach formation: nonfinite channel curvature");
+    }
     for(size_t i=0;i<f.discharge.size();++i)
         if(!(f.discharge[i]>=0 && f.frequency[i]>0) || !std::isfinite(f.discharge[i]+f.frequency[i]))
             throw std::invalid_argument("reach formation: invalid flow regime");
@@ -115,7 +121,7 @@ std::vector<double> water_profile(const std::vector<Curve>& curve,const std::vec
 }
 
 struct AnnualRates {
-    std::vector<double> capacity,wet,settle,mineral,impact;
+    std::vector<double> capacity,wet,settle,mineral,impact,side;
     double mineral_in_kg=0,mineral_out_kg=0,lateral_ratio=0;
 };
 class SpillGraph {
@@ -153,6 +159,7 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
                   ReachLandformResult* survey=nullptr) {
     const size_t nr=s.stations.size(),nx=s.lateral.size(),bins=nr*nx;
     AnnualRates r;r.capacity.resize(nr);r.wet.resize(bins);r.settle.resize(bins);r.mineral.resize(bins);r.impact.resize(nr);
+    if(!s.curvature_per_m.empty())r.side.resize(bins);
     std::vector<Curve> curves;curves.reserve(nr);
     std::vector<size_t> first(nr,0),last(nr,nx-1);
     std::vector<double> spill(escape.empty()?0:nr);
@@ -213,7 +220,7 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
             }
             const auto h=curves[i].at(stage[i]);const double u=q/h.area;
             const double sf=friction(h,q,f.manning),rr=h.area/h.perimeter;
-            r.capacity[i]+=seconds*gravel_bedload_capacity(h.top,u,rr,f.grain_m,f.manning,f.skin_fraction);
+            if(r.side.empty())r.capacity[i]+=seconds*gravel_bedload_capacity(h.top,u,rr,f.grain_m,f.manning,f.skin_fraction);
             const double ds=(s.stations[std::min(i+1,nr-1)]-s.stations[i?i-1:0])*.5;
             r.impact[i]+=f.frequency[regime]*sf*ds;
             const double lateral=std::max(0.,stage[i]-std::min(bed[off+first[i]],bed[off+last[i]]));
@@ -228,6 +235,23 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
                 const double width=.5*(s.lateral[std::min(j+1,nx-1)]-s.lateral[j?j-1:0]);
                 const double depth=std::max(0.,stage[i]-bed[off+j]);
                 take[j]=std::pow(depth,2./3.);conveyance+=width*depth*take[j];
+            }
+            if(!r.side.empty() && conveyance>0){
+                for(size_t j=first[i];j<last[i];++j){
+                    const size_t k=off+j;const double dx=s.lateral[j+1]-s.lateral[j];
+                    const double d0=stage[i]-bed[k],d1=stage[i]-bed[k+1];
+                    const double upper=std::max(d0,d1),lower=std::min(d0,d1);if(upper<=0)continue;
+                    const double fraction=lower>=0?1.:upper/(upper-lower),depth=.5*(upper+std::max(0.,lower));
+                    const double velocity=q*std::pow(depth,2./3.)/conveyance;
+                    const double unit=gravel_bedload_capacity(1.,velocity,depth,f.grain_m,f.manning,f.skin_fraction);
+                    // Near-bed inward secondary current against downslope grain
+                    // weight (Engelund, 1974). Direction is normalized so that
+                    // projecting the transport vector cannot increase its size.
+                    const double sideways=f.secondary_flow_factor*depth*s.curvature_per_m[i]-(bed[k+1]-bed[k])/(dx*f.grain_friction_tangent);
+                    const double norm=std::hypot(1.,sideways);
+                    r.capacity[i]+=seconds*unit*dx*fraction/norm;
+                    if(lower>0)r.side[k]+=seconds*unit*ds*sideways/norm;
+                }
             }
             for(size_t j=first[i];j<=last[i];++j){
                 const size_t k=off+j;const double d=std::max(0.,stage[i]-bed[k]);
@@ -289,7 +313,7 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
         for(size_t j=0;j<n;++j)z[j]=s.rock[j]+out.soil[j]+out.carbonate[j];
         const auto rate=rates(s,f,bed,bin_area,drainage.escape(z));
         out.wet_lateral_edge_ratio=std::max(out.wet_lateral_edge_ratio,rate.lateral_ratio);
-        double dt=std::min(step_years,years-out.years),received=0.,exported=0.,max_dz=0.;
+        double dt=std::min(step_years,years-out.years),received=0.,exported=0.,max_dz=0.,transverse=0.;
         for(int attempt=0;;++attempt) {
             std::fill(sand.begin(),sand.end(),0.);std::fill(coating.begin(),coating.end(),0.);std::fill(wear.begin(),wear.end(),0.);
             received=f.move_gravel?std::min(f.bedload_supply_m3yr,rate.capacity.front())*dt:0.;
@@ -314,6 +338,7 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
                 if(exchange>0 && wetted==0)throw std::runtime_error("reach formation: sediment left the surveyed strip at station "+std::to_string(s.stations[i]));
                 incoming=passing;
             }
+            if(f.move_gravel)transverse=apply_lateral_bedload(s,out,rate.side,bin_area,solid,dt,sand);
             exported=incoming;max_dz=0.;
             for(size_t v=0;v<n;++v)max_dz=std::max(max_dz,(std::abs(sand[v])/solid+(coating[v]+wear[v])/mineral_solid)/s.area[v]);
             if(max_dz<=max_change_m*(1.+1e-9))break;
@@ -326,7 +351,7 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
             if(out.soil[v]<s.immobile[v]-1e-8 || out.carbonate[v]<-1e-8)throw std::runtime_error("reach formation: material exhausted");
             out.mineral_precipitated_m3+=coating[v];out.mineral_eroded_m3+=wear[v];
         }
-        out.gravel_in+=received;out.gravel_out+=exported;
+        out.gravel_in+=received;out.gravel_out+=exported;out.transverse_solid_m3+=transverse;
         out.mineral_in_kg+=dt*rate.mineral_in_kg;out.mineral_out_kg+=dt*rate.mineral_out_kg;
         out.max_single_change=std::max(out.max_single_change,max_dz);out.years+=dt;++out.steps;
     }

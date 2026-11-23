@@ -92,6 +92,9 @@ void bind_local_watershed(nb::module_& module) {
         ReachLandformForcing f;
         f.discharge=dv(options,"discharge");f.frequency=dv(options,"frequency");
         if(data.contains("local_section"))s.local_section=anyvec<int>(data["local_section"]);
+        if(data.contains("curvature_per_m")){
+            s.curvature_per_m=dv(data,"curvature_per_m");f.secondary_flow_factor=num(options,"secondary_flow_factor");
+            f.grain_friction_tangent=num(options,"grain_friction_tangent");}
         if(options.contains("local_discharge"))f.local_discharge=dv(options,"local_discharge");
         if(options.contains("downstream_stage"))f.downstream_stage=dv(options,"downstream_stage");
         f.manning=num(options,"manning");f.grain_m=num(options,"grain_m");
@@ -111,6 +114,7 @@ void bind_local_watershed(nb::module_& module) {
         result["mineral_precipitated_m3"]=r.mineral_precipitated_m3;result["mineral_eroded_m3"]=r.mineral_eroded_m3;
         result["mineral_residual"]=r.mineral_residual;result["max_single_change"]=r.max_single_change;
         result["wet_lateral_edge_ratio"]=r.wet_lateral_edge_ratio;
+        result["transverse_solid_m3"]=r.transverse_solid_m3;
         if(f.record_stages){result["stages"]=arr(r.stages);result["spill_controls"]=arr(r.spill_controls);}
         return result;
     });

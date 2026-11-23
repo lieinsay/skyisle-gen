@@ -131,3 +131,14 @@ def test_direct_alluvium_only_counts_preserved_emplacement():
     np.testing.assert_array_equal(plain.state()['nodes'],final)
     assert ledger['labeled_solid_added_m3']>0 and np.all(tag>=0) and np.all(tag<=final[:,3]+1e-10)
     assert tag@final[:,6]*(1-labeled.state()['porosity'])==pytest.approx(ledger['labeled_solid_added_m3']-ledger['labeled_solid_removed_m3'],abs=1e-7)
+
+
+def test_secondary_current_reverses_with_the_bend_without_creating_gravel():
+    survey,options=rectangular_survey();width=len(survey['x']);rows=len(survey['station']);rock=survey['rock'].reshape(rows,width)
+    rock[:,1:4]=rock[:,2,None];options.update(discharge=np.array([8.]),secondary_flow_factor=7.,grain_friction_tangent=.7)
+    results=[]
+    for curvature in (-.02,.02):
+        r=_core.form_reach_landform(dict(survey,curvature_per_m=np.full(rows,curvature)),options,.00001,.00001,.05)
+        assert r['transverse_solid_m3']>0 and abs(r['gravel_residual'])<1e-8
+        results.append(r['soil'].reshape(rows,width))
+    np.testing.assert_allclose(results[0],results[1][:,::-1],atol=1e-8)
