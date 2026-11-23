@@ -118,3 +118,16 @@ def test_curved_rock_banks_release_and_route_actual_material():
     assert ledger['lateral_contacts']>0 and ledger['lateral_rock_m3']>0
     assert ledger['lateral_fines_m3']<=ledger['lateral_rock_m3']+ledger['lateral_loose_m3']
     assert abs(ledger['residual'])<1e-5 and np.all(after[:,2]>=base[:,5]-1e-9)
+
+
+def test_direct_alluvium_only_counts_preserved_emplacement():
+    state=fixture(2).state();nodes=state['nodes'];nodes[:,2]=80.+.0004*np.sum((nodes[:,:2]-350.)**2,axis=1)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as source:
+        cfg=flat_config(tomllib.load(source)['island'])
+    cfg['num'].update({'surface.window_yr':1000.,'surface.dt_yr':25.,'local.loose_repose':1.})
+    plain=_core.local_mesh_restore(state);plain.evolve(_core.make_config(cfg),42,None)
+    cfg['num']['local.trace_direct_alluvium']=1.;labeled=_core.local_mesh_restore(state)
+    ledger=labeled.evolve(_core.make_config(cfg),42,None);final=labeled.state()['nodes'];tag=ledger['direct_alluvium_m']
+    np.testing.assert_array_equal(plain.state()['nodes'],final)
+    assert ledger['labeled_solid_added_m3']>0 and np.all(tag>=0) and np.all(tag<=final[:,3]+1e-10)
+    assert tag@final[:,6]*(1-labeled.state()['porosity'])==pytest.approx(ledger['labeled_solid_added_m3']-ledger['labeled_solid_removed_m3'],abs=1e-7)

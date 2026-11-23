@@ -102,6 +102,11 @@ struct LocalSolidLedger {
     std::vector<int> final_sediment_secondary;
     std::vector<double> final_sediment_secondary_fraction;
     std::vector<double> final_bed_solid_in_m3yr,final_bed_solid_out_m3yr;
+    // Lower bound on directly fluvial deposits still in place. Later removal
+    // consumes this label first; colluvial emplacement receives no such label.
+    std::vector<double> direct_alluvium_m;
+    double labeled_solid_added_m3=0,labeled_solid_removed_m3=0;
+    void remove_alluvium(int k,double thickness,double solid_area);
     int steps=0,retries=0,bank_events=0;
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,

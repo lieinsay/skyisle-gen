@@ -237,6 +237,11 @@ double local_coefficient_bound(const LocalMesh&m,const Config&c,double dt) {
     }
     return bound;
 }
+void LocalSolidLedger::remove_alluvium(int k,double thickness,double solid_area) {
+    if(direct_alluvium_m.empty() || thickness<=0)return;
+    const double removed=std::min(thickness,direct_alluvium_m[k]);
+    direct_alluvium_m[k]-=removed;labeled_solid_removed_m3+=removed*solid_area;
+}
 namespace {
 void relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger) {
     const double angle=c.get("surface.slide_friction_deg")*PI/180,solid=1-m.porosity,tolerance=c.get("surface.gs_tol_m");
@@ -256,6 +261,7 @@ void relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger) {
             const double moved=std::min(available,excess/inverse_area);if(!(moved>0))continue;
             const double before_a=a.soil,before_b=b.soil;
             a.soil=moved==available?0:std::min(before_a,(available-moved)/a.area);
+            ledger.remove_alluvium(hi,before_a-a.soil,solid*a.area);
             if(b.boundary){ledger.gravity_out+=moved*solid;ledger.bed_out+=moved*solid;}
             else b.soil+=moved/b.area;
             const double from=solid*a.area*(before_a-a.soil),to=b.boundary?solid*moved:solid*b.area*(b.soil-before_b);
@@ -297,6 +303,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     LocalSolidLedger led;double area=0,runoff=0;
     for(const auto&v:m.nodes){led.rock0+=v.rock*v.area;led.soil0+=v.soil*v.area*solid;area+=v.area;runoff+=v.runoff_mm*v.area/1000;}
     const double rbar=std::max(1e-6,runoff/area),settling=c.get("surface.deposit_g")*rbar;
+    if(c.get("local.trace_direct_alluvium",0)!=0)led.direct_alluvium_m.resize(n);
     std::vector<double>z(n),R(n),S(n),rn(n),sn(n),qin(n),previous(n),out(n),old_z(n),Q(n);
     std::vector<uint8_t>lith(n),wet(n),losing(n);std::vector<int>destination(n),spring(n);
     const bool karst=c.get("surface.karst",0)!=0,finite=c.has("local.passage_side_m");
@@ -467,7 +474,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             });
         }
         led.max_iteration_error=std::max(led.max_iteration_error,error);++led.steps;
-        const LocalSolidLedger step_before=led;
+        const double old_bed_out=led.bed_out,old_fines_out=led.fines_out,old_dissolved=led.dissolved;
         if(lateral){
             led.lateral_rock_m3+=side.rock_m3;led.lateral_loose_m3+=side.loose_m3;led.lateral_fines_m3+=side.fines_m3;
             led.lateral_contacts+=side.contacts;led.fluvial+=side.rock_m3;led.fines_out+=side.fines_m3;
@@ -480,6 +487,13 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             if(!v.boundary && !wet[k] && !losing[k] && coefficients[k].rock_limit>v.floor && R[k]>coefficients[k].rock_limit && rn[k]<=coefficients[k].rock_limit)++led.fluvial_losing_layer_stop_events;
             if(losing[k] && !v.boundary && !wet[k]){const double input=previous[k]*dt,output=out[k]*dt;led.karst_in_solid_m3+=input;led.karst_deposited_solid_m3+=(sn[k]-S[k])*v.area*solid;led.karst_out_solid_m3+=output;led.karst_cap_bypass_solid_m3+=std::max(0.0,output-karst_pass*input);}
             if(destination[k]<0)led.bed_out+=out[k]*dt;
+            if(!led.direct_alluvium_m.empty()){
+                const double solid_area=v.area*solid;
+                led.remove_alluvium(int(k),v.soil-S[k],solid_area); // material detached from an outer bank
+                const double deposit=sn[k]-S[k];
+                if(deposit>0){led.direct_alluvium_m[k]+=deposit;led.labeled_solid_added_m3+=deposit*solid_area;}
+                else led.remove_alluvium(int(k),-deposit,solid_area);
+            }
             m.nodes[k].rock=rn[k];m.nodes[k].soil=std::max(0.0,sn[k]);
         }
         // Weathering is a transfer from rock to porous sediment plus explicit
@@ -509,7 +523,10 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         // Apply one nonnegative bulk-volume balance, rather than repeatedly
         // subtracting rounded thicknesses from an almost exhausted donor.
-        for(size_t k=0;k<n;++k)if(creep_changed[k])m.nodes[k].soil=(remaining[k]+incoming[k])/m.nodes[k].area;
+        for(size_t k=0;k<n;++k)if(creep_changed[k]){
+            auto& v=m.nodes[k];led.remove_alluvium(int(k),v.soil-remaining[k]/v.area,v.area*solid);
+            v.soil=(remaining[k]+incoming[k])/v.area;
+        }
         // Finite-volume bank relaxation. Its event intensity scales with area,
         // avoiding more failures merely because the numerical mesh is finer.
         const double recurrence=c.get("surface.slide_return_yr"),angle=c.get("surface.slide_friction_deg")*PI/180;
@@ -532,6 +549,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             const double soil=std::min(moved,loose),requested_rock=moved-soil,old_soil=a.soil,old_rock=a.rock;
             a.soil=soil==loose?0:std::min(old_soil,(loose-soil)/(a.area*solid));a.rock=std::max(a.floor,old_rock-requested_rock/a.area);
             const double rock=(old_rock-a.rock)*a.area,actual_soil=(old_soil-a.soil)*a.area*solid;
+            led.remove_alluvium(hi,old_soil-a.soil,a.area*solid);
             b.soil+=(rock+actual_soil)/(b.area*solid);led.failed+=rock;++led.bank_events;
         }
         // Fast cohesionless regolith motion is distinct from stochastic rock
@@ -539,7 +557,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         // step, before that step is accepted; it never lowers bedrock or lofts
         // a requested river section. This remains an explicit study option.
         if(c.get("local.loose_repose",0)!=0)relax_loose(m,c,led);
-        double step_residual=-(led.bed_out-step_before.bed_out)-(led.fines_out-step_before.fines_out)-(led.dissolved-step_before.dissolved);
+        double step_residual=-(led.bed_out-old_bed_out)-(led.fines_out-old_fines_out)-(led.dissolved-old_dissolved);
         step_residual+=side.rock_m3+side.loose_m3;
         for(size_t k=0;k<n;++k){if(m.nodes[k].soil<0 || m.nodes[k].rock<m.nodes[k].floor)throw std::runtime_error("local evolution: accepted rock/loose stock violates its bound");step_residual+=m.nodes[k].area*((R[k]-m.nodes[k].rock)+solid*(S[k]-m.nodes[k].soil));}
         led.max_step_solid_residual_m3=std::max(led.max_step_solid_residual_m3,std::fabs(step_residual));

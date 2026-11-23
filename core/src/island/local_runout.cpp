@@ -148,6 +148,7 @@ void LocalRunout::fail(LocalMesh&m,int toe_id,const Slope&s,double year,LocalSol
     for(const auto&cut:scar){
         auto&v=m.nodes[cut.id];const double before=v.rock,soil=v.soil;
         v.rock=std::max(v.floor,before-fraction*cut.rock);v.soil=std::max(0.,soil-fraction*cut.soil);
+        ledger.remove_alluvium(cut.id,soil-v.soil,solid*v.area);
         e.rock_m3+=(before-v.rock)*v.area;e.loose_solid_m3+=(soil-v.soil)*v.area*solid;
     }
     const double moved=e.rock_m3+e.loose_solid_m3;
