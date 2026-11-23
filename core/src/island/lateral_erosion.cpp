@@ -55,7 +55,7 @@ LateralErosion::LateralErosion(const LocalMesh& m,const Config& c):
 LateralSupply LateralErosion::detach(const LocalRoute&r,const std::vector<double>&Q,
     const std::vector<uint8_t>& wet,const std::vector<uint8_t>& losing,const std::array<double,LI_COUNT>& kr,
     const std::array<double,LI_COUNT>& fines,const std::vector<uint8_t>& lith,double runoff,double dt,
-    std::vector<double>& rock,std::vector<double>& soil,std::vector<double>& z) const {
+    std::vector<double>& rock,std::vector<double>& soil,std::vector<double>& z,bool record_fines) const {
     const auto& m=mesh;const size_t n=m.nodes.size();const double solid=1-m.porosity;
     std::vector<int> donor(n,-1);std::vector<double> incoming(n);
     for(size_t k=0;k<n;++k)r.receivers(int(k),[&](int j,double fraction){
@@ -95,7 +95,7 @@ LateralSupply LateralErosion::detach(const LocalRoute&r,const std::vector<double
         }
     }
     LateralSupply result;result.feed.assign(n,0.);
-    std::vector<double> coarse(n);
+    std::vector<double> coarse(n),fine(record_fines?n:0);if(record_fines)result.fine_feed.resize(n);
     for(size_t j=0;j<n;++j)if(demand[j]>0){
         const double a=m.nodes[j].area,cut=std::min(demand[j]/a,std::max(0.,z[j]-toe[j]));
         const double ds=std::min(cut,soil[j]),dr=std::min(cut-ds,std::max(0.,rock[j]-layer_floor(m.nodes[j],m.strat,rock[j])));
@@ -103,8 +103,11 @@ LateralSupply LateralErosion::detach(const LocalRoute&r,const std::vector<double
         const double rock_volume=(old_rock-rock[j])*a,soil_volume=(old_soil-soil[j])*a*solid;
         result.rock_m3+=rock_volume;result.loose_m3+=soil_volume;result.fines_m3+=fines[lith[j]]*rock_volume;
         coarse[j]=soil_volume+(1.-fines[lith[j]])*rock_volume;
+        if(record_fines)fine[j]=fines[lith[j]]*rock_volume;
     }
-    for(const auto& c:contact)result.feed[c.channel]+=coarse[c.bank]*(c.bulk/demand[c.bank])/dt;
+    for(const auto& c:contact){const double part=c.bulk/demand[c.bank];
+        result.feed[c.channel]+=coarse[c.bank]*part/dt;
+        if(record_fines)result.fine_feed[c.channel]+=fine[c.bank]*part/dt;}
     result.contacts=int(contact.size());return result;
 }
 }

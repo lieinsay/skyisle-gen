@@ -348,8 +348,9 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         for(size_t k=0;k<n;++k)wet[k]=route.filled[k]-z[k]>c.get("surface.lake_tol_m");
         LateralSupply side;
+        const bool record_fines=c.get("local.record_final_fines",0)!=0 && time+dt>=end-1e-8;
         if(lateral){
-            side=lateral->detach(route,Q,wet,losing,kr,ff,lith,rbar,dt,R,S,z);
+            side=lateral->detach(route,Q,wet,losing,kr,ff,lith,rbar,dt,R,S,z,record_fines);
             for(size_t k=0;k<n;++k)lith[k]=lith_at(R[k],m.nodes[k].top,m.nodes[k].floor,m.strat);
         }
         const double karst_pass=c.get("surface.karst_bed_pass",.5);
@@ -481,6 +482,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         led.max_iteration_error=std::max(led.max_iteration_error,error);++led.steps;
         const double old_bed_out=led.bed_out,old_fines_out=led.fines_out,old_dissolved=led.dissolved;
+        if(record_fines){led.final_washload_source_m3yr=std::move(side.fine_feed);led.final_washload_source_m3yr.resize(n);}
         if(lateral){
             led.lateral_rock_m3+=side.rock_m3;led.lateral_loose_m3+=side.loose_m3;led.lateral_fines_m3+=side.fines_m3;
             led.lateral_contacts+=side.contacts;led.fluvial+=side.rock_m3;led.fines_out+=side.fines_m3;
@@ -490,6 +492,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             const double local=eroded*(1-ff[lith[k]])+solid*(S[k]-sn[k])*v.area+(previous[k]-out[k])*dt;
             led.max_local_fluvial_residual_m3=std::max(led.max_local_fluvial_residual_m3,std::fabs(local));
             led.fluvial+=eroded;led.fines_out+=ff[lith[k]]*eroded;
+            if(record_fines)led.final_washload_source_m3yr[k]+=ff[lith[k]]*eroded/dt;
             if(!v.boundary && !wet[k] && !losing[k] && coefficients[k].rock_limit>v.floor && R[k]>coefficients[k].rock_limit && rn[k]<=coefficients[k].rock_limit)++led.fluvial_losing_layer_stop_events;
             if(losing[k] && !v.boundary && !wet[k]){const double input=previous[k]*dt,output=out[k]*dt;led.karst_in_solid_m3+=input;led.karst_deposited_solid_m3+=(sn[k]-S[k])*v.area*solid;led.karst_out_solid_m3+=output;led.karst_cap_bypass_solid_m3+=std::max(0.0,output-karst_pass*input);}
             if(destination[k]<0)led.bed_out+=out[k]*dt;

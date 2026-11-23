@@ -287,6 +287,7 @@ void bind_local_watershed(nb::module_& module) {
                 d["final_bed_solid_out_m3yr"]=arr(l.final_bed_solid_out_m3yr);
             }
             if(!l.final_sediment_secondary.empty()){d["final_sediment_secondary"]=arr(l.final_sediment_secondary);d["final_sediment_secondary_fraction"]=arr(l.final_sediment_secondary_fraction);}
+            if(!l.final_washload_source_m3yr.empty())d["final_washload_source_m3yr"]=arr(l.final_washload_source_m3yr);
             if(!l.direct_alluvium_m.empty()){
                 d["direct_alluvium_m"]=arr(l.direct_alluvium_m);LEDGER_FIELD(labeled_solid_added_m3);LEDGER_FIELD(labeled_solid_removed_m3);
             }

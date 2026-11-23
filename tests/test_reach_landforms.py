@@ -217,3 +217,11 @@ def test_time_integrated_feeder_is_passive_and_matches_accepted_water():
     np.testing.assert_array_equal(a['moment_volume'],b['moment_volume']);np.testing.assert_array_equal(b['bedload_gauge_days'],[0]);row=b['bedload_gauge_totals'][0]
     assert row[0]==pytest.approx(50.) and row[1]==pytest.approx((a['mean_transfer_m3s'][ids]@sign)*50.)
     assert row[2]+row[3]>0 and row[5]>0 and row[8]>=0
+
+
+def test_washload_is_attributed_where_it_enters_the_river():
+    m=fixture(2);s=m.state();s['nodes'][:,3]=0.;m=_core.local_mesh_restore(s)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as source:cfg=flat_config(tomllib.load(source)['island'])
+    cfg['num'].update({'surface.window_yr':1.,'surface.dt_yr':1.,'local.record_final_fines':1.,'surface.slide_return_yr':0.})
+    r=m.evolve(_core.make_config(cfg),42,None);rates=r['final_washload_source_m3yr']
+    assert np.all(rates>=0) and r['fines_out']>0 and rates.sum()==pytest.approx(r['fines_out'],abs=1e-7)
