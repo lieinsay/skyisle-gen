@@ -97,6 +97,8 @@ void bind_local_watershed(nb::module_& module) {
             f.grain_friction_tangent=num(options,"grain_friction_tangent");}
         if(options.contains("local_discharge"))f.local_discharge=dv(options,"local_discharge");
         if(options.contains("downstream_stage"))f.downstream_stage=dv(options,"downstream_stage");
+        if(options.contains("measured_solid_inflow"))f.measured_solid_inflow=nb::cast<bool>(options["measured_solid_inflow"]);
+        if(options.contains("tributary_solid_m3yr"))f.tributary_solid_m3yr=dv(options,"tributary_solid_m3yr");
         f.manning=num(options,"manning");f.grain_m=num(options,"grain_m");
         f.skin_fraction=num(options,"skin_fraction");f.gravel_porosity=num(options,"gravel_porosity");
         f.mineral_porosity=num(options,"mineral_porosity");f.seconds_per_year=num(options,"seconds_per_year");
@@ -115,6 +117,7 @@ void bind_local_watershed(nb::module_& module) {
         result["mineral_residual"]=r.mineral_residual;result["max_single_change"]=r.max_single_change;
         result["wet_lateral_edge_ratio"]=r.wet_lateral_edge_ratio;
         result["transverse_solid_m3"]=r.transverse_solid_m3;
+        result["gravel_from_tributaries_m3"]=r.gravel_from_tributaries_m3;
         if(f.record_stages){result["stages"]=arr(r.stages);result["spill_controls"]=arr(r.spill_controls);}
         return result;
     });

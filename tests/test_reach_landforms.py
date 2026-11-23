@@ -142,3 +142,12 @@ def test_secondary_current_reverses_with_the_bend_without_creating_gravel():
         assert r['transverse_solid_m3']>0 and abs(r['gravel_residual'])<1e-8
         results.append(r['soil'].reshape(rows,width))
     np.testing.assert_allclose(results[0],results[1][:,::-1],atol=1e-8)
+
+
+def test_sediment_delivered_to_a_pond_is_kept_after_the_inlet_slows():
+    survey,options=rectangular_survey();options.update(discharge=np.array([.02]),grain_m=.2,
+        measured_solid_inflow=True,bedload_supply_m3yr=20.,tributary_solid_m3yr=np.array([0.,0.,8.,0.,0.]))
+    r=_core.form_reach_landform(survey,options,.1,.1,.05)
+    assert r['gravel_in']==pytest.approx(2.8) and r['gravel_from_tributaries_m3']==pytest.approx(.8)
+    assert r['gravel_out']==0 and np.all(r['soil']>=survey['soil'])
+    assert np.dot(r['soil']-survey['soil'],survey['area'])*.6==pytest.approx(2.8)
