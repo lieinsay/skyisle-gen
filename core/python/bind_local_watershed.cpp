@@ -9,6 +9,7 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/local_passages.hpp"
 #include "skyisle/island/local_bedload.hpp"
+#include "skyisle/island/reach_landform.hpp"
 #include "skyisle/island/colluvial_storm.hpp"
 #include "skyisle/island/local_rock_detail.hpp"
 namespace nb=nanobind;
@@ -62,6 +63,57 @@ LocalMesh restore(const nb::dict&d) {
 }
 }
 void bind_local_watershed(nb::module_& module) {
+    module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
+        const auto s=anyvec<double>(station),x=anyvec<double>(lateral),z=anyvec<double>(bed);
+        ReachWaterSurvey result;
+        {nb::gil_scoped_release release;result=survey_reach_water(s,x,z,q,roughness,slope);}
+        nb::dict out;out["stage"]=arr(result.stage);out["area"]=arr(result.area);out["width"]=arr(result.width);
+        out["velocity"]=arr(result.velocity);return out;
+    });
+    module.def("form_reach_landform",[](const nb::dict& data,const nb::dict& options,
+                                        double years,double step_years,double max_change_m){
+        ReachLandformSurvey s;
+        s.stations=dv(data,"station");s.lateral=dv(data,"x");s.area=dv(data,"area");
+        s.rock=dv(data,"rock");s.soil=dv(data,"soil");s.immobile=dv(data,"immobile");
+        s.carbonate=dv(data,"carbonate");s.offsets=anyvec<int>(data["owner_offsets"]);
+        s.owners=anyvec<int>(data["owner_node"]);s.owned_area=dv(data,"owner_area");
+        if(data.contains("drain_edges")){
+            const auto e=anyvec<int>(data["drain_edges"]);if(e.size()%2)throw std::invalid_argument("reach formation: invalid drainage edge pairs");
+            s.drainage.outlet=nb::cast<int>(data["drain_outlet"]);s.drainage.vertices=nb::cast<int>(data["drain_vertices"]);s.drainage.saddle=dv(data,"drain_saddle");
+            for(size_t i=0;i<e.size();i+=2)s.drainage.edges.push_back({e[i],e[i+1]});
+        }
+        const auto vertices=anyvec<int>(data["sample_node"]);const auto weights=dv(data,"sample_weight");
+        if(vertices.size()!=weights.size() || vertices.size()%3)
+            throw std::invalid_argument("reach formation: invalid survey sample triples");
+        for(size_t j=0;j<vertices.size();j+=3){
+            s.samples.push_back({vertices[j],vertices[j+1],vertices[j+2]});
+            s.weights.push_back({weights[j],weights[j+1],weights[j+2]});
+        }
+        ReachLandformForcing f;
+        f.discharge=dv(options,"discharge");f.frequency=dv(options,"frequency");
+        if(data.contains("local_section"))s.local_section=anyvec<int>(data["local_section"]);
+        if(options.contains("local_discharge"))f.local_discharge=dv(options,"local_discharge");
+        if(options.contains("downstream_stage"))f.downstream_stage=dv(options,"downstream_stage");
+        f.manning=num(options,"manning");f.grain_m=num(options,"grain_m");
+        f.skin_fraction=num(options,"skin_fraction");f.gravel_porosity=num(options,"gravel_porosity");
+        f.mineral_porosity=num(options,"mineral_porosity");f.seconds_per_year=num(options,"seconds_per_year");
+        f.bedload_supply_m3yr=num(options,"bedload_supply_m3yr");f.carbonate_kg_m3=num(options,"carbonate_kg_m3");
+        f.equilibrium_kg_m3=num(options,"equilibrium_kg_m3");f.mineral_transfer_m_s=num(options,"mineral_transfer_m_s");
+        f.upstream_activated_fraction=num(options,"upstream_activated_fraction");f.outlet_slope=num(options,"outlet_slope");
+        f.mineral_wear_m3_j=num(options,"mineral_wear_m3_j");f.move_gravel=nb::cast<bool>(options["move_gravel"]);
+        if(options.contains("record_stages"))f.record_stages=nb::cast<bool>(options["record_stages"]);
+        ReachLandformResult r;
+        {nb::gil_scoped_release release;r=form_reach_landform(s,f,years,step_years,max_change_m);}
+        nb::dict result;
+        result["soil"]=arr(r.soil);result["carbonate"]=arr(r.carbonate);result["years"]=r.years;result["steps"]=r.steps;
+        result["gravel_in"]=r.gravel_in;result["gravel_out"]=r.gravel_out;result["gravel_residual"]=r.gravel_residual;
+        result["mineral_in_kg"]=r.mineral_in_kg;result["mineral_out_kg"]=r.mineral_out_kg;
+        result["mineral_precipitated_m3"]=r.mineral_precipitated_m3;result["mineral_eroded_m3"]=r.mineral_eroded_m3;
+        result["mineral_residual"]=r.mineral_residual;result["max_single_change"]=r.max_single_change;
+        result["wet_lateral_edge_ratio"]=r.wet_lateral_edge_ratio;
+        if(f.record_stages){result["stages"]=arr(r.stages);result["spill_controls"]=arr(r.spill_controls);}
+        return result;
+    });
     nb::class_<LocalMesh>(module,"LocalWatershed")
         .def("state",[](const LocalMesh&m){return state(m);})
         .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
@@ -97,6 +149,13 @@ void bind_local_watershed(nb::module_& module) {
             out["solid_export_m3"]=r.solid_export_m3;out["solid_residual_m3"]=r.solid_residual_m3;out["rain_and_snow_m3"]=r.rain_and_snow_m3;
             out["drainage_m3"]=r.drainage_m3;out["surface_excess_m3"]=r.surface_excess_m3;out["water_residual_m3"]=r.water_residual_m3;
             out["dry_solid_transfer_m3"]=r.dry_solid_transfer_m3;out["wet_solid_transfer_m3"]=r.wet_solid_transfer_m3;return out;
+        })
+        .def("reach_drainage_support",[](const LocalMesh&m,nb::handle ids){
+            const auto vertices=anyvec<int>(ids);ReachDrainageSupport r;
+            {nb::gil_scoped_release release;r=reach_drainage_support(m,vertices);}
+            std::vector<int> edges;edges.reserve(2*r.edges.size());for(const auto& e:r.edges){edges.push_back(e[0]);edges.push_back(e[1]);}
+            nb::dict out;out["drain_edges"]=to_np(std::move(edges),{r.edges.size(),2});out["drain_saddle"]=arr(r.saddle);
+            out["drain_outlet"]=r.outlet;out["drain_vertices"]=r.vertices;return out;
         })
         .def("reach_ownership",[](const LocalMesh&m,const std::vector<std::array<double,2>>&centers,const std::vector<double>&stations,const std::vector<double>&x,double sampling){
             LocalReachOwnership o;{nb::gil_scoped_release release;o=local_reach_ownership(m,centers,stations,x,sampling);}

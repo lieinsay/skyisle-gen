@@ -1,4 +1,5 @@
 """Independent geometry, finite-material and mass-balance checks for local formation trials."""
+import heapq
 from pathlib import Path
 import tomllib
 
@@ -6,6 +7,65 @@ import numpy as np
 import pytest
 
 from test_local_watershed import _core, config, fixture, flat_config, forcing
+
+
+def rectangular_survey():
+    station = np.arange(5) * 12.
+    x = np.array([-4., -2., 0., 2., 4.])
+    z = 100. - .01 * station[:, None] + .4 * np.abs(x[None, :])
+    ids = np.arange(z.size)
+    survey = dict(station=station, x=x, area=np.full(z.size, 24.), rock=z.ravel(),
+                  soil=np.full(z.size, .3), immobile=np.full(z.size, .2), carbonate=np.zeros(z.size),
+                  sample_node=np.repeat(ids[:, None], 3, axis=1), sample_weight=np.tile([1., 0., 0.], (z.size, 1)),
+                  owner_offsets=np.arange(z.size+1), owner_node=ids, owner_area=np.full(z.size, 24.))
+    options = dict(discharge=np.array([1.]), frequency=np.array([1.]), manning=.035, grain_m=.01, skin_fraction=.7,
+                   gravel_porosity=.4, mineral_porosity=.4, seconds_per_year=336.*86400.,
+                   bedload_supply_m3yr=8., carbonate_kg_m3=.2, equilibrium_kg_m3=.1,
+                   mineral_transfer_m_s=1e-7, upstream_activated_fraction=.5, outlet_slope=.01,
+                   mineral_wear_m3_j=0., move_gravel=True, record_stages=True)
+    return survey, options
+
+
+def test_reach_stock_and_solute_close_across_gain_loss_and_dry_station():
+    survey, options = rectangular_survey()
+    q = np.array([0., 1.5, 0., .8, .3]); options['local_discharge'] = q
+    result = _core.form_reach_landform(survey, options, .005, .005, .05)
+    kg_in = (1.5 + .8) * options['carbonate_kg_m3'] * options['seconds_per_year'] * .005
+    assert result['mineral_in_kg'] == pytest.approx(kg_in)
+    assert result['mineral_precipitated_m3'] > 0
+    assert abs(result['mineral_residual']) < 1e-9
+    assert abs(result['gravel_residual']) < 1e-9
+    assert np.all(result['soil'] >= survey['immobile'] - 1e-10)
+
+
+def test_standard_step_respects_datum_and_uniform_normal_stage():
+    data, options = rectangular_survey(); station, x, z = data['station'], data['x'], data['rock']
+    def profile(heights):
+        return _core.survey_reach_water(station, x, heights, 1., options['manning'], options['outlet_slope'])
+    a, b = profile(z), profile(z + 10000.)
+    np.testing.assert_allclose(b['stage'] - a['stage'], 10000., atol=2e-7, rtol=0)
+    np.testing.assert_allclose(a['velocity'] * a['area'], 1., atol=1e-10)
+    np.testing.assert_allclose(np.diff(a['stage']), -.12, atol=1e-6)
+
+
+def test_compressed_exterior_gives_same_spill_after_changing_interior():
+    m = fixture(2); state = m.state(); n = state['nodes']; xy = n[:, :2]
+    n[:, 2] = 100. + .0001*np.sum((xy - 350.)**2, axis=1); n[:, 3] = 0.
+    m = _core.local_mesh_restore(state); ids = np.flatnonzero(np.linalg.norm(xy - 350., axis=1) < 160.)
+    graph = m.reach_drainage_support(ids); adjacent = [[] for _ in range(graph['drain_vertices'])]
+    for (i, j), h in zip(graph['drain_edges'], graph['drain_saddle']):
+        adjacent[i].append((j, h)); adjacent[j].append((i, h))
+    n[ids[::4], 2] += 14.; n[ids[1::4], 2] -= 3.; changed = _core.local_mesh_restore(state)
+    outlet = graph['drain_outlet']; best = np.full(len(adjacent), np.inf); best[outlet] = -np.inf
+    queue = [(-np.inf, outlet)]
+    while queue:
+        level, k = heapq.heappop(queue)
+        if level != best[k]: continue
+        for i, saddle in adjacent[k]:
+            head = max(level, saddle, n[ids[i], 2] if i<len(ids) else -np.inf)
+            if head < best[i]: best[i] = head; heapq.heappush(queue, (head, i))
+    expected = [changed.depression_at(int(i))['spill_level_m'] for i in ids]
+    np.testing.assert_allclose(best[:len(ids)], expected, rtol=0, atol=1e-8)
 
 
 def test_two_rock_reconstructions_cannot_create_unsupported_detail():

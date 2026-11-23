@@ -1,0 +1,48 @@
+#pragma once
+#include <array>
+#include <vector>
+
+namespace skyisle::island {
+struct LocalMesh;
+struct ReachDrainageSupport {
+    int outlet=-1, vertices=0;
+    std::vector<std::array<int,2>> edges;
+    std::vector<double> saddle;
+};
+ReachDrainageSupport reach_drainage_support(const LocalMesh&,const std::vector<int>& mobile_vertices);
+// The survey is an observation of one native terrain. Material moves between
+// its shared vertices; cross sections never acquire independent sediment stores.
+struct ReachLandformSurvey {
+    std::vector<double> stations, lateral, area, rock, soil, immobile, carbonate;
+    std::vector<std::array<int,3>> samples;
+    std::vector<std::array<double,3>> weights;
+    std::vector<int> offsets, owners;
+    std::vector<double> owned_area;
+    ReachDrainageSupport drainage;
+    std::vector<int> local_section;
+};
+struct ReachLandformForcing {
+    std::vector<double> discharge, frequency;
+    std::vector<double> downstream_stage, local_discharge;
+    double manning=.035, grain_m=.04, skin_fraction=1, gravel_porosity=.3, mineral_porosity=.4;
+    double seconds_per_year=336.*86400., bedload_supply_m3yr=0;
+    double carbonate_kg_m3=0, equilibrium_kg_m3=0, mineral_transfer_m_s=0;
+    double upstream_activated_fraction=0, outlet_slope=0, mineral_wear_m3_j=0;
+    bool move_gravel=true,record_stages=false;
+};
+struct ReachLandformResult {
+    std::vector<double> soil,carbonate;
+    std::vector<double> stages,spill_controls;
+    double years=0, gravel_in=0, gravel_out=0, mineral_in_kg=0, mineral_out_kg=0;
+    double mineral_precipitated_m3=0,mineral_eroded_m3=0,gravel_residual=0,mineral_residual=0;
+    double max_single_change=0, wet_lateral_edge_ratio=0;
+    int steps=0;
+};
+struct ReachWaterSurvey {
+    std::vector<double> stage, area, width, velocity;
+};
+ReachWaterSurvey survey_reach_water(const std::vector<double>& station,const std::vector<double>& lateral,
+                                    const std::vector<double>& bed,double discharge,double manning,double outlet_slope);
+ReachLandformResult form_reach_landform(const ReachLandformSurvey&,const ReachLandformForcing&,
+                                       double years,double step_years,double max_change_m);
+}
