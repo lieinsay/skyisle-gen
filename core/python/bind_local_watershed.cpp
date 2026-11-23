@@ -12,6 +12,7 @@
 #include "skyisle/island/reach_landform.hpp"
 #include "skyisle/island/colluvial_storm.hpp"
 #include "skyisle/island/local_rock_detail.hpp"
+#include "skyisle/island/contact_solution.hpp"
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
 namespace {
@@ -63,6 +64,7 @@ LocalMesh restore(const nb::dict&d) {
 }
 }
 void bind_local_watershed(nb::module_& module) {
+    module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
         const auto s=anyvec<double>(station),x=anyvec<double>(lateral),z=anyvec<double>(bed);
         ReachWaterSurvey result;
@@ -277,6 +279,10 @@ void bind_local_watershed(nb::module_& module) {
             if(!l.final_sediment_secondary.empty()){d["final_sediment_secondary"]=arr(l.final_sediment_secondary);d["final_sediment_secondary_fraction"]=arr(l.final_sediment_secondary_fraction);}
             if(!l.direct_alluvium_m.empty()){
                 d["direct_alluvium_m"]=arr(l.direct_alluvium_m);LEDGER_FIELD(labeled_solid_added_m3);LEDGER_FIELD(labeled_solid_removed_m3);
+            }
+            if(!l.contact_solution_lowering_m.empty()){
+                d["contact_solution_lowering_m"]=arr(l.contact_solution_lowering_m);LEDGER_FIELD(contact_solution_dissolved_m3);
+                LEDGER_FIELD(contact_solution_captured_m3);LEDGER_FIELD(max_contact_solute_error_kg);
             }
 #undef LEDGER_FIELD
             return d;

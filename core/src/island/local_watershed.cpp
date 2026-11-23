@@ -1,5 +1,6 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/local_passages.hpp"
+#include "skyisle/island/contact_solution.hpp"
 #include "skyisle/island/local_runout.hpp"
 #include "skyisle/island/lateral_erosion.hpp"
 #include <memory>
@@ -313,6 +314,11 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     Rng rng=entity_rng(seed,ISLAND_STREAM,"local-conservative-surface:"+std::to_string(m.island));
     std::unique_ptr<LocalRunout> slope_events;
     std::unique_ptr<LateralErosion> lateral;
+    std::unique_ptr<ContactSolution> contact_solution;std::vector<double> diffuse_carbonate;
+    if(c.get("local.epikarst_equilibrium_kg_m3",0)>0){
+        if(!finite || !karst)throw std::invalid_argument("contact solution: mapped bounded water routes are required");
+        contact_solution=std::make_unique<ContactSolution>(m,c);diffuse_carbonate.resize(n);led.contact_solution_lowering_m.resize(n);
+    }
     if(c.get("local.lateral_mode",0)!=0)lateral=std::make_unique<LateralErosion>(m,c);
     if(c.get("local.slope_runout",0)!=0)slope_events=std::make_unique<LocalRunout>(m,c,seed);
     double time=0,dt=std::min(nominal,end);
@@ -498,6 +504,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         // Weathering is a transfer from rock to porous sediment plus explicit
         // dissolved export. No initial slope clipping discards material.
+        if(contact_solution)std::fill(diffuse_carbonate.begin(),diffuse_carbonate.end(),0.);
         for(size_t k=0;k<n;++k) {
             auto&v=m.nodes[k];if(v.boundary || wet[k])continue;
             const int li=lith_at(v.rock,v.top,v.floor,m.strat);if(li==LI_PUMICE)continue;
@@ -506,7 +513,9 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             else {residue=1-cdf[li];const double kap=std::max(1e-12,residue/solid);const double snew=h0*std::log(std::exp(std::min(700.0,v.soil/h0))+kap*p0*dt/h0);dr=(snew-v.soil)/kap;}
             const double before=v.rock;dr=std::clamp(dr,0.0,std::max(0.0,before-v.floor));v.rock=std::max(v.floor,before-dr);dr=before-v.rock;v.soil+=dr*residue/solid;
             led.weather+=dr*v.area;led.dissolved+=(1-residue)*dr*v.area;
+            if(contact_solution && (li==LI_LIME || li==LI_MARL))diffuse_carbonate[k]=(1.-residue)*dr*v.area*rho/dt;
         }
+        if(contact_solution)contact_solution->advance(m,route,passages,diffuse_carbonate,dt,led);
         // Shared-edge loose-material fluxes, limited by each donor inventory.
         std::vector<double> flux(m.edges.size()),available(n,0),factor(n,1);
         for(size_t k=0;k<m.edges.size();++k) {

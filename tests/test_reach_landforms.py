@@ -177,3 +177,25 @@ def test_hydraulic_area_strips_only_store_on_owned_ground():
     r=_core.form_reach_landform(survey,options,.05,.05,.05)
     assert r['gravel_in']==pytest.approx(.5) and abs(r['gravel_residual'])<1e-8
     assert np.all(r['stages']>expected_floor) and np.all(r['soil'][2::width]==survey['soil'][2::width])
+
+
+def test_shallow_carbonate_reaction_is_bounded_and_integrates_the_rate_switch():
+    after=_core.carbonate_remaining_deficit
+    assert after(0.,3.)==0 and after(1.,0.)==1.
+    assert after(.5,np.log(5))==pytest.approx(.1)
+    assert after(.1,1.)==pytest.approx(.1/np.cbrt(4.))
+    assert after(.7,3.)==pytest.approx(after(after(.7,.5),2.5))
+    with pytest.raises(ValueError):after(-.1,.5)
+
+
+def test_contact_dissolution_cannot_lower_noncarbonate_or_overdraw_solute():
+    state=fixture(2).state();n=state['nodes'];n[:,2]=100.+.04*n[:,0]+.01*abs(n[:,1]-350.);n[:,3]=.6
+    band=(n[:,0]>=250)&(n[:,0]<=450);n[:,4]=n[:,2]+np.where(band,5.,15.)
+    state['strat'].update(t_sed=1000.,bed_lime=10.,bed_marl=10.);m=_core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as source:cfg=flat_config(tomllib.load(source)['island'])
+    cfg['num'].update({'surface.karst':1.,'surface.window_yr':10.,'surface.dt_yr':1.,'hydro.stream_min_km2':0.,'local.passage_side_m':1.21,
+        'local.passage_manning_n':.035,'local.covered_flux_m_s':6.5e-6,'local.seconds_per_year':336*86400.,'local.epikarst_equilibrium_kg_m3':.2,'local.epikarst_flux_kg_m2_s':4e-8})
+    cfg['vec'].update({'local.forming_flow_factors':[.5,1.5],'local.forming_flow_weights':[.5,.5]});r=m.evolve(_core.make_config(cfg),42,None)
+    assert r['contact_solution_dissolved_m3']>0 and r['contact_solution_captured_m3']>0
+    assert abs(r['residual'])<1e-5 and r['max_contact_solute_error_kg']<1e-5
+    assert np.all(r['contact_solution_lowering_m'][~band]==0.)

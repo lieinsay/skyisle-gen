@@ -107,6 +107,8 @@ struct LocalSolidLedger {
     std::vector<double> direct_alluvium_m;
     double labeled_solid_added_m3=0,labeled_solid_removed_m3=0;
     void remove_alluvium(int k,double thickness,double solid_area);
+    std::vector<double> contact_solution_lowering_m;
+    double contact_solution_dissolved_m3=0,contact_solution_captured_m3=0,max_contact_solute_error_kg=0;
     int steps=0,retries=0,bank_events=0;
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,
