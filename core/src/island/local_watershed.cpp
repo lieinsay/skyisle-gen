@@ -1,6 +1,7 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/local_passages.hpp"
 #include "skyisle/island/local_runout.hpp"
+#include "skyisle/island/lateral_erosion.hpp"
 #include <memory>
 #include "skyisle/island/channel_shape.hpp"
 #include <algorithm>
@@ -304,6 +305,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     if(c.get("local.survey_wetted_width",0)!=0)channel_banks=std::make_unique<LocalBankSurvey>(m);
     Rng rng=entity_rng(seed,ISLAND_STREAM,"local-conservative-surface:"+std::to_string(m.island));
     std::unique_ptr<LocalRunout> slope_events;
+    std::unique_ptr<LateralErosion> lateral;
+    if(c.get("local.lateral_mode",0)!=0)lateral=std::make_unique<LateralErosion>(m,c);
     if(c.get("local.slope_runout",0)!=0)slope_events=std::make_unique<LocalRunout>(m,c,seed);
     double time=0,dt=std::min(nominal,end);
     while(time<end-1e-8) {
@@ -331,6 +334,11 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             }
         }
         for(size_t k=0;k<n;++k)wet[k]=route.filled[k]-z[k]>c.get("surface.lake_tol_m");
+        LateralSupply side;
+        if(lateral){
+            side=lateral->detach(route,Q,wet,losing,kr,ff,lith,rbar,dt,R,S,z);
+            for(size_t k=0;k<n;++k)lith[k]=lith_at(R[k],m.nodes[k].top,m.nodes[k].floor,m.strat);
+        }
         const double karst_pass=c.get("surface.karst_bed_pass",.5);
         if(!(karst_pass>=0 && karst_pass<=1))throw std::invalid_argument("local evolution: invalid karst bed-load pass fraction");
         std::vector<int>donor_offsets(n+1);
@@ -408,7 +416,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
                 }
                 const auto next=ordinary_cell(k,downstream,previous[k]);rn[k]=next[0];sn[k]=next[1];
             }
-            std::fill(qin.begin(),qin.end(),0);
+            if(lateral)qin=side.feed;else std::fill(qin.begin(),qin.end(),0);
             for(auto it=route.order.rbegin();it!=route.order.rend();++it) {
                 const int k=*it;const auto&v=m.nodes[k];
                 if(v.boundary){rn[k]=R[k];sn[k]=S[k];out[k]=qin[k];}
@@ -460,6 +468,10 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         led.max_iteration_error=std::max(led.max_iteration_error,error);++led.steps;
         const LocalSolidLedger step_before=led;
+        if(lateral){
+            led.lateral_rock_m3+=side.rock_m3;led.lateral_loose_m3+=side.loose_m3;led.lateral_fines_m3+=side.fines_m3;
+            led.lateral_contacts+=side.contacts;led.fluvial+=side.rock_m3;led.fines_out+=side.fines_m3;
+        }
         for(size_t k=0;k<n;++k) {
             const auto&v=m.nodes[k];const double eroded=(R[k]-rn[k])*v.area;
             const double local=eroded*(1-ff[lith[k]])+solid*(S[k]-sn[k])*v.area+(previous[k]-out[k])*dt;
@@ -528,6 +540,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         // a requested river section. This remains an explicit study option.
         if(c.get("local.loose_repose",0)!=0)relax_loose(m,c,led);
         double step_residual=-(led.bed_out-step_before.bed_out)-(led.fines_out-step_before.fines_out)-(led.dissolved-step_before.dissolved);
+        step_residual+=side.rock_m3+side.loose_m3;
         for(size_t k=0;k<n;++k){if(m.nodes[k].soil<0 || m.nodes[k].rock<m.nodes[k].floor)throw std::runtime_error("local evolution: accepted rock/loose stock violates its bound");step_residual+=m.nodes[k].area*((R[k]-m.nodes[k].rock)+solid*(S[k]-m.nodes[k].soil));}
         led.max_step_solid_residual_m3=std::max(led.max_step_solid_residual_m3,std::fabs(step_residual));
         if(finite){

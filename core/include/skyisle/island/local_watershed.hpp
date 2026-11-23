@@ -74,6 +74,8 @@ struct LocalSlideRecord {
     double scar_m2=0,rock_m3=0,loose_solid_m3=0,deposit_m3=0,export_m3=0;
 };
 struct LocalSolidLedger {
+    double lateral_rock_m3=0,lateral_loose_m3=0,lateral_fines_m3=0;
+    int64_t lateral_contacts=0;
     double years=0,rock0=0,rock1=0,soil0=0,soil1=0;
     double fluvial=0,weather=0,failed=0,bed_out=0,fines_out=0,dissolved=0,residual=0;
     double geometry_rock_error=0,geometry_soil_error=0,max_iteration_error=0;

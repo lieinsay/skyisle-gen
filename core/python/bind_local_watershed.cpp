@@ -9,6 +9,8 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/local_passages.hpp"
 #include "skyisle/island/local_bedload.hpp"
+#include "skyisle/island/colluvial_storm.hpp"
+#include "skyisle/island/local_rock_detail.hpp"
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
 namespace {
@@ -70,6 +72,32 @@ void bind_local_watershed(nb::module_& module) {
             nb::dict out;out["vertices"]=to_np(std::move(ids),{p.vertices.size(),3});out["weights"]=to_np(std::move(w),{p.weights.size(),3});
             out["max_quad_rock_error_m3"]=p.max_quad_rock_error_m3;out["max_quad_soil_error_m3"]=p.max_quad_soil_error_m3;return out;})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
+        .def("condition_early_rock",[](LocalMesh&m,ArrD2 height,ArrD2 top,ArrS2 mask,double fx,double fz,double step,double cx,double cz,bool erosion){
+            const auto h=grid_from(height),t=grid_from(top);Grid<int16_t> land(int(mask.shape(0)),int(mask.shape(1)));std::copy(mask.data(),mask.data()+mask.size(),land.v.begin());
+            RockDetailLedger r;{nb::gil_scoped_release release;r=condition_early_rock(m,h,t,land,fx,fz,step,cx,cz,erosion);}
+            nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;out["maximum_cut_m"]=r.maximum_cut_m;
+            out["maximum_rise_m"]=r.maximum_rise_m;out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;
+            out["missing_overlap_nodes"]=r.missing_overlap_nodes;out["unused_positive_m3"]=r.unused_positive_m3;out["unused_negative_m3"]=r.unused_negative_m3;return out;
+        })
+        .def("common_early_rock",[](LocalMesh& m,nb::handle first,nb::handle second){
+            const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
+            {nb::gil_scoped_release release;r=common_early_rock(m,a,b);}
+            nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;out["maximum_cut_m"]=r.maximum_cut_m;
+            out["maximum_rise_m"]=r.maximum_rise_m;out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;return out;
+        })
+        .def("colluvial_storm",[](const LocalMesh&m,nb::handle config,const nb::dict& weather,const nb::dict& material){
+            Config tmp;const auto& c=cfg_of(config,tmp);const auto w=climate_forcing(weather);ColluvialMaterial p;
+            p.cohesion_pa=num(material,"cohesion_pa");p.friction_deg=num(material,"friction_deg");p.conductivity_m_s=num(material,"conductivity_m_s");
+            p.specific_yield=num(material,"specific_yield");p.grain_density=num(material,"grain_density");p.tolerance_m=num(material,"tolerance_m");
+            p.recharge_scale=num(material,"recharge_scale");p.subdivisions_per_day=nb::cast<int>(material["subdivisions_per_day"]);
+            ColluvialResponse r;{nb::gil_scoped_release release;r=colluvial_storm(m,c,w,p);}
+            nb::dict out;out["soil"]=arr(r.soil);out["soil_water_m3"]=arr(r.soil_water_m3);out["snow_m3"]=arr(r.snow_m3);
+            out["peak_saturation"]=arr(r.peak_saturation);out["moved_from_m3"]=arr(r.moved_from_m3);out["moved_to_m3"]=arr(r.moved_to_m3);
+            out["daily_transfer_m3"]=arr(r.daily_transfer_m3);out["initial_soil_m3"]=r.initial_soil_m3;out["final_soil_m3"]=r.final_soil_m3;
+            out["solid_export_m3"]=r.solid_export_m3;out["solid_residual_m3"]=r.solid_residual_m3;out["rain_and_snow_m3"]=r.rain_and_snow_m3;
+            out["drainage_m3"]=r.drainage_m3;out["surface_excess_m3"]=r.surface_excess_m3;out["water_residual_m3"]=r.water_residual_m3;
+            out["dry_solid_transfer_m3"]=r.dry_solid_transfer_m3;out["wet_solid_transfer_m3"]=r.wet_solid_transfer_m3;return out;
+        })
         .def("reach_ownership",[](const LocalMesh&m,const std::vector<std::array<double,2>>&centers,const std::vector<double>&stations,const std::vector<double>&x,double sampling){
             LocalReachOwnership o;{nb::gil_scoped_release release;o=local_reach_ownership(m,centers,stations,x,sampling);}
             nb::dict d;d["offsets"]=arr(o.offsets);d["vertices"]=arr(o.vertices);d["area_m2"]=arr(o.area);return d;
@@ -148,6 +176,7 @@ void bind_local_watershed(nb::module_& module) {
 #define LEDGER_FIELD(x) d[#x]=l.x
             LEDGER_FIELD(years);LEDGER_FIELD(rock0);LEDGER_FIELD(rock1);LEDGER_FIELD(soil0);LEDGER_FIELD(soil1);LEDGER_FIELD(fluvial);LEDGER_FIELD(weather);LEDGER_FIELD(failed);LEDGER_FIELD(bed_out);LEDGER_FIELD(fines_out);LEDGER_FIELD(dissolved);LEDGER_FIELD(residual);LEDGER_FIELD(geometry_rock_error);LEDGER_FIELD(geometry_soil_error);LEDGER_FIELD(max_iteration_error);LEDGER_FIELD(steps);LEDGER_FIELD(retries);LEDGER_FIELD(bank_events);
             LEDGER_FIELD(max_local_fluvial_residual_m3);LEDGER_FIELD(max_step_solid_residual_m3);
+            LEDGER_FIELD(lateral_rock_m3);LEDGER_FIELD(lateral_loose_m3);LEDGER_FIELD(lateral_fines_m3);LEDGER_FIELD(lateral_contacts);
             LEDGER_FIELD(gravity_out);LEDGER_FIELD(loose_face_transfer);LEDGER_FIELD(max_loose_slope_excess_m);LEDGER_FIELD(loose_transfers);
             LEDGER_FIELD(max_loose_transfer_residual_m3);
             LEDGER_FIELD(max_fluvial_intermediate_reversal_m);LEDGER_FIELD(fluvial_reversal_before_drop_m);
