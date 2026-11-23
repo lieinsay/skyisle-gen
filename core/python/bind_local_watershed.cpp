@@ -99,6 +99,7 @@ void bind_local_watershed(nb::module_& module) {
         if(options.contains("downstream_stage"))f.downstream_stage=dv(options,"downstream_stage");
         if(options.contains("measured_solid_inflow"))f.measured_solid_inflow=nb::cast<bool>(options["measured_solid_inflow"]);
         if(options.contains("checkpoint_on_migration"))f.checkpoint_on_migration=nb::cast<bool>(options["checkpoint_on_migration"]);
+        if(options.contains("area_sections"))f.area_sections=nb::cast<bool>(options["area_sections"]);
         if(options.contains("tributary_solid_m3yr"))f.tributary_solid_m3yr=dv(options,"tributary_solid_m3yr");
         f.manning=num(options,"manning");f.grain_m=num(options,"grain_m");
         f.skin_fraction=num(options,"skin_fraction");f.gravel_porosity=num(options,"gravel_porosity");

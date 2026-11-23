@@ -59,6 +59,25 @@ class Curve {
         }
     }
 public:
+    struct AreaStrips {};
+    // Each ordinate represents a finite native area divided by the reach
+    // length. This lumped hypsometry integrates volume and wet-area width
+    // over exactly the same support that owns the bed material.
+    Curve(AreaStrips,const std::vector<double>& widths,const std::vector<double>& beds,const std::vector<double>& wetted_lengths) {
+        if(widths.empty() || widths.size()!=beds.size() || beds.size()!=wetted_lengths.size())throw std::invalid_argument("channel shape: invalid area strips");
+        std::vector<size_t> order(widths.size());for(size_t i=0;i<order.size();++i)order[i]=i;
+        std::sort(order.begin(),order.end(),[&](size_t a,size_t b){return beds[a]<beds[b];});
+        double area=0,top=0,perimeter=0,pressure=0,sides=0,last=beds[order.front()];
+        for(size_t i=0;i<order.size();){const double level=beds[order[i]],gap=level-last;
+            pressure+=area*gap+.5*top*gap*gap;area+=top*gap;perimeter+=sides*gap;
+            size_t j=i;
+            for(;j<order.size() && beds[order[j]]==level;++j){const size_t k=order[j];
+                if(!(widths[k]>0 && wetted_lengths[k]>=widths[k]) || !std::isfinite(level+widths[k]+wetted_lengths[k]))throw std::invalid_argument("channel shape: invalid area strip");
+                top+=widths[k];perimeter+=wetted_lengths[k];if(k==0)++sides;if(k+1==beds.size())++sides;
+            }
+            z.push_back(level);A.push_back(area);T.push_back(top);P.push_back(perimeter);I.push_back(pressure);dT.push_back(0.);dP.push_back(sides);last=level;i=j;
+        }
+    }
     Curve(const std::vector<double>& x,const std::vector<double>& bed,bool fast=false):z(bed) {
         if(x.size()<3 || x.size()!=bed.size()) throw std::invalid_argument("channel shape: invalid section");
         for(size_t j=0;j<x.size();++j) if(!std::isfinite(x[j]+bed[j]) || (j && x[j]<=x[j-1]))

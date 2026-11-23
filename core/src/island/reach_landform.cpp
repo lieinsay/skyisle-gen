@@ -126,6 +126,15 @@ struct AnnualRates {
     std::vector<double> capacity,wet,settle,mineral,impact,side;
     double mineral_in_kg=0,mineral_out_kg=0,lateral_ratio=0;
 };
+double native_bin_height(const ReachLandformSurvey& s,const std::vector<double>& z,const std::vector<double>& area,size_t k,bool area_sections){
+    double h=0.;
+    if(area_sections && area[k]>0){
+        for(int j=s.offsets[k];j<s.offsets[k+1];++j)h+=z[s.owners[j]]*s.owned_area[j];
+        return h/area[k];
+    }
+    for(int j=0;j<3;++j)h+=s.weights[k][j]*z[s.samples[k][j]];
+    return h;
+}
 class SpillGraph {
     int outlet=-1;
     std::vector<std::vector<std::pair<int,double>>> adjacent;
@@ -176,12 +185,25 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
             first[i]=left;last[i]=right;
         }
         const size_t left=first[i],right=last[i];
-        curves.emplace_back(std::vector<double>(s.lateral.begin()+left,s.lateral.begin()+right+1),
-                            std::vector<double>(bed.begin()+off+left,bed.begin()+off+right+1),true);
+        if(f.area_sections){
+            double ds=.5*(s.stations[std::min(i+1,nr-1)]-s.stations[i?i-1:0]);
+            std::vector<double> x,w,h,p;
+            for(size_t j=left;j<=right;++j){const size_t k=off+j;if(bin_area[k]<=0)continue;
+                x.push_back(s.lateral[j]);w.push_back(bin_area[k]/ds);h.push_back(bed[k]);}
+            for(size_t j=0;j<h.size();++j){const size_t l=j?j-1:0,r=std::min(j+1,h.size()-1);
+                const double slope=l==r?0.:(h[r]-h[l])/(x[r]-x[l]);p.push_back(w[j]*std::hypot(1.,slope));}
+            curves.emplace_back(Curve::AreaStrips{},w,h,p);
+        }else curves.emplace_back(std::vector<double>(s.lateral.begin()+left,s.lateral.begin()+right+1),
+                                  std::vector<double>(bed.begin()+off+left,bed.begin()+off+right+1),true);
         if(!escape.empty()){
             double lip=std::numeric_limits<double>::infinity();
             for(size_t j=left;j<=right;++j){
-                const auto& v=s.samples[off+j];
+                const size_t k=off+j;
+                if(f.area_sections){
+                    for(int a=s.offsets[k];a<s.offsets[k+1];++a)if(s.owned_area[a]>0)lip=std::min(lip,std::max(bed[k],escape[s.owners[a]]));
+                    continue;
+                }
+                const auto& v=s.samples[k];
                 lip=std::min(lip,std::max(bed[off+j],std::min({escape[v[0]],escape[v[1]],escape[v[2]]})));
             }
             if(!std::isfinite(lip))throw std::runtime_error("reach drainage: section has no path to the island edge");
@@ -234,11 +256,17 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
             fresh-=activated;active+=activated;
             double area_rate=0.,conveyance=0.;
             for(size_t j=first[i];j<=last[i];++j){
-                const double width=.5*(s.lateral[std::min(j+1,nx-1)]-s.lateral[j?j-1:0]);
+                const double width=f.area_sections?bin_area[off+j]/ds:.5*(s.lateral[std::min(j+1,nx-1)]-s.lateral[j?j-1:0]);
                 const double depth=std::max(0.,stage[i]-bed[off+j]);
                 take[j]=std::pow(depth,2./3.);conveyance+=width*depth*take[j];
             }
             if(!r.side.empty() && conveyance>0){
+                if(f.area_sections)for(size_t j=first[i];j<=last[i];++j){const size_t k=off+j;
+                    const double d=stage[i]-bed[k];if(d<=0 || bin_area[k]==0)continue;
+                    const size_t l=j>first[i]?j-1:j,nj=j<last[i]?j+1:j;
+                    const double slope=(bed[off+nj]-bed[off+l])/(s.lateral[nj]-s.lateral[l]);
+                    const double t=f.secondary_flow_factor*d*s.curvature_per_m[i]-slope/f.grain_friction_tangent;
+                    r.capacity[i]+=seconds*gravel_bedload_capacity(bin_area[k]/ds,q*std::pow(d,2./3.)/conveyance,d,f.grain_m,f.manning,f.skin_fraction)/std::hypot(1.,t);}
                 for(size_t j=first[i];j<last[i];++j){
                     const size_t k=off+j;const double dx=s.lateral[j+1]-s.lateral[j];
                     const double d0=stage[i]-bed[k],d1=stage[i]-bed[k+1];
@@ -251,7 +279,7 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
                     // projecting the transport vector cannot increase its size.
                     const double sideways=f.secondary_flow_factor*depth*s.curvature_per_m[i]-(bed[k+1]-bed[k])/(dx*f.grain_friction_tangent);
                     const double norm=std::hypot(1.,sideways);
-                    r.capacity[i]+=seconds*unit*dx*fraction/norm;
+                    if(!f.area_sections)r.capacity[i]+=seconds*unit*dx*fraction/norm;
                     if(lower>0)r.side[k]+=seconds*unit*ds*sideways/norm;
                 }
             }
@@ -304,15 +332,14 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
     for(size_t k=0;k<bins;++k)
         for(int a=s.offsets[k];a<s.offsets[k+1];++a)bin_area[k]+=s.owned_area[a];
     while(out.years<years) {
+        std::vector<double> z(n);
+        for(size_t j=0;j<n;++j)z[j]=s.rock[j]+out.soil[j]+out.carbonate[j];
         for(size_t k=0;k<bins;++k){
-            bed[k]=0;mobile[k]=0.;
-            for(int j=0;j<3;++j){const int v=s.samples[k][j];bed[k]+=s.weights[k][j]*(s.rock[v]+out.soil[v]+out.carbonate[v]);}
+            bed[k]=native_bin_height(s,z,bin_area,k,f.area_sections);mobile[k]=0.;
             for(int a=s.offsets[k];a<s.offsets[k+1];++a){
                 const int v=s.owners[a];mobile[k]+=s.owned_area[a]*solid*std::max(0.,out.soil[v]-s.immobile[v]);
             }
         }
-        std::vector<double> z(n);
-        for(size_t j=0;j<n;++j)z[j]=s.rock[j]+out.soil[j]+out.carbonate[j];
         const auto rate=rates(s,f,bed,bin_area,drainage.escape(z));
         out.wet_lateral_edge_ratio=std::max(out.wet_lateral_edge_ratio,rate.lateral_ratio);
         double dt=std::min(step_years,years-out.years),received=0.,tributaries=0.,exported=0.,max_dz=0.,transverse=0.;
@@ -377,7 +404,7 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
     }
     if(f.record_stages){
         std::vector<double> z(n);for(size_t v=0;v<n;++v)z[v]=s.rock[v]+out.soil[v]+out.carbonate[v];
-        for(size_t k=0;k<bins;++k){bed[k]=0;for(int j=0;j<3;++j)bed[k]+=s.weights[k][j]*z[s.samples[k][j]];}
+        for(size_t k=0;k<bins;++k)bed[k]=native_bin_height(s,z,bin_area,k,f.area_sections);
         rates(s,f,bed,bin_area,drainage.escape(z),&out);
     }
     return out;

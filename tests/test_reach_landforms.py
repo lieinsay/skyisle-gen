@@ -167,3 +167,13 @@ def test_batched_flux_matches_each_physical_interface():
     h=m.dry_levels()+.4;zero=np.zeros(len(ids));got=m.face_discharges(ids,h[a],zero,h[b],zero,.035)
     expected=[m.face_flux(int(k),h[i],0.,h[j],0.,.035)[0] for k,i,j in zip(ids,a,b)]
     np.testing.assert_array_equal(got,expected)
+
+
+def test_hydraulic_area_strips_only_store_on_owned_ground():
+    survey,options=rectangular_survey();options.update(discharge=np.array([.05]),grain_m=.2,area_sections=True,
+        measured_solid_inflow=True,bedload_supply_m3yr=10.,mineral_transfer_m_s=0.)
+    width=len(survey['x']);survey['owner_area'][2::width]=0.;survey['rock'][2::width]-=10.
+    expected_floor=survey['rock'].reshape(-1,width)[:,1]+.3
+    r=_core.form_reach_landform(survey,options,.05,.05,.05)
+    assert r['gravel_in']==pytest.approx(.5) and abs(r['gravel_residual'])<1e-8
+    assert np.all(r['stages']>expected_floor) and np.all(r['soil'][2::width]==survey['soil'][2::width])

@@ -31,7 +31,7 @@ struct ReachLandformForcing {
     double carbonate_kg_m3=0, equilibrium_kg_m3=0, mineral_transfer_m_s=0;
     double upstream_activated_fraction=0, outlet_slope=0, mineral_wear_m3_j=0;
     double secondary_flow_factor=0, grain_friction_tangent=0;
-    bool move_gravel=true,record_stages=false,measured_solid_inflow=false,checkpoint_on_migration=false;
+    bool move_gravel=true,record_stages=false,measured_solid_inflow=false,checkpoint_on_migration=false,area_sections=false;
 };
 struct ReachLandformResult {
     std::vector<double> soil,carbonate;
