@@ -98,6 +98,7 @@ void bind_local_watershed(nb::module_& module) {
         if(options.contains("local_discharge"))f.local_discharge=dv(options,"local_discharge");
         if(options.contains("downstream_stage"))f.downstream_stage=dv(options,"downstream_stage");
         if(options.contains("measured_solid_inflow"))f.measured_solid_inflow=nb::cast<bool>(options["measured_solid_inflow"]);
+        if(options.contains("checkpoint_on_migration"))f.checkpoint_on_migration=nb::cast<bool>(options["checkpoint_on_migration"]);
         if(options.contains("tributary_solid_m3yr"))f.tributary_solid_m3yr=dv(options,"tributary_solid_m3yr");
         f.manning=num(options,"manning");f.grain_m=num(options,"grain_m");
         f.skin_fraction=num(options,"skin_fraction");f.gravel_porosity=num(options,"gravel_porosity");
@@ -118,6 +119,7 @@ void bind_local_watershed(nb::module_& module) {
         result["wet_lateral_edge_ratio"]=r.wet_lateral_edge_ratio;
         result["transverse_solid_m3"]=r.transverse_solid_m3;
         result["gravel_from_tributaries_m3"]=r.gravel_from_tributaries_m3;
+        result["migration_station"]=r.migration_station;
         if(f.record_stages){result["stages"]=arr(r.stages);result["spill_controls"]=arr(r.spill_controls);}
         return result;
     });
@@ -234,6 +236,13 @@ void bind_local_watershed(nb::module_& module) {
             return d;
         })
         .def("face_flux",[](const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){const auto q=local_face_flux(m,face,ah,al,bh,bl,n);return arr(std::vector<double>(q.begin(),q.end()));})
+        .def("face_discharges",[](const LocalMesh&m,nb::handle faces,nb::handle a_high,nb::handle a_low,nb::handle b_high,nb::handle b_low,double roughness){
+            const auto ids=anyvec<int>(faces);const auto ah=anyvec<double>(a_high),al=anyvec<double>(a_low),bh=anyvec<double>(b_high),bl=anyvec<double>(b_low);
+            if(ids.size()!=ah.size() || ids.size()!=al.size() || ids.size()!=bh.size() || ids.size()!=bl.size())throw std::invalid_argument("face observations: inconsistent arrays");
+            std::vector<double> q(ids.size());{nb::gil_scoped_release release;
+                for(size_t i=0;i<ids.size();++i)q[i]=local_face_flux(m,ids[i],ah[i],al[i],bh[i],bl[i],roughness)[0];}
+            return arr(q);
+        })
         .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
         .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){
             Config tmp;const auto&c=cfg_of(config,tmp);LocalSolidLedger l;

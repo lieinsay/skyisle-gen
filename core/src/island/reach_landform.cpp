@@ -343,9 +343,13 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
                         if(cement>0)wear[v]+=eroded*wet_area*out.carbonate[v]*mineral_solid/cement;
                     }
                 }
-                if(exchange>0 && wetted==0)throw std::runtime_error("reach formation: sediment left the surveyed strip at station "+std::to_string(s.stations[i]));
+                if(exchange>0 && wetted==0){
+                    if(!f.checkpoint_on_migration)throw std::runtime_error("reach formation: sediment left the surveyed strip at station "+std::to_string(s.stations[i])+" after "+std::to_string(out.years)+" years");
+                    out.migration_station=int(i);break;
+                }
                 incoming=passing;
             }
+            if(out.migration_station>=0)break;
             if(f.move_gravel)transverse=apply_lateral_bedload(s,out,rate.side,bin_area,solid,dt,sand);
             exported=incoming;max_dz=0.;
             for(size_t v=0;v<n;++v)max_dz=std::max(max_dz,(std::abs(sand[v])/solid+(coating[v]+wear[v])/mineral_solid)/s.area[v]);
@@ -353,6 +357,7 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
             if(attempt>=45)throw std::runtime_error("reach formation: could not limit material movement");
             dt*=std::clamp(.9*max_change_m/max_dz,.01,.8);
         }
+        if(out.migration_station>=0)break;
         if(out.years+dt==out.years)throw std::runtime_error("reach formation: time stopped advancing");
         for(size_t v=0;v<n;++v){
             out.soil[v]+=sand[v]/(solid*s.area[v]);out.carbonate[v]+=(coating[v]-wear[v])/(mineral_solid*s.area[v]);
