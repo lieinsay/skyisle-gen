@@ -92,6 +92,11 @@ void bind_local_watershed(nb::module_& module) {
             s.weights.push_back({weights[j],weights[j+1],weights[j+2]});
         }
         ReachLandformForcing f;
+        if(options.contains("repose_degrees")){
+            f.repose_degrees=num(options,"repose_degrees");f.repose_tolerance_m=num(options,"repose_tolerance_m");
+            const auto e=anyvec<int>(data["slope_edges"]);if(e.size()%2)throw std::invalid_argument("gravel repose: invalid edge pairs");
+            for(size_t i=0;i<e.size();i+=2)s.slope_edges.push_back({e[i],e[i+1]});s.slope_lengths=dv(data,"slope_lengths");
+            s.slope_frontier=anyvec<int>(data["slope_frontier"]);s.slope_rim=anyvec<int>(data["slope_rim"]);}
         f.discharge=dv(options,"discharge");f.frequency=dv(options,"frequency");
         if(data.contains("local_section"))s.local_section=anyvec<int>(data["local_section"]);
         if(data.contains("curvature_per_m")){
@@ -123,6 +128,7 @@ void bind_local_watershed(nb::module_& module) {
         result["transverse_solid_m3"]=r.transverse_solid_m3;
         result["gravel_from_tributaries_m3"]=r.gravel_from_tributaries_m3;
         result["migration_station"]=r.migration_station;
+        result["gravity_transfer_m3"]=r.gravity_transfer_m3;result["gravity_export_m3"]=r.gravity_export_m3;result["maximum_gravity_adjustment_m"]=r.maximum_gravity_adjustment_m;
         if(f.record_stages){result["stages"]=arr(r.stages);result["spill_controls"]=arr(r.spill_controls);}
         return result;
     });
@@ -172,6 +178,11 @@ void bind_local_watershed(nb::module_& module) {
         .def("reach_ownership",[](const LocalMesh&m,const std::vector<std::array<double,2>>&centers,const std::vector<double>&stations,const std::vector<double>&x,double sampling){
             LocalReachOwnership o;{nb::gil_scoped_release release;o=local_reach_ownership(m,centers,stations,x,sampling);}
             nb::dict d;d["offsets"]=arr(o.offsets);d["vertices"]=arr(o.vertices);d["area_m2"]=arr(o.area);return d;
+        })
+        .def("settle_gravel",[](const LocalMesh&m,nb::handle stock,nb::handle fixed,nb::handle seeds,double friction,double tolerance){
+            const auto soil=anyvec<double>(stock),floor=anyvec<double>(fixed);const auto changed=anyvec<int>(seeds);GravelReposeResult r;
+            {nb::gil_scoped_release release;r=settle_native_gravel(m,soil,floor,changed,friction,tolerance);}
+            nb::dict d;d["soil"]=arr(r.soil);d["transferred_m3"]=r.moved;d["export_m3"]=r.out;d["residual_m3"]=r.residual;d["remaining_excess_m"]=r.excess;return d;
         })
         .def("mobile_bed_step",[](LocalMesh&m,nb::dict state,double seconds,double grain,double manning,double skin,double limit){
             const auto stage=dv(state,"stage"),volume=dv(state,"volume"),flow=dv(state,"face_flow"),floor=dv(state,"immobile_soil_m");

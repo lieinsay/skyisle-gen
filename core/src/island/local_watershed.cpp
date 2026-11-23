@@ -243,13 +243,16 @@ void LocalSolidLedger::remove_alluvium(int k,double thickness,double solid_area)
     const double removed=std::min(thickness,direct_alluvium_m[k]);
     direct_alluvium_m[k]-=removed;labeled_solid_removed_m3+=removed*solid_area;
 }
-namespace {
-void relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger) {
+void local_relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger,const std::vector<int>* disturbed,std::vector<int>* changed) {
     const double angle=c.get("surface.slide_friction_deg")*PI/180,solid=1-m.porosity,tolerance=c.get("surface.gs_tol_m");
     if(!(angle>0 && angle<PI/2 && solid>0 && tolerance>0))throw std::invalid_argument("local loose transport: invalid friction or numerical tolerance");
     const double slope=std::tan(angle);std::queue<int>pending;std::vector<uint8_t>queued(m.nodes.size());
-    auto enqueue=[&](int k){if(!queued[k] && !m.nodes[k].boundary && m.nodes[k].soil>0){queued[k]=1;pending.push(k);}};
-    for(size_t k=0;k<m.nodes.size();++k)enqueue(int(k));
+    std::vector<int> inspected;std::vector<uint8_t> inspected_flag(disturbed?m.nodes.size():0),changed_flag(changed?m.nodes.size():0);
+    auto enqueue=[&](int k){if(!queued[k] && !m.nodes[k].boundary && m.nodes[k].soil>0){queued[k]=1;pending.push(k);
+        if(disturbed && !inspected_flag[k]){inspected_flag[k]=1;inspected.push_back(k);}}};
+    auto modified=[&](int k){if(changed && !changed_flag[k]){changed_flag[k]=1;changed->push_back(k);}};
+    if(disturbed){for(int k:*disturbed){if(k<0 || size_t(k)>=m.nodes.size())throw std::invalid_argument("local loose transport: invalid disturbed vertex");enqueue(k);for(int j=m.offsets[k];j<m.offsets[k+1];++j)enqueue(m.adjacent[j]);}}
+    else for(size_t k=0;k<m.nodes.size();++k)enqueue(int(k));
     size_t updates=0;const size_t maximum=std::max(size_t(1000),m.edges.size()*64);
     while(!pending.empty()) {
         const int hi=pending.front();pending.pop();queued[hi]=0;auto&a=m.nodes[hi];
@@ -264,7 +267,7 @@ void relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger) {
             a.soil=moved==available?0:std::min(before_a,(available-moved)/a.area);
             ledger.remove_alluvium(hi,before_a-a.soil,solid*a.area);
             if(b.boundary){ledger.gravity_out+=moved*solid;ledger.bed_out+=moved*solid;}
-            else b.soil+=moved/b.area;
+            else {b.soil+=moved/b.area;modified(lo);}modified(hi);
             const double from=solid*a.area*(before_a-a.soil),to=b.boundary?solid*moved:solid*b.area*(b.soil-before_b);
             const double residual=std::fabs(from-to),roundoff=64*std::numeric_limits<double>::epsilon()*solid*(a.area*(before_a+a.soil)+(b.boundary?moved:b.area*(before_b+b.soil)));
             ledger.max_loose_transfer_residual_m3=std::max(ledger.max_loose_transfer_residual_m3,residual);
@@ -277,13 +280,14 @@ void relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger) {
         }
     }
     double error=0;
-    for(const auto&e:m.edges)for(auto pair:{std::pair<int,int>{e.a,e.b},{e.b,e.a}}) {
+    if(disturbed){for(int k:inspected){const auto& a=m.nodes[k];if(a.boundary || a.soil<=0)continue;
+        for(int j=m.offsets[k];j<m.offsets[k+1];++j){const auto& b=m.nodes[m.adjacent[j]];error=std::max(error,(a.rock+a.soil)-(b.rock+b.soil)-slope*m.edges[m.edge_index[j]].length);}}}
+    else for(const auto&e:m.edges)for(auto pair:{std::pair<int,int>{e.a,e.b},{e.b,e.a}}) {
         const auto&a=m.nodes[pair.first];const auto&b=m.nodes[pair.second];
         if(!a.boundary && a.soil>0)error=std::max(error,(a.rock+a.soil)-(b.rock+b.soil)-slope*e.length);
     }
     ledger.max_loose_slope_excess_m=std::max(ledger.max_loose_slope_excess_m,error);
     if(error>tolerance+1e-8)throw std::runtime_error("local loose transport: unsettled loose slope");
-}
 }
 LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std::function<void(int,double)>&progress) {
     m.hydraulic=false;
@@ -568,7 +572,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         // failure. It transfers only existing loose stock at each geological
         // step, before that step is accepted; it never lowers bedrock or lofts
         // a requested river section. This remains an explicit study option.
-        if(c.get("local.loose_repose",0)!=0)relax_loose(m,c,led);
+        if(c.get("local.loose_repose",0)!=0)local_relax_loose(m,c,led);
         double step_residual=-(led.bed_out-old_bed_out)-(led.fines_out-old_fines_out)-(led.dissolved-old_dissolved);
         step_residual+=side.rock_m3+side.loose_m3;
         for(size_t k=0;k<n;++k){if(m.nodes[k].soil<0 || m.nodes[k].rock<m.nodes[k].floor)throw std::runtime_error("local evolution: accepted rock/loose stock violates its bound");step_residual+=m.nodes[k].area*((R[k]-m.nodes[k].rock)+solid*(S[k]-m.nodes[k].soil));}

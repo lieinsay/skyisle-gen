@@ -2,9 +2,11 @@
 #include "skyisle/island/local_bedload.hpp"
 #include "section_rating.hpp"
 #include "reach_lateral_load.hpp"
+#include "reach_repose.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <queue>
 #include <stdexcept>
@@ -328,6 +330,11 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
     const double solid=1.-f.gravel_porosity,mineral_solid=1.-f.mineral_porosity;
     const SpillGraph drainage(s.drainage,n);
     ReachLandformResult out;out.soil=s.soil;out.carbonate=s.carbonate;
+    std::unique_ptr<ReachRepose> stability;
+    if(f.repose_degrees!=0){
+        stability=std::make_unique<ReachRepose>(s,f);
+        if(years>0){std::vector<int> supported=s.owners;std::sort(supported.begin(),supported.end());supported.erase(std::unique(supported.begin(),supported.end()),supported.end());stability->settle(s,out,supported);}
+    }
     std::vector<double> bin_area(bins),bed(bins),mobile(bins),wear(n),coating(n),sand(n);
     for(size_t k=0;k<bins;++k)
         for(int a=s.offsets[k];a<s.offsets[k+1];++a)bin_area[k]+=s.owned_area[a];
@@ -386,17 +393,20 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
         }
         if(out.migration_station>=0)break;
         if(out.years+dt==out.years)throw std::runtime_error("reach formation: time stopped advancing");
+        std::vector<int> disturbed;
         for(size_t v=0;v<n;++v){
             out.soil[v]+=sand[v]/(solid*s.area[v]);out.carbonate[v]+=(coating[v]-wear[v])/(mineral_solid*s.area[v]);
+            if(stability && (sand[v]!=0 || coating[v]!=wear[v]))disturbed.push_back(int(v));
             if(out.soil[v]<s.immobile[v]-1e-8 || out.carbonate[v]<-1e-8)throw std::runtime_error("reach formation: material exhausted");
             out.mineral_precipitated_m3+=coating[v];out.mineral_eroded_m3+=wear[v];
         }
+        if(stability)stability->settle(s,out,disturbed);
         out.gravel_in+=received+tributaries;out.gravel_from_tributaries_m3+=tributaries;
         out.gravel_out+=exported;out.transverse_solid_m3+=transverse;
         out.mineral_in_kg+=dt*rate.mineral_in_kg;out.mineral_out_kg+=dt*rate.mineral_out_kg;
         out.max_single_change=std::max(out.max_single_change,max_dz);out.years+=dt;++out.steps;
     }
-    out.gravel_residual=out.gravel_in-out.gravel_out;
+    out.gravel_out+=out.gravity_export_m3;out.gravel_residual=out.gravel_in-out.gravel_out;
     out.mineral_residual=(out.mineral_in_kg-out.mineral_out_kg)/calcite_density-out.mineral_eroded_m3;
     for(size_t v=0;v<n;++v){
         out.gravel_residual-=(out.soil[v]-s.soil[v])*solid*s.area[v];

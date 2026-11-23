@@ -114,6 +114,8 @@ struct LocalSolidLedger {
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,
     const std::function<void(int,double)>& progress={});
+void local_relax_loose(LocalMesh&,const Config&,LocalSolidLedger&,const std::vector<int>* disturbed=nullptr,
+                       std::vector<int>* changed=nullptr);
 double local_coefficient_bound(const LocalMesh& mesh,const Config& cfg,double dt);
 // One possible mapped underground passage, expressed as a square equivalent
 // section. Dimensions are explicit scenario inputs, not inferred from rain.

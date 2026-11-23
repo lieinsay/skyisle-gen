@@ -225,3 +225,19 @@ def test_washload_is_attributed_where_it_enters_the_river():
     cfg['num'].update({'surface.window_yr':1.,'surface.dt_yr':1.,'local.record_final_fines':1.,'surface.slide_return_yr':0.})
     r=m.evolve(_core.make_config(cfg),42,None);rates=r['final_washload_source_m3yr']
     assert np.all(rates>=0) and r['fines_out']>0 and rates.sum()==pytest.approx(r['fines_out'],abs=1e-7)
+
+
+def test_real_gravel_avalanche_keeps_the_immobile_bank_and_all_solid_mass():
+    m=fixture(2,height=np.full((7,7),100.));s=m.state();n=s['nodes'];floor=n[:,3].copy();soil=floor.copy();k=int(np.argmin(np.linalg.norm(n[:,:2]-350.,axis=1)));soil[k]+=90.
+    r=m.settle_gravel(soil,floor,np.array([k]),38.,.001);final=r['soil'];assert r['transferred_m3']>0 and final[k]<soil[k] and np.all(final>=floor)
+    assert (final-soil)@n[:,6]*(1-s['porosity'])+r['export_m3']==pytest.approx(0,abs=1e-7)
+    assert abs(r['residual_m3'])<1e-7 and r['remaining_excess_m']<=.00100001
+    np.testing.assert_array_equal(m.state()['nodes'],n)
+
+
+def test_forming_gravel_cannot_build_a_steep_unsupported_sill():
+    s,f=rectangular_survey();nr=len(s['station']);nx=len(s['x']);n=nr*nx;edges=[[i*nx+j,i*nx+j+1] for i in range(nr) for j in range(nx-1)]
+    s.update(slope_edges=np.array(edges),slope_lengths=np.full(len(edges),2.),slope_frontier=np.zeros(n,int),slope_rim=np.zeros(n,int));s['rock'][:]=100.;s['soil'][:]=0.;s['immobile'][:]=0.;s['soil'][2]=10.
+    f.update(repose_degrees=38.,repose_tolerance_m=.001,discharge=np.array([8.]),mineral_transfer_m_s=0.)
+    r=_core.form_reach_landform(s,f,.0001,.0001,.05);assert r['gravity_transfer_m3']>0 and abs(r['gravel_residual'])<1e-8
+    z=r['soil']+s['rock'];e=np.asarray(edges);assert np.max(abs(z[e[:,0]]-z[e[:,1]]))<=2*np.tan(np.radians(38.))+.00100001

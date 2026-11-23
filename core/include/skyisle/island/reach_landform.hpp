@@ -21,6 +21,9 @@ struct ReachLandformSurvey {
     ReachDrainageSupport drainage;
     std::vector<int> local_section;
     std::vector<double> curvature_per_m;
+    std::vector<std::array<int,2>> slope_edges;
+    std::vector<double> slope_lengths;
+    std::vector<int> slope_frontier,slope_rim;
 };
 struct ReachLandformForcing {
     std::vector<double> discharge, frequency;
@@ -31,6 +34,7 @@ struct ReachLandformForcing {
     double carbonate_kg_m3=0, equilibrium_kg_m3=0, mineral_transfer_m_s=0;
     double upstream_activated_fraction=0, outlet_slope=0, mineral_wear_m3_j=0;
     double secondary_flow_factor=0, grain_friction_tangent=0;
+    double repose_degrees=0,repose_tolerance_m=.001;
     bool move_gravel=true,record_stages=false,measured_solid_inflow=false,checkpoint_on_migration=false,area_sections=false;
 };
 struct ReachLandformResult {
@@ -41,6 +45,7 @@ struct ReachLandformResult {
     double max_single_change=0, wet_lateral_edge_ratio=0;
     double transverse_solid_m3=0;
     double gravel_from_tributaries_m3=0;
+    double gravity_transfer_m3=0,gravity_export_m3=0,maximum_gravity_adjustment_m=0;
     int migration_station=-1;
     int steps=0;
 };

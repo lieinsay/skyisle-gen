@@ -44,6 +44,7 @@ add_library(skyisle_core STATIC
     src/island/accepted_bedload.cpp
     src/island/reach_landform.cpp
     src/island/reach_lateral_load.cpp
+    src/island/reach_repose.cpp
     src/island/reach_drainage.cpp
     src/island/colluvial_storm.cpp
     src/island/lateral_erosion.cpp
