@@ -16,6 +16,23 @@ double gravel_bedload_capacity(double width,double velocity,double radius,double
     return 3.97*width*std::sqrt(1.65*9.81*grain*grain*grain)*std::pow(std::max(0.,theta-.0495),1.5);
 }
 
+GravelFaceObservation gravel_face_observation(double length,double u,double v,double ha,double hb,
+        bool interior,double q,double grain,double manning,double skin){
+    if(!(length>0 && grain>0 && manning>0 && skin>=0 && skin<=1) || !std::isfinite(length+u+v+ha+hb+q+grain+manning+skin))
+        throw std::invalid_argument("gravel face: invalid geometry, heads, discharge or material");
+    GravelFaceObservation result;if(q==0 || (!interior && q<0))return result;
+    const double low=std::min(u,v),high=std::max(u,v),head=q>0?ha:hb,tail=q>0?hb:ha;
+    if(head<=low)return result;
+    if(interior && tail<=low){result.free_overfall=true;return result;}
+    const double fraction=head<high?(head-low)/(high-low):1.,width=length*fraction;
+    const double area=.5*width*(head-low+std::max(0.,head-high));
+    const double radius=area/(std::hypot(length,high-low)*fraction),velocity=std::abs(q)/area;
+    result.joined=true;result.froude=velocity/std::sqrt(9.81*area/width);
+    result.signed_solid_m3s=std::copysign(gravel_bedload_capacity(width,velocity,radius,grain,manning,skin),q);
+    if(!std::isfinite(result.signed_solid_m3s))throw std::runtime_error("gravel face: nonfinite transport capacity");
+    return result;
+}
+
 LocalReachOwnership local_reach_ownership(const LocalMesh&m,const std::vector<std::array<double,2>>&x,
         const std::vector<double>&s,const std::vector<double>&y,double resolution){
     if(x.size()<2 || x.size()!=s.size() || y.size()<2 || !(resolution>0) || !std::isfinite(resolution))

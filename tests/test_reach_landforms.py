@@ -199,3 +199,21 @@ def test_contact_dissolution_cannot_lower_noncarbonate_or_overdraw_solute():
     assert r['contact_solution_dissolved_m3']>0 and r['contact_solution_captured_m3']>0
     assert abs(r['residual'])<1e-5 and r['max_contact_solute_error_kg']<1e-5
     assert np.all(r['contact_solution_lowering_m'][~band]==0.)
+
+
+def test_feeder_uses_the_same_actual_wet_interface_as_the_water_flux():
+    m=fixture(1);s=m.state();f=int(np.flatnonzero(s['faces'][:,1]>=0)[0]);_,_,i,j=s['faces'][f];z=s['nodes'][:,2:4].sum(1)
+    up=max(z[i],z[j])+1.;tail=up-.1;Q=np.array([8.,-8.,.01]);a=np.array([up,tail,up]);b=np.array([tail,up,min(z[i],z[j])-.1])
+    o=m.gravel_on_faces(np.array([f,f,f]),a,b,Q,.001,.035,.7)
+    assert o[0,0]==pytest.approx(-o[1,0]) and o[0,1]==pytest.approx(o[1,1])
+    assert o[0,2]==o[1,2]==1 and o[2,0]==0 and o[2,2]==0 and o[2,3]==1
+
+
+def test_time_integrated_feeder_is_passive_and_matches_accepted_water():
+    m=fixture(1);s=m.state();ids=np.arange(len(s['faces']));sign=np.where(ids%2,1,-1)
+    w=dict(forcing(1),duration_seconds=50.,moment_day=0,moment_seconds=50.)
+    a=m.water(w,config(),[],initial_depth=.8,max_step_seconds=25.)
+    b=m.water(dict(w,bedload_gauge_faces=ids,bedload_gauge_signs=sign,grain_m=.001,skin_fraction=.7),config(),[],initial_depth=.8,max_step_seconds=25.)
+    np.testing.assert_array_equal(a['moment_volume'],b['moment_volume']);np.testing.assert_array_equal(b['bedload_gauge_days'],[0]);row=b['bedload_gauge_totals'][0]
+    assert row[0]==pytest.approx(50.) and row[1]==pytest.approx((a['mean_transfer_m3s'][ids]@sign)*50.)
+    assert row[2]+row[3]>0 and row[5]>0 and row[8]>=0

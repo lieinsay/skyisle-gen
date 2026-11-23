@@ -1,6 +1,7 @@
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/build.hpp"
 #include "accepted_bedload.hpp"
+#include "skyisle/island/local_bedload.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -676,6 +677,12 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     LocalWaterResult result;result.snapshot_days=snapshots;std::sort(result.snapshot_days.begin(),result.snapshot_days.end());result.snapshot_days.erase(std::unique(result.snapshot_days.begin(),result.snapshot_days.end()),result.snapshot_days.end());
     std::unique_ptr<AcceptedBedload> sediment;
     if(!w.sediment_cells.empty())sediment=std::make_unique<AcceptedBedload>(m,w,result,manning);
+    std::vector<int8_t> gauge;
+    if(!w.bedload_gauge_faces.empty()){
+        if(w.bedload_gauge_faces.size()!=w.bedload_gauge_signs.size() || !(w.grain_m>0 && w.skin_fraction>=0 && w.skin_fraction<=1))throw std::invalid_argument("bedload gauge: invalid material or orientation");
+        gauge.resize(m.faces.size());for(size_t i=0;i<w.bedload_gauge_faces.size();++i){const int f=w.bedload_gauge_faces[i],sign=w.bedload_gauge_signs[i];
+            if(f<0 || size_t(f)>=gauge.size() || gauge[f] || (sign!=1 && sign!=-1))throw std::invalid_argument("bedload gauge: invalid or repeated face");gauge[f]=int8_t(sign);}
+    }
     result.full_domain_area_m2=total_area;result.selected_basins.assign(selected.begin(),selected.end());
     for(size_t k=0;k<nc;++k)if(included[k]){result.model_cells.push_back(int(k));result.modeled_area_m2+=m.cells[k].area;}
     if(w.start_day<0 || w.start_day>=int(nd) || (!w.initial_volumes.empty() && w.initial_volumes.size()!=nc))throw std::invalid_argument("local water: invalid restart date or inventory size");
@@ -828,6 +835,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     };
     result.setup_seconds=std::chrono::duration<double>(Clock::now()-setup_start).count();
     for(size_t day=size_t(w.start_day);day<nd && day*w.day_seconds<solve_stop-1e-6;++day){
+        std::array<double,9> gauge_day{};
         double elapsed=day==size_t(w.start_day)?w.start_seconds:0.,day_input=0,day_evap=0,day_seep=0,day_surface_out=0,day_ground_out=0,day_direct_out=0;int mode_rounds=0;
         const double interval_stop=std::min(w.day_seconds,solve_stop-day*w.day_seconds);
         if(result.minimum_sampled_states==0 && day>=size_t(std::max(0,w.evaluation_start_day)))minimum_sample();
@@ -1111,6 +1119,19 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             result.max_junction_balance_error=std::max(result.max_junction_balance_error,junction_error);result.max_spring_head_violation=std::max(result.max_spring_head_violation,head_violation);result.max_storage_scatter_error=std::max(result.max_storage_scatter_error,scatter_error);result.max_surface_jump=std::max(result.max_surface_jump,correction);
             // Observe ONLY accepted transfers. Rejected nonlinear/spring/front
             // attempts never enter this passive physical-surface ledger.
+            if(!gauge.empty() && int(day)>=w.evaluation_start_day){
+                gauge_day[0]+=dt;
+                for(size_t j=0;j<surface_edges;++j){const auto& e=edges[j];if(!gauge[e.face])continue;
+                    const auto& f=m.faces[e.face];const auto& u=m.nodes[f.u];const auto& v=m.nodes[f.v];const double physical=q[j]*e.orientation;
+                    const double directed=physical*gauge[e.face];gauge_day[1]+=dt*directed;
+                    const auto obs=gravel_face_observation(f.length,u.rock+u.soil,v.rock+v.soil,candidate_level[f.a].hi,f.b>=0?candidate_level[f.b].hi:0.,f.b>=0,physical,w.grain_m,manning,w.skin_fraction);
+                    if(obs.free_overfall)gauge_day[4]+=dt*std::abs(physical);
+                    if(!obs.joined || candidate_volume[f.a]<=0 || (f.b>=0 && candidate_volume[f.b]<=0))continue;
+                    const double load=obs.signed_solid_m3s*gauge[e.face];gauge_day[2]+=dt*std::max(0.,load);gauge_day[3]+=dt*std::max(0.,-load);
+                    gauge_day[5]+=dt*std::abs(physical);if(obs.froude>1.)gauge_day[6]+=dt*std::abs(physical);
+                    gauge_day[7]=std::max(gauge_day[7],obs.froude);if(physical!=0)gauge_day[8]=std::max(gauge_day[8],std::abs(load/physical));
+                }
+            }
             if(sediment && int(day)>=w.evaluation_start_day){
                 for(size_t j=0;j<surface_edges;++j){const auto& e=edges[j];const auto& f=m.faces[e.face];
                     sediment->face(e.face,q[j]*e.orientation,candidate_level[f.a].hi,f.b>=0?candidate_level[f.b].hi:0.,dt);}
@@ -1141,6 +1162,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             if(int(day)==w.moment_day && result.moment_day<0 && std::fabs(elapsed-w.moment_seconds)<1e-6)capture_moment(int(day));
             if(day_frame && day>=size_t(std::max(0,w.evaluation_start_day)) && !midday_saved && std::fabs(elapsed-w.day_seconds*.5)<1e-6){std::vector<double>high(nc),low(nc);for(size_t k=0;k<nc;++k){high[k]=level[k].hi;low[k]=level[k].lo;}emit_frame(int(day),high,ids,step,low,elapsed);midday_saved=true;}
         }
+        if(gauge_day[0]>0){result.bedload_gauge_days.push_back(int(day));result.bedload_gauge_totals.push_back(gauge_day);}
         if(w.audit_daily && !audit.cells.empty())audit.daily_cumulative.push_back({audit.final,audit.input,audit.evap,audit.seep,audit.surface_in,audit.surface_out,audit.ground_in,audit.ground_out});
         const double stock=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock(),day_out=day_surface_out+day_ground_out+day_direct_out;
         result.total_storage.push_back(stock);result.exit_m3.push_back(day_out);result.input_m3.push_back(day_input);result.evap_m3.push_back(day_evap);result.seep_m3.push_back(day_seep);result.ground_external_m3.push_back(day_ground_out);result.direct_runoff_outlet_m3.push_back(day_direct_out);

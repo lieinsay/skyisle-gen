@@ -247,6 +247,16 @@ void bind_local_watershed(nb::module_& module) {
             return arr(q);
         })
         .def("coefficient_bound",[](const LocalMesh&m,nb::handle config){Config tmp;const auto&c=cfg_of(config,tmp);return local_coefficient_bound(m,c,c.get("surface.dt_yr"));})
+        .def("gravel_on_faces",[](const LocalMesh&m,nb::handle faces,nb::handle head_a,nb::handle head_b,nb::handle water,double grain,double roughness,double skin){
+            const auto ids=anyvec<int>(faces);const auto a=anyvec<double>(head_a),b=anyvec<double>(head_b),q=anyvec<double>(water);const size_t size=ids.size();
+            if(a.size()!=size || b.size()!=size || q.size()!=size)throw std::invalid_argument("gravel face: inconsistent observation arrays");
+            std::vector<double> values(size*4);{nb::gil_scoped_release release;for(size_t i=0;i<size;++i){
+                if(ids[i]<0 || size_t(ids[i])>=m.faces.size())throw std::invalid_argument("gravel face: unknown interface");
+                const auto& f=m.faces[ids[i]];const auto& u=m.nodes[f.u];const auto& v=m.nodes[f.v];
+                const auto r=gravel_face_observation(f.length,u.rock+u.soil,v.rock+v.soil,a[i],b[i],f.b>=0,q[i],grain,roughness,skin);
+                values[4*i]=r.signed_solid_m3s;values[4*i+1]=r.froude;values[4*i+2]=r.joined;values[4*i+3]=r.free_overfall;}}
+            return to_np(std::move(values),{size,4});
+        })
         .def("evolve",[](LocalMesh&m,nb::handle config,uint64_t seed,nb::object callback){
             Config tmp;const auto&c=cfg_of(config,tmp);LocalSolidLedger l;
             {nb::gil_scoped_release release;l=local_evolve(m,c,seed,[&](int step,double time){if(!callback.is_none()){nb::gil_scoped_acquire acquire;callback(step,time);}});}
@@ -307,6 +317,9 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("resolve_surface"))w.resolve_surface=nb::cast<bool>(weather["resolve_surface"]);
             if(weather.contains("audit_cells"))w.audit_cells=nb::cast<std::vector<int>>(weather["audit_cells"]);
             if(weather.contains("audit_daily"))w.audit_daily=nb::cast<bool>(weather["audit_daily"]);
+            if(weather.contains("bedload_gauge_faces")){
+                w.bedload_gauge_faces=anyvec<int>(weather["bedload_gauge_faces"]);w.bedload_gauge_signs=anyvec<int>(weather["bedload_gauge_signs"]);
+                w.grain_m=num(weather,"grain_m");w.skin_fraction=num(weather,"skin_fraction");}
             if(weather.contains("sediment_cells")){
                 w.sediment_cells=anyvec<int>(weather["sediment_cells"]);w.sediment_feed_faces=anyvec<int>(weather["sediment_feed_faces"]);
                 w.immobile_soil_m=dv(weather,"immobile_soil_m");w.grain_m=num(weather,"grain_m");
@@ -362,6 +375,7 @@ void bind_local_watershed(nb::module_& module) {
             d["total_storage"]=arr(r.total_storage);d["exit_m3"]=arr(r.exit_m3);d["input_m3"]=arr(r.input_m3);d["evap_m3"]=arr(r.evap_m3);d["seep_m3"]=arr(r.seep_m3);d["outlet_faces"]=r.outlet_faces;d["outlet_volumes"]=r.outlet_volumes;
             d["mean_transfer_m3s"]=arr(r.mean_transfer_m3s);d["face_from"]=arr(r.face_from);d["face_to"]=arr(r.face_to);
             d["mean_absolute_transfer_m3s"]=arr(r.mean_absolute_transfer_m3s);
+            if(!r.bedload_gauge_days.empty()){d["bedload_gauge_days"]=arr(r.bedload_gauge_days);d["bedload_gauge_totals"]=r.bedload_gauge_totals;}
             if(!r.sediment_change_m.empty()){
                 d["sediment_change_m"]=arr(r.sediment_change_m);d["sediment_in_m3"]=r.sediment_in_m3;d["sediment_out_m3"]=r.sediment_out_m3;
                 d["sediment_routed_m3"]=r.sediment_routed_m3;d["sediment_residual_m3"]=r.sediment_residual_m3;d["sediment_max_change_m"]=r.sediment_max_change_m;

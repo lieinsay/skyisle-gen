@@ -40,18 +40,13 @@ void AcceptedBedload::face(int index,double q,double ha,double hb,double dt){
     const int a=local[edge.a],b=edge.b<0?-1:local[edge.b],up=forward?a:b,down=forward?b:a;
     if(up<0 && (down<0 || !feed[index]))return;
     if(up<0)ledger.sediment_feed_water_m3+=std::abs(q)*dt;
-    const double head=forward?ha:hb,tail=forward?hb:ha,low=std::min(bed[edge.u],bed[edge.v]),high=std::max(bed[edge.u],bed[edge.v]);
-    if(head<=low)return;
-    // This traction law covers a submerged bed. A jet crossing an exposed
-    // sill needs separate impact and downstream entrainment physics.
-    if(edge.b>=0 && tail<=low){ledger.sediment_free_overfall_water_m3+=std::abs(q)*dt;return;}
-    const double fraction=head<high?(head-low)/(high-low):1.;
-    const double width=edge.length*fraction,area=.5*width*(head-low+std::max(0.,head-high));
-    const double radius=area/(std::hypot(edge.length,high-low)*fraction),velocity=std::abs(q)/area;
+    const double head=forward?ha:hb,tail=forward?hb:ha;
+    const auto sample=gravel_face_observation(edge.length,bed[edge.u],bed[edge.v],ha,hb,edge.b>=0,q,grain,roughness,skin);
+    if(sample.free_overfall)ledger.sediment_free_overfall_water_m3+=std::abs(q)*dt;
+    if(!sample.joined)return;
     ledger.sediment_wet_face_water_m3+=std::abs(q)*dt;
-    if(velocity>std::sqrt(9.81*area/width))ledger.sediment_supercritical_water_m3+=std::abs(q)*dt;
-    const double volume=dt*gravel_bedload_capacity(width,velocity,radius,grain,roughness,skin);
-    if(!std::isfinite(volume))throw std::runtime_error("accepted bedload: nonfinite face capacity");
+    if(sample.froude>1.)ledger.sediment_supercritical_water_m3+=std::abs(q)*dt;
+    const double volume=dt*std::abs(sample.signed_solid_m3s);
     if(volume<=0)return;
     touch(down,tail);touch(up,head);
     if(up<0){const double supply=std::min(volume,dt*std::abs(q)*concentration);arriving[down]+=supply;ledger.sediment_in_m3+=supply;}
