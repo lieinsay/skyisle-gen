@@ -89,6 +89,9 @@ void bind_local_watershed(nb::module_& module) {
             std::vector<double>ground;ground.reserve(m.nodes.size());for(const auto&v:m.nodes)ground.push_back(v.rock+v.soil);LocalRoute route;
             {nb::gil_scoped_release release;route=local_routes(m,ground);}nb::dict d;d["receiver"]=arr(route.receiver);d["order"]=arr(route.order);d["filled"]=arr(route.filled);d["length"]=arr(route.length);d["annual_water_m3"]=arr(route.water);return d;
         })
+        .def("facet_routing",[](const LocalMesh&m){std::vector<double> z;z.reserve(m.nodes.size());for(const auto& n:m.nodes)z.push_back(n.rock+n.soil);
+            LocalRoute r;{nb::gil_scoped_release release;r=local_facet_routes(m,z);}nb::dict d;d["receiver"]=arr(r.receiver);d["secondary"]=arr(r.secondary);
+            d["secondary_fraction"]=arr(r.secondary_fraction);d["order"]=arr(r.order);d["filled"]=arr(r.filled);d["length"]=arr(r.length);d["annual_water_m3"]=arr(r.water);return d;})
         .def("depression_at",[](const LocalMesh&m,int node){LocalDepression result;{nb::gil_scoped_release release;result=local_depression(m,node);}nb::dict d;d["spill_level_m"]=result.spill_level;d["bottom_m"]=result.bottom;d["nodes"]=arr(result.nodes);return d;})
         .def("forming_daily_factors",[](const LocalMesh&m,nb::dict weather,nb::handle config){
             Config tmp;const auto&c=cfg_of(config,tmp);
@@ -121,7 +124,7 @@ void bind_local_watershed(nb::module_& module) {
                     ground.push_back(v.rock+v.soil);lith.push_back(lith_at(v.rock,v.top,v.floor,m.strat));
                     water+=v.runoff_mm*.001*v.area;area+=v.area;
                 }
-                const auto topology=local_routes(m,ground);
+                const auto topology=c.get("local.facet_flow",0)!=0?local_facet_routes(m,ground):local_routes(m,ground);
                 std::unique_ptr<LocalBankSurvey> banks;
                 if(c.get("local.survey_wetted_width",0)!=0)banks=std::make_unique<LocalBankSurvey>(m);
                 route=local_route_passages(m,topology,lith,ground,c,std::max(1e-6,water/area),banks.get());
@@ -166,6 +169,7 @@ void bind_local_watershed(nb::module_& module) {
                 d["final_sediment_receiver"]=arr(l.final_sediment_receiver);d["final_bed_solid_in_m3yr"]=arr(l.final_bed_solid_in_m3yr);
                 d["final_bed_solid_out_m3yr"]=arr(l.final_bed_solid_out_m3yr);
             }
+            if(!l.final_sediment_secondary.empty()){d["final_sediment_secondary"]=arr(l.final_sediment_secondary);d["final_sediment_secondary_fraction"]=arr(l.final_sediment_secondary_fraction);}
 #undef LEDGER_FIELD
             return d;
         },nb::arg("config"),nb::arg("seed"),nb::arg("callback").none()=nb::none())

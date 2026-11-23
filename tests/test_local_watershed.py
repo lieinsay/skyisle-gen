@@ -449,6 +449,20 @@ def test_lake_supply_removes_shore_runoff_and_intercepts_each_external_parcel_on
     assert trial['max_day_residual_m3']<1e-7
 
 
+def test_facet_routing_recovers_an_oblique_plane_and_closes_water_and_sediment():
+    raw=fixture(2,levels=np.full((6,6),2,np.uint8)).state();n=raw['nodes'];n[:,2]=300.-.02*n[:,0]-.008*n[:,1];n[:,3]=.5
+    n[:,4]=n[:,2]+np.where((n[:,0]>=300.)&(n[:,0]<=450.),5.,15.);raw['strat'].update(t_sed=1000.,bed_lime=10.,bed_marl=10.)
+    mesh=_core.local_mesh_restore(raw);r=mesh.facet_routing();k=np.flatnonzero((n[:,0]>200.)&(n[:,0]<500.)&(n[:,1]>200.)&(n[:,1]<500.));j=r['receiver'][k];l=r['secondary'][k];w=r['secondary_fraction'][k]
+    assert np.all(l>=0) and np.all((w>0)&(w<=.5));vec=(1.-w[:,None])*(n[j,:2]-n[k,:2])+w[:,None]*(n[l,:2]-n[k,:2]);np.testing.assert_allclose(vec[:,1]/vec[:,0],.4,atol=1e-11)
+    assert r['annual_water_m3'][r['receiver']<0].sum()==pytest.approx(np.dot(n[:,6],n[:,7])*.001)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
+    flat=flat_config(c);flat['num'].update({'surface.karst':1.,'surface.window_yr':300.,'surface.dt_yr':50.,'local.facet_flow':1.,
+        'hydro.stream_min_km2':.001,'local.passage_side_m':1.21,'local.passage_manning_n':.035,'local.seconds_per_year':336*86400.,'local.record_final_bedload':1.})
+    flat['vec'].update({'local.forming_flow_factors':[.01,1.99],'local.forming_flow_weights':[.5,.5]});cfg=_core.make_config(flat)
+    hydro=mesh.passage_routing(cfg);assert hydro['input_m3yr']==pytest.approx(hydro['exit_m3yr'],rel=1e-12)
+    led=mesh.evolve(cfg,42);assert abs(led['residual'])<1e-5 and led['years']==300.;assert len(led['final_sediment_secondary_fraction'])==len(n)
+
+
 def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_map():
     solid = fixture(2)
     state = solid.state()

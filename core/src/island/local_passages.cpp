@@ -94,13 +94,14 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
     std::vector<int> endpoint(n,-1),inlet(n,-1);
     std::vector<uint8_t> allogenic(n);
     for(size_t k=0;k<n;++k){area[k]=m.nodes[k].area;rain[k]=area[k]*m.nodes[k].runoff_mm/1000;}
-    for(auto it=r.order.rbegin();it!=r.order.rend();++it)if(r.receiver[*it]>=0)area[r.receiver[*it]]+=area[*it];
+    for(auto it=r.order.rbegin();it!=r.order.rend();++it)r.deliver(*it,area[*it],area);
+    auto primary_length=[&](int k){const int j=r.receiver[k];return r.part(k)>0?std::hypot(m.nodes[j].x-m.nodes[k].x,m.nodes[j].z-m.nodes[k].z):r.length[k];};
     for(int k:r.order){
         if(lith[k]!=LI_LIME)continue;
         const int j=r.receiver[k];
         if(j<0){endpoint[k]=k;continue;}
         endpoint[k]=lith[j]==LI_LIME?endpoint[j]:j;
-        length_to_exit[k]=std::hypot(r.length[k],z[k]-z[j])+(lith[j]==LI_LIME?length_to_exit[j]:0.);
+        length_to_exit[k]=std::hypot(primary_length(k),z[k]-z[j])+(lith[j]==LI_LIME?length_to_exit[j]:0.);
     }
     const double flux=c.get("local.covered_flux_m_s",0.);
     if(!(flux>=0) || !std::isfinite(flux))throw std::invalid_argument("forming flow: invalid bed infiltration rate");
@@ -127,8 +128,7 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
         }
     };
     for(int k:r.order){
-        const int j=r.receiver[k];
-        if(j>=0 && lith[k]!=LI_LIME && lith[j]==LI_LIME && area[k]>=min_area)offer(j,r.water[k],true);
+        if(lith[k]!=LI_LIME)r.receivers(k,[&](int j,double fraction){if(lith[j]==LI_LIME && area[k]*fraction>=min_area)offer(j,r.water[k]*fraction,true);});
         if(lith[k]==LI_LIME && r.filled[k]-z[k]>tolerance){
             bool floor=true;
             for(int p=m.offsets[k];p<m.offsets[k+1];++p)if(z[m.adjacent[p]]<z[k]){floor=false;break;}
@@ -169,7 +169,7 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
                 const int j=r.receiver[k];if(j<0)throw std::logic_error("covered channel left before its return");
                 if(o.cover_owner[k]!=int(p))continue;
                 carrier[k]=int(p);
-                const double dx=r.length[k],offset=m.source_res;
+                const double dx=primary_length(k),offset=m.source_res;
                 area_ceiling[k]=group_area[p]*dx/length_to_exit[p];
                 const double nx=-(m.nodes[j].z-m.nodes[k].z)/dx,nz=(m.nodes[j].x-m.nodes[k].x)/dx;
                 const double left=banks->elevation(m.nodes[k].x+offset*nx,m.nodes[k].z+offset*nz,z)-z[k];
@@ -198,13 +198,13 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
                 double capacity=o.capacity_m3s[k];
                 if(covered>=0 && !carrier.empty()){
                     const double wet=width_coefficient[k]>0?
-                        width_coefficient[k]*std::pow(available/year,3./8)*r.length[k]:area_ceiling[k];
+                        width_coefficient[k]*std::pow(available/year,3./8)*primary_length(k):area_ceiling[k];
                     capacity=flux*std::min(wet,area_ceiling[k]);
                 }
                 const double lost=std::min(available,capacity*year);
                 q[target]+=lost;o.captured_m3yr[k]+=weights[b]*lost;available-=lost;
             }
-            if(j>=0)q[j]+=available;else export_q+=available;
+            if(j>=0)r.deliver(k,available,q);else export_q+=available;
             o.surface_m3yr[k]+=weights[b]*available;
             o.area_power[k]+=weights[b]*std::pow(available/rbar,exponent);
         }
@@ -231,16 +231,17 @@ LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const Local
         const auto&v=m.nodes[k];z[k]=v.rock+v.soil;area[k]=v.area;lith[k]=lith_at(v.rock,v.top,v.floor,m.strat);
         water+=v.runoff_mm*.001*v.area;land+=v.area;
     }
-    const auto r=local_routes(m,z);
+    const auto r=c.get("local.facet_flow",0)!=0?local_facet_routes(m,z):local_routes(m,z);
     const auto passages=local_route_passages(m,r,lith,z,c,std::max(1e-6,water/land));
     for(size_t k=0;k<n;++k){
         if(passages.destination[k]>=0){special[k]=1;special[passages.destination[k]]=1;}
         if(r.receiver[k]<0)special[k]=1;
+        if(r.part(int(k))>0)special[k]=1;
         pond[k]=std::max(0.,r.filled[k]-z[k])*area[k];
     }
     for(int g:gauges){if(g<0 || size_t(g)>=n)throw std::invalid_argument("supply screen: gauge outside terrain");special[g]=1;}
     for(auto it=r.order.rbegin();it!=r.order.rend();++it){
-        const int k=*it,j=r.receiver[k];if(j>=0){area[j]+=area[k];pond[j]+=pond[k];}
+        const int k=*it;r.deliver(k,area[k],area);r.deliver(k,pond[k],pond);
     }
     std::vector<int> index(n,-1),controls,bins;
     for(int k:r.order){
@@ -282,7 +283,7 @@ LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const Local
                 routed[index[passages.destination[k]]]+=stock[p]+uptake-next;stock[p]=next;
             }
             surface[p]=available/dt;
-            if(r.receiver[k]>=0)routed[index[r.receiver[k]]]+=available;else exits+=available;
+            if(r.receiver[k]>=0)r.receivers(k,[&](int to,double fraction){routed[index[to]]+=available*fraction;});else exits+=available;
         }
         for(size_t g=0;g<gauges.size();++g)out.flow_m3s[g][day]=surface[index[gauges[g]]];
         const double end=std::accumulate(stock.begin(),stock.end(),0.);

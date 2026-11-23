@@ -46,8 +46,25 @@ struct LocalTerrainProjection {
     double max_quad_rock_error_m3=0,max_quad_soil_error_m3=0;
 };
 LocalTerrainProjection local_project_terrain(const LocalMesh& parent,LocalMesh& target);
-struct LocalRoute {std::vector<int> receiver,order;std::vector<double> filled,length,water;};
+struct LocalRoute {
+    std::vector<int> receiver,order,secondary;
+    std::vector<double> filled,length,water,secondary_fraction;
+    double part(int k) const { return secondary_fraction.empty() ? 0. : secondary_fraction[k]; }
+    template<class F> void receivers(int k, F&& action) const {
+        if (receiver[k] < 0) return;
+        const double fraction = part(k);
+        action(receiver[k], 1. - fraction);
+        if (fraction > 0) action(secondary[k], fraction);
+    }
+    void deliver(int k, double quantity, std::vector<double>& result) const {
+        if (receiver[k] < 0) return;
+        const double second = quantity * part(k);
+        result[receiver[k]] += quantity - second;
+        if (second != 0) result[secondary[k]] += second;
+    }
+};
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
+LocalRoute local_facet_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
 // Read-only exact minimax escape height on the PL terrain graph. No artificial
 // drainage gradient is added; a flat or directly draining point has no basin.
@@ -80,6 +97,8 @@ struct LocalSolidLedger {
     double max_slide_mass_error_m3=0,max_slide_travel_m=0;
     int deposited_slides=0,exported_slides=0;
     std::vector<int> final_sediment_receiver;
+    std::vector<int> final_sediment_secondary;
+    std::vector<double> final_sediment_secondary_fraction;
     std::vector<double> final_bed_solid_in_m3yr,final_bed_solid_out_m3yr;
     int steps=0,retries=0,bank_events=0;
 };

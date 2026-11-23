@@ -222,8 +222,13 @@ std::vector<WaterBedFace> local_faces(const LocalMesh&m,const std::vector<double
 double local_coefficient_bound(const LocalMesh&m,const Config&c,double dt) {
     const double solid=1-c.get("surface.porosity"),exponent=c.get("surface.spl_m"),kref=c.get("surface.k_ref"),sref=c.get("surface.tensile_ref_mpa"),deposit=c.get("surface.deposit_g");
     const auto strength=c.list("surface.tensile_mpa"),fines=c.list("surface.fines");double bound=1;
+    std::vector<double> facet_altitude;
+    if(c.get("local.facet_flow",0)!=0){facet_altitude.assign(m.nodes.size(),INFINITY);
+        for(const auto& t:m.triangles){const int id[]={t.a,t.b,t.c};for(int j=0;j<3;++j){const auto& a=m.nodes[id[(j+1)%3]];const auto& b=m.nodes[id[(j+2)%3]];
+            facet_altitude[id[j]]=std::min(facet_altitude[id[j]],2*t.area/std::hypot(a.x-b.x,a.z-b.z));}}}
     for(size_t k=0;k<m.nodes.size();++k)if(!m.nodes[k].boundary) {
         double length=1e100;for(int p=m.offsets[k];p<m.offsets[k+1];++p)length=std::min(length,m.edges[m.edge_index[p]].length);
+        if(!facet_altitude.empty())length=std::min(length,facet_altitude[k]);
         for(int li=1;li<LI_PUMICE;++li) {
             const double excess=std::max(0.0,(1-fines[li-1])/solid-1),K=kref*std::pow(sref/strength[li-1],2);
             bound=std::min(bound,1-dt*K*std::pow(m.nodes[k].area*deposit,exponent)/length*std::pow(excess,exponent+1));
@@ -304,7 +309,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     while(time<end-1e-8) {
         dt=std::min(dt,end-time);
         for(size_t k=0;k<n;++k){const auto&v=m.nodes[k];z[k]=v.rock+v.soil;R[k]=v.rock;S[k]=v.soil;lith[k]=lith_at(v.rock,v.top,v.floor,m.strat);}
-        const auto route=local_routes(m,z);
+        const auto route=c.get("local.facet_flow",0)!=0?local_facet_routes(m,z):local_routes(m,z);
         for(int k:route.order){const int r=route.receiver[k];spring[k]=lith[k]==LI_LIME?(r<0?-1:(lith[r]==LI_LIME?spring[r]:r)):-1;}
         std::fill(Q.begin(),Q.end(),0);
         LocalPassageRouting passages;
@@ -322,16 +327,17 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             for(size_t k=0;k<n;++k){losing[k]=karst && lith[k]==LI_LIME;destination[k]=losing[k]?spring[k]:route.receiver[k];}
             for(auto it=route.order.rbegin();it!=route.order.rend();++it) {
                 const int k=*it;Q[k]+=m.nodes[k].runoff_mm*m.nodes[k].area/1000;
-                if(destination[k]>=0)Q[destination[k]]+=Q[k];if(losing[k])Q[k]=0;
+                if(losing[k]){if(destination[k]>=0)Q[destination[k]]+=Q[k];Q[k]=0;}else route.deliver(k,Q[k],Q);
             }
         }
         for(size_t k=0;k<n;++k)wet[k]=route.filled[k]-z[k]>c.get("surface.lake_tol_m");
         const double karst_pass=c.get("surface.karst_bed_pass",.5);
         if(!(karst_pass>=0 && karst_pass<=1))throw std::invalid_argument("local evolution: invalid karst bed-load pass fraction");
         std::vector<int>donor_offsets(n+1);
-        for(size_t k=0;k<n;++k)if(destination[k]>=0 && losing[destination[k]])++donor_offsets[destination[k]+1];
-        std::partial_sum(donor_offsets.begin(),donor_offsets.end(),donor_offsets.begin());std::vector<int>donors(donor_offsets.back());auto cursor=donor_offsets;
-        for(size_t k=0;k<n;++k)if(destination[k]>=0 && losing[destination[k]])donors[cursor[destination[k]]++]=int(k);
+        auto solid_receivers=[&](int k,auto&& action){if(losing[k]){if(destination[k]>=0)action(destination[k],1.);}else route.receivers(k,action);};
+        for(size_t k=0;k<n;++k)solid_receivers(int(k),[&](int to,double){if(losing[to])++donor_offsets[to+1];});
+        std::partial_sum(donor_offsets.begin(),donor_offsets.end(),donor_offsets.begin());std::vector<int>donors(donor_offsets.back());std::vector<double>donor_fraction(donors.size());auto cursor=donor_offsets;
+        for(size_t k=0;k<n;++k)solid_receivers(int(k),[&](int to,double w){if(losing[to]){const int p=cursor[to]++;donors[p]=int(k);donor_fraction[p]=w;}});
         struct Coefficient {double ar=0,as=0,cc=0,G=0,implicit=1,rock_limit=0;};std::vector<Coefficient>coefficients(n);
         for(size_t k=0;k<n;++k)if(!m.nodes[k].boundary && !wet[k] && !losing[k]){
             auto&a=coefficients[k];const double q=std::max(Q[k],1e-12),qe=(finite?passages.area_power[k]:std::pow(q/rbar,exponent))/route.length[k],cover=std::exp(-S[k]/hstar);
@@ -371,12 +377,16 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             if(soil*volume_per_m>available){soil=available/volume_per_m;while(soil>0 && soil*volume_per_m>available)soil=std::nextafter(soil,0.0);}
             return std::array<double,3>{rock,soil,std::max(0.0,(available-soil*volume_per_m)/dt)};
         };
+        auto downstream_level=[&](int k,int override_id,double override_z){
+            auto level=[&](int id){return id==override_id?override_z:(wet[id]?route.filled[id]:rn[id]+sn[id]);};
+            const int j=route.receiver[k];if(j<0)return z[k];const double w=route.part(k);return w>0?(1.-w)*level(j)+w*level(route.secondary[k]):level(j);
+        };
         rn=R;sn=S;std::fill(previous.begin(),previous.end(),0);double error=1e100;
         for(int iteration=0;iteration<max_iterations;++iteration) {
             for(int k:route.order) {
-                const auto&v=m.nodes[k];const int r=route.receiver[k];
+                const auto&v=m.nodes[k];
                 if(v.boundary || wet[k]) {rn[k]=R[k];sn[k]=S[k];continue;}
-                const double downstream=r>=0?(wet[r]?route.filled[r]:rn[r]+sn[r]):z[k];
+                const double downstream=downstream_level(k,-1,0.);
                 if(losing[k]) {
                     rn[k]=R[k];sn[k]=S[k];
                     // Preserve the source rule: deposition and each sender's
@@ -384,8 +394,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
                     // lagged incoming load or the sender's pre-step height.
                     auto feasible=[&](double rise){double incoming=0,ceiling=INFINITY;const double level=R[k]+S[k]+rise;
                         for(int p=donor_offsets[k];p<donor_offsets[k+1];++p){const int d=donors[p];
-                            if(wet[d]){const double room=std::max(0.0,route.filled[d]-R[d]-S[d])*m.nodes[d].area*solid;incoming+=std::max(0.0,previous[d]-room/dt);ceiling=std::min(ceiling,route.filled[d]);}
-                            else{const auto next=ordinary_cell(d,level,previous[d]);incoming+=next[2];ceiling=std::min(ceiling,next[0]+next[1]);}
+                            if(wet[d]){const double room=std::max(0.0,route.filled[d]-R[d]-S[d])*m.nodes[d].area*solid;incoming+=donor_fraction[p]*std::max(0.0,previous[d]-room/dt);ceiling=std::min(ceiling,route.filled[d]);}
+                            else{const double tail=route.part(d)>0?downstream_level(d,k,level):level;const auto next=ordinary_cell(d,tail,previous[d]);incoming+=donor_fraction[p]*next[2];ceiling=std::min(ceiling,next[0]+next[1]);}
                         }
                         return rise<=(1-karst_pass)*incoming*dt/(v.area*solid) && level<=ceiling;
                     };
@@ -417,7 +427,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
                     if(sn[k]*volume_per_m>available){sn[k]=available/volume_per_m;while(sn[k]>0 && sn[k]*volume_per_m>available)sn[k]=std::nextafter(sn[k],0.0);}
                     out[k]=std::max(0.0,(available-sn[k]*volume_per_m)/dt);
                 }
-                if(destination[k]>=0)qin[destination[k]]+=out[k];
+                if(losing[k]){if(destination[k]>=0)qin[destination[k]]+=out[k];}else route.deliver(k,out[k],qin);
             }
             error=0;for(size_t k=0;k<n;++k){error=std::max(error,std::fabs(rn[k]+sn[k]-old_z[k]));old_z[k]=rn[k]+sn[k];}
             previous.swap(qin);
@@ -431,11 +441,22 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         // A closed volume ledger does not certify the frozen surface route.
         // Record dry, initially downhill links that the fluvial intermediate
         // solution reverses before the later loose-material relaxation.
-        for(size_t k=0;k<n;++k){const int r=route.receiver[k];if(r<0 || destination[k]!=r || wet[k] || wet[r] || Q[k]<=0 || out[k]<=0)continue;
-            const double before=z[k]-z[r],after=(rn[k]+sn[k])-(rn[r]+sn[r]);
-            if(before<=tolerance || after>=-tolerance)continue;
-            ++led.fluvial_intermediate_reversal_observations;
-            if(-after>led.max_fluvial_intermediate_reversal_m){led.max_fluvial_intermediate_reversal_m=-after;led.fluvial_reversal_before_drop_m=before;led.fluvial_reversal_x_m=m.nodes[k].x;led.fluvial_reversal_z_m=m.nodes[k].z;led.fluvial_reversal_receiver_soil_m=sn[r];led.fluvial_reversal_time_yr=time;led.fluvial_reversal_step_yr=dt;}
+        for (size_t k = 0; k < n; ++k) {
+            if (wet[k] || Q[k] <= 0 || out[k] <= 0 || destination[k] != route.receiver[k]) continue;
+            route.receivers(int(k), [&](int to, double) {
+                if (wet[to]) return;
+                const double before = z[k] - z[to], after = (rn[k] + sn[k]) - (rn[to] + sn[to]);
+                if (before <= tolerance || after >= -tolerance) return;
+                ++led.fluvial_intermediate_reversal_observations;
+                if (-after <= led.max_fluvial_intermediate_reversal_m) return;
+                led.max_fluvial_intermediate_reversal_m = -after;
+                led.fluvial_reversal_before_drop_m = before;
+                led.fluvial_reversal_x_m = m.nodes[k].x;
+                led.fluvial_reversal_z_m = m.nodes[k].z;
+                led.fluvial_reversal_receiver_soil_m = sn[to];
+                led.fluvial_reversal_time_yr = time;
+                led.fluvial_reversal_step_yr = dt;
+            });
         }
         led.max_iteration_error=std::max(led.max_iteration_error,error);++led.steps;
         const LocalSolidLedger step_before=led;
@@ -515,6 +536,10 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         if(c.get("local.record_final_bedload",0)!=0 && time+dt>=end-1e-8){
             led.final_sediment_receiver=destination;
+            if(!route.secondary.empty()){
+                led.final_sediment_secondary=route.secondary;led.final_sediment_secondary_fraction=route.secondary_fraction;
+                for(size_t k=0;k<n;++k)if(losing[k]){led.final_sediment_secondary[k]=-1;led.final_sediment_secondary_fraction[k]=0.;}
+            }
             led.final_bed_solid_in_m3yr=previous;led.final_bed_solid_out_m3yr=out;
         }
         time+=dt;led.years=time;dt=std::min(nominal,dt*2);
