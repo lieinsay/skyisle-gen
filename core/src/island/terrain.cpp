@@ -696,7 +696,8 @@ Sculpt sculpt_island(Rng& rng, const Shape& s, double age, double area_km2, doub
         out.loose0=GridD(n,n,0.0);
         if(c.get("watershed.extension_prior",1.0)!=0)
             out.lf.push_back(distributed_extension(out,s,env->rng,Reff*1000,R2,
-                                                   c.get("surface.slide_friction_deg")));
+                                                   c.get("surface.slide_friction_deg"),
+                                                   c.get("watershed.linked_extension",0.0)!=0));
     }
     if (has_fold) out.lf.push_back(std::move(fold_rec));
     if (tilt_dh > 0.0) {

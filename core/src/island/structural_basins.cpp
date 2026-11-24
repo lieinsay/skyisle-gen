@@ -11,7 +11,7 @@ double dome_extension(double radius,double relief) {
     return radius*(std::sqrt(1+a*a)+std::asinh(a)/a-2);
 }
 LandformRec distributed_extension(Sculpt& out,const Shape& shape,Rng& rng,
-    double radius,double relief,double phi) {
+    double radius,double relief,double phi,bool linked) {
     if(!out.strat.on || !(phi>0 && phi<60) || out.top.size()!=out.h.size()
        || out.skel.size()!=out.h.size() || shape.mask.size()!=out.h.size())
         throw std::invalid_argument("structure: needs source cover and layers");
@@ -29,6 +29,21 @@ LandformRec distributed_extension(Sculpt& out,const Shape& shape,Rng& rng,
     const double phase=rng.uniform(0,spacing);
     std::vector<double> centers(count);
     for(double& v:centers) v=rng.uniform(-radius*.5,radius*.5);
+    // Preserve the along-strike integral of the source heave when fault segments link.
+    // For an elliptical slip profile the factor pi/4 cancels on both sides.
+    // 0.02 is a measured modal maximum-slip/length ratio for kilometre-scale normal
+    // faults (Lathrop et al. 2022), used as an end member, not a measured island fault.
+    constexpr double slip_to_length=.02;
+    const double source_length=std::min(2*radius,trace_length);
+    const double heave_length=extension*source_length;
+    const double linked_length=std::min(2*radius,std::max(source_length,
+        std::sqrt(heave_length/(2*slip_to_length*std::cos(dip)))));
+    const double slip=std::min(slip_to_length*linked_length,
+        heave_length/(2*linked_length*std::cos(dip)));
+    double strike_center=0;
+    for(double value:centers) strike_center+=value/count;
+    const double across_center=-radius-phase+.5*count*spacing;
+    const double sample_width=shape.xs.size()>1 ? std::fabs(shape.xs[1]-shape.xs[0])*1000 : spacing;
     std::vector<double> displacement(out.h.size(),0);
     double sum=0;size_t cells=0;
     for(size_t k=0;k<out.h.size();++k) if(shape.mask.v[k]) {
@@ -37,7 +52,15 @@ LandformRec distributed_extension(Sculpt& out,const Shape& shape,Rng& rng,
         const double x=co*xx+si*yy,y=-si*xx+co*yy;
         const double position=(x+radius+phase)/spacing;
         const int b=int(std::floor(position));
-        if(b>=0 && b<count) {
+        if(linked) {
+            // Conjugate planes meet at the mapped base of the mechanical cover.
+            // Translate the existing hanging-wall relief and the two geological
+            // contacts together. The interior keeps its original hills and valleys.
+            const double along=2*(y-strike_center)/linked_length;
+            const double edge=std::clamp(.5+(.5*spacing-std::fabs(x-across_center))/sample_width,0.,1.);
+            if(std::fabs(along)<1)
+                displacement[k]=-slip*std::sin(dip)*edge*std::sqrt(1-along*along);
+        } else if(b>=0 && b<count) {
             const double along=2*(y-centers[b])/trace_length;
             const double radial=(xx*xx+yy*yy)/(radius*radius);
             if(std::fabs(along)<1 && radial<1)
@@ -52,7 +75,7 @@ LandformRec distributed_extension(Sculpt& out,const Shape& shape,Rng& rng,
         out.h.v[k]+=dz;out.top.v[k]+=dz;out.skel.v[k]+=dz;
         residual+=dz;maximum=std::max(maximum,dz);minimum=std::min(minimum,dz);
     }
-    LandformRec rec;rec.kind="distributed_extension_prior";
+    LandformRec rec;rec.kind=linked ? "linked_extension_prior" : "distributed_extension_prior";
     rec.r=shape.mask.H*.5;rec.c=shape.mask.W*.5;
     rec.attr.set("source","kinematic_initial_condition_not_measured_fault_history");
     rec.attr.set("extension_m",extension);rec.attr.set("mechanical_cover_m",thickness);
@@ -60,6 +83,16 @@ LandformRec distributed_extension(Sculpt& out,const Shape& shape,Rng& rng,
     rec.attr.set("trace_length_m",trace_length);rec.attr.set("throw_budget_per_pair_m",throw_m);
     rec.attr.set("blocks",count);rec.attr.set("max_up_m",maximum);rec.attr.set("max_down_m",-minimum);
     rec.attr.set("mean_displacement_residual_m",cells ? residual/cells : 0);
+    if(linked) {
+        rec.attr.set("linked_length_m",linked_length);
+        rec.attr.set("linked_max_slip_m",slip);
+        rec.attr.set("linked_max_throw_m",slip*std::sin(dip));
+        rec.attr.set("strain_axis_rad",angle);
+        rec.attr.set("center_across_m",across_center);
+        rec.attr.set("center_along_m",strike_center);
+        rec.attr.set("available_heave_integral_m2",heave_length*PI/4);
+        rec.attr.set("allocated_heave_integral_m2",2*slip*std::cos(dip)*linked_length*PI/4);
+    }
     return rec;
 }
 }

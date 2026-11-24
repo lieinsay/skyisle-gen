@@ -945,6 +945,23 @@ int main() try {
             CHECK(std::fabs(terrain.h.v[k]-terrain.skel.v[k]-200)<1e-10);
         }
         CHECK(std::fabs(mean)<1e-8);
+        auto linked=terrain;
+        auto no_relief=terrain;
+        Rng linked_rng=entity_rng(42,21,"structure-test");
+        Rng other_rng=linked_rng;
+        auto record=island::distributed_extension(linked,shape,linked_rng,6000,2000,38,true);
+        island::distributed_extension(no_relief,shape,other_rng,6000,0,38,true);
+        CHECK(record.kind=="linked_extension_prior");
+        double signed_change=0,largest_change=0;
+        for(size_t k=0;k<linked.h.size();++k) {
+            const double difference=linked.h.v[k]-terrain.h.v[k];
+            signed_change+=difference;
+            largest_change=std::max(largest_change,std::fabs(difference));
+            CHECK(std::fabs(linked.top.v[k]-linked.h.v[k]-100)<1e-10);
+            CHECK(std::fabs(linked.h.v[k]-linked.skel.v[k]-200)<1e-10);
+            CHECK(no_relief.h.v[k]==terrain.h.v[k]);
+        }
+        CHECK(std::fabs(signed_change)<1e-8 && largest_change>0);
     }
     {
         island::Group g;g.H=1;g.W=4;g.res_km=.01;g.year_s=336*86400;
