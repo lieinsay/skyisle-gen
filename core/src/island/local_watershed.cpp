@@ -19,12 +19,19 @@ namespace {
 int64_t grid_key(int r,int c) {return int64_t((uint64_t(uint32_t(r))<<32)|uint32_t(c));}
 double cross(double ax,double az,double bx,double bz){return ax*bz-az*bx;}
 }
-LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement,const std::vector<uint8_t>&quad_levels) {
+LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement,const std::vector<uint8_t>&quad_levels,const GridD* common_column_shift) {
     if(refinement<1 || refinement>64 || g.H!=pilot.H || g.W!=pilot.W || g.strat_top.size()!=g.height.size()
        || g.skel_top.size()!=g.height.size() || g.runoff.size()!=g.height.size())
         throw std::invalid_argument("local mesh: incomplete initial source or invalid refinement");
     LocalMesh m;m.island=island;m.refinement=refinement;m.source_res=g.res_km*1000;
     if(island<0 || island>=int(g.islands.size()))throw std::invalid_argument("local mesh: island absent");
+    if(common_column_shift) {
+        if(common_column_shift->H!=g.H || common_column_shift->W!=g.W)
+            throw std::invalid_argument("local mesh: shift must cover the original grid");
+        for(size_t k=0;k<g.island_id.size();++k)
+            if(g.island_id.v[k]==island && !std::isfinite(common_column_shift->v[k]))
+                throw std::invalid_argument("local mesh: nonfinite shift on island");
+    }
     m.strat=g.islands[island].strat;
     const int H=g.H,W=g.W,unit=2*refinement;
     std::vector<uint8_t> valid(size_t(H-1)*(W-1)),fine(valid.size());
@@ -56,6 +63,12 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
         auto sample=[&](const GridD&field,double fallback) {return field.size() ? sample_source_grid(field,g.island_id,r,c,island,true,false):fallback;};
         const double ground=sample(g.height,0);n.soil=sample(g.loose0,0);n.rock=ground-n.soil;
         n.top=sample(g.strat_top,0);n.floor=sample(g.skel_top,-1e6);
+        if(common_column_shift) {
+            // Raster fields can choose different triangulation diagonals. Interpolate
+            // the structural displacement once so it cannot create or thin rock.
+            const double dz=sample(*common_column_shift,0);
+            n.rock+=dz;n.top+=dz;n.floor+=dz;
+        }
         if(!std::isfinite(n.rock+n.soil+n.top+n.floor) || n.soil<0 || n.rock<n.floor-1e-6)
             throw std::invalid_argument("local mesh: invalid initial rock/soil/layer geometry");
         n.runoff_mm=sample(g.runoff,0);n.rain_mm=sample(g.rain,0);n.pet_mm=sample(g.pet,0);n.bfi=sample(g.bfi,0);
@@ -303,6 +316,28 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
     const double end=c.get("surface.window_yr"),tolerance=c.get("surface.gs_tol_m");double nominal=c.get("surface.dt_yr");
     const int max_iterations=std::max(8,c.geti("surface.gs_iters"));
     if(!(end>0 && nominal>0 && tolerance>0))throw std::invalid_argument("local evolution: invalid temporal controls");
+    const auto* shift=c.has_list("local.fold_displacement_m") ? &c.list("local.fold_displacement_m") : nullptr;
+    const double growth=c.get("local.fold_growth_years",end);
+    double signed_shift=0;
+    if(shift) {
+        if(shift->size()!=n || !(growth>0 && growth<end) || !std::isfinite(growth))
+            throw std::invalid_argument("fold growth needs a displacement per vertex and a final period of erosion");
+        double gross=0;
+        for(size_t k=0;k<n;++k) {
+            const double volume=(*shift)[k]*m.nodes[k].area;
+            if(!std::isfinite(volume))throw std::invalid_argument("nonfinite structural displacement");
+            signed_shift+=volume;gross+=std::fabs(volume);
+        }
+        if(std::fabs(signed_shift)>1e-6+1e-9*gross)
+            throw std::invalid_argument("regional fold must preserve mean elevation on the physical mesh");
+        // Input contacts are the independently generated, fully folded reference.
+        // Restore its earlier shape first; the same finite displacement is applied
+        // below while erosion and drainage routing proceed in the usual loop.
+        for(size_t k=0;k<n;++k) {
+            auto& v=m.nodes[k];const double dz=(*shift)[k];
+            v.rock-=dz;v.top-=dz;v.floor-=dz;
+        }
+    }
     const double bound=local_coefficient_bound(m,c,nominal);
     if(bound<=0)nominal*=.5/(1-bound);
     LocalSolidLedger led;double area=0,runoff=0;
@@ -588,6 +623,18 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
                 for(size_t k=0;k<n;++k)if(losing[k]){led.final_sediment_secondary[k]=-1;led.final_sediment_secondary_fraction[k]=0.;}
             }
             led.final_bed_solid_in_m3yr=previous;led.final_bed_solid_out_m3yr=out;
+        }
+        if(shift && led.structural_fraction<1.) {
+            // An accepted geomorphic interval moves the whole existing column.
+            // Rejected trials do not spend displacement; the following interval
+            // reroutes water and sediment on the changed surface.
+            const double next=std::min(1.,(time+dt)/growth);
+            const double part=next-led.structural_fraction;
+            for(size_t k=0;k<n;++k) {
+                const double dz=part*(*shift)[k];auto& v=m.nodes[k];
+                v.rock+=dz;v.top+=dz;v.floor+=dz;
+            }
+            led.structural_fraction=next;led.structural_shift_integral_m3=next*signed_shift;
         }
         time+=dt;led.years=time;dt=std::min(nominal,dt*2);
         if(progress && (led.steps%10==0 || time>=end-1e-8))progress(led.steps,time);

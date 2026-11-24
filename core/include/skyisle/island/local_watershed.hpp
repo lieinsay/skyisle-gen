@@ -36,7 +36,7 @@ struct LocalMesh {
 // Numerical selection uses pilot footprints or explicit per-source-quad
 // subdivision levels. Heights and stocks always start from the pre-window PL.
 LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement,
-    const std::vector<uint8_t>& quad_levels={});
+    const std::vector<uint8_t>& quad_levels={},const GridD* common_column_shift=nullptr);
 LocalMesh local_hydraulic_mesh(const LocalMesh& terrain,const std::vector<int>& portal_nodes={});
 LocalMesh local_coarsen_water(const LocalMesh& hydraulic,double span_m,const std::vector<int>& preserved_quads,
                              const std::vector<int>& portal_nodes);
@@ -77,6 +77,7 @@ struct LocalSolidLedger {
     double lateral_rock_m3=0,lateral_loose_m3=0,lateral_fines_m3=0;
     int64_t lateral_contacts=0;
     double years=0,rock0=0,rock1=0,soil0=0,soil1=0;
+    double structural_shift_integral_m3=0,structural_fraction=0;
     double fluvial=0,weather=0,failed=0,bed_out=0,fines_out=0,dissolved=0,residual=0;
     double geometry_rock_error=0,geometry_soil_error=0,max_iteration_error=0;
     double max_local_fluvial_residual_m3=0,max_step_solid_residual_m3=0;

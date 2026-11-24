@@ -6,7 +6,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from skyisle_gen import _core
 from skyisle_gen.island.engine import flat_config
 
-def fixture(refinement,height=None,levels=None):
+def fixture(refinement,height=None,levels=None,column_shift=None):
     shape=(7,7);r,c=np.indices(shape);h=100.+3*c-2*r if height is None else np.asarray(height)
     initial=dict(height=h,island_id=np.zeros(shape,dtype=np.int16),strat_top=np.full(shape,200.),
         skel_top=np.zeros(shape),loose0_m=np.full(shape,.4),runoff_mm=np.full(shape,400.),
@@ -14,12 +14,54 @@ def fixture(refinement,height=None,levels=None):
     refine=np.zeros(shape,dtype=np.uint8);refine[3,:]=1
     layer=dict(t_cap=0.,t_sed=0.,t_gab=1000.,bed_lime=100.,bed_marl=100.,bed_phase=0.,scale=1.,exhume=0.)
     pilot=dict(refine=refine) if levels is None else dict(levels=levels)
+    if column_shift is not None:initial['column_shift_m']=column_shift
     return _core.local_mesh_create(initial,pilot,layer,0,refinement,dict(res_m=100.,x0_km=0.,y0_km=0.)).hydraulic_mesh()
 
 def config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
     c=copy.deepcopy(c);c['surface'].update(window_yr=1000.,dt_yr=100.,slide_return_yr=0.)
     return _core.make_config(flat_config(c))
+
+
+def test_growing_fold_transports_rock_contacts_and_keeps_the_finite_budget():
+    mesh=fixture(2)
+    before=mesh.state()['nodes']
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:
+        settings=tomllib.load(stream)['island']
+    settings['surface'].update(window_yr=20.,dt_yr=.5,slide_return_yr=0.,
+        k_ref=0.,soil_p0_m_yr=0.,creep_d_m2_yr=0.,karst=False)
+    options=flat_config(settings)
+    shift=0.01*(before[:,0]-np.average(before[:,0],weights=before[:,6]))
+    options['num']['local.fold_growth_years']=10.
+    options['vec']['local.fold_displacement_m']=(shift+1.).tolist()
+    with pytest.raises(ValueError,match='mean elevation'):
+        mesh.evolve(_core.make_config(options),42)
+    options['vec']['local.fold_displacement_m']=shift.tolist()
+    seen=[]
+    def observe(step,years):
+        if 0<years<10:
+            ratio=years/10.-1.
+            for column in (2,4,5):
+                np.testing.assert_allclose(mesh.state()['nodes'][:,column]-before[:,column],ratio*shift,rtol=0.,atol=1e-9)
+            seen.append(years)
+    result=mesh.evolve(_core.make_config(options),42,observe)
+    after=mesh.state()['nodes']
+    assert seen
+    for column in (2,4,5):np.testing.assert_allclose(after[:,column],before[:,column],rtol=0.,atol=1e-9)
+    np.testing.assert_allclose(after[:,3],before[:,3],atol=1e-9)
+    assert result['structural_fraction']==1 and abs(result['structural_shift_integral_m3'])<1e-6
+
+
+def test_refinement_samples_inherited_displacement_once_for_all_contacts():
+    row,col=np.indices((7,7))
+    height=125.+20*((row+col)%2)
+    shift=np.where((row%2)==(col%2),-43.,12.)
+    before=fixture(4,height).state()['nodes'];after=fixture(4,height,column_shift=shift).state()['nodes']
+    for column in (4,5):
+        np.testing.assert_allclose(after[:,column]-before[:,column],after[:,2]-before[:,2],rtol=0,atol=1e-9)
+    np.testing.assert_array_equal(before[:,3],after[:,3])
+    with pytest.raises(ValueError,match='source dimensions'):
+        fixture(4,height,column_shift=shift[:-1])
 
 def test_refinement_preserves_initial_surface_and_solid_inventory():
     for refinement in (1,2,3,4,8,16):

@@ -282,6 +282,7 @@ void bind_local_watershed(nb::module_& module) {
 #define LEDGER_FIELD(x) d[#x]=l.x
             LEDGER_FIELD(years);LEDGER_FIELD(rock0);LEDGER_FIELD(rock1);LEDGER_FIELD(soil0);LEDGER_FIELD(soil1);LEDGER_FIELD(fluvial);LEDGER_FIELD(weather);LEDGER_FIELD(failed);LEDGER_FIELD(bed_out);LEDGER_FIELD(fines_out);LEDGER_FIELD(dissolved);LEDGER_FIELD(residual);LEDGER_FIELD(geometry_rock_error);LEDGER_FIELD(geometry_soil_error);LEDGER_FIELD(max_iteration_error);LEDGER_FIELD(steps);LEDGER_FIELD(retries);LEDGER_FIELD(bank_events);
             LEDGER_FIELD(max_local_fluvial_residual_m3);LEDGER_FIELD(max_step_solid_residual_m3);
+            if(c.has_list("local.fold_displacement_m")){LEDGER_FIELD(structural_fraction);LEDGER_FIELD(structural_shift_integral_m3);}
             LEDGER_FIELD(lateral_rock_m3);LEDGER_FIELD(lateral_loose_m3);LEDGER_FIELD(lateral_fines_m3);LEDGER_FIELD(lateral_contacts);
             LEDGER_FIELD(gravity_out);LEDGER_FIELD(loose_face_transfer);LEDGER_FIELD(max_loose_slope_excess_m);LEDGER_FIELD(loose_transfers);
             LEDGER_FIELD(max_loose_transfer_residual_m3);
@@ -472,6 +473,14 @@ void bind_local_watershed(nb::module_& module) {
             levels=anyvec<uint8_t>(pilot["levels"]);
         }else p.river.v=anyvec<uint8_t>(pilot["refine"]);
         g.res_km=num(origin,"res_m")/1000;g.x0=num(origin,"x0_km");g.y0=num(origin,"y0_km");g.islands.resize(island+1);g.islands[island].strat=strat(layer);
-        LocalMesh out;{nb::gil_scoped_release release;out=local_mesh(g,p,island,refinement,levels);}return out;
+        GridD structural_shift;
+        if(initial.contains("column_shift_m")){
+            const auto a=nb::cast<ArrAnyC>(initial["column_shift_m"]);
+            if(a.ndim()!=2 || a.shape(0)!=size_t(g.H) || a.shape(1)!=size_t(g.W))
+                throw std::invalid_argument("local mesh: column_shift_m must match source dimensions");
+            structural_shift=field("column_shift_m");
+        }
+        LocalMesh out;{nb::gil_scoped_release release;out=local_mesh(g,p,island,refinement,levels,
+            structural_shift.size()?&structural_shift:nullptr);}return out;
     });
 }
