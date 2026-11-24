@@ -3,11 +3,13 @@
 #include "section_rating.hpp"
 #include "reach_lateral_load.hpp"
 #include "reach_repose.hpp"
+#include "reach_gravel_routing.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <stdexcept>
 
@@ -32,6 +34,10 @@ void check_survey(const ReachLandformSurvey& s,const ReachLandformForcing& f,
     if(f.discharge.empty() || f.discharge.size()!=f.frequency.size() ||
        std::abs(std::accumulate(f.frequency.begin(),f.frequency.end(),0.)-1.)>1e-8)
         throw std::invalid_argument("reach formation: invalid flow distribution");
+    if(f.gravel_routing!=ReachGravelRouting::section_mean && (!f.area_sections || f.discharge.size()!=1))
+        throw std::invalid_argument("reach gravel strips require native area sections and one chronological flow");
+    if(f.integrate_strip_capacity && f.gravel_routing==ReachGravelRouting::section_mean)
+        throw std::invalid_argument("local strip capacity requires a strip routing mode");
     if((!s.local_section.empty() && s.local_section.size()!=bins) ||
        (!f.local_discharge.empty() && f.local_discharge.size()!=nr*f.frequency.size()) ||
        (!f.downstream_stage.empty() && f.downstream_stage.size()!=f.frequency.size()))
@@ -126,6 +132,7 @@ std::vector<double> water_profile(const std::vector<Curve>& curve,const std::vec
 
 struct AnnualRates {
     std::vector<double> capacity,wet,settle,mineral,impact,side;
+    std::vector<double> strip_water,strip_capacity;
     double mineral_in_kg=0,mineral_out_kg=0,lateral_ratio=0;
 };
 double native_bin_height(const ReachLandformSurvey& s,const std::vector<double>& z,const std::vector<double>& area,size_t k,bool area_sections){
@@ -173,6 +180,7 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
     const size_t nr=s.stations.size(),nx=s.lateral.size(),bins=nr*nx;
     AnnualRates r;r.capacity.resize(nr);r.wet.resize(bins);r.settle.resize(bins);r.mineral.resize(bins);r.impact.resize(nr);
     if(!s.curvature_per_m.empty())r.side.resize(bins);
+    if(f.gravel_routing!=ReachGravelRouting::section_mean){r.strip_water.resize(bins);r.strip_capacity.resize(bins);}
     std::vector<Curve> curves;curves.reserve(nr);
     std::vector<size_t> first(nr,0),last(nr,nx-1);
     std::vector<double> spill(escape.empty()?0:nr);
@@ -241,7 +249,10 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
                 // pool, or at the lowest supported point of its dry bed.
                 double toe=std::numeric_limits<double>::infinity();
                 for(size_t j=first[i];j<=last[i];++j)if(bin_area[off+j]>0)toe=std::min(toe,bed[off+j]);
-                for(size_t j=first[i];j<=last[i];++j)if(bed[off+j]<stage[i] || bed[off+j]==toe)r.settle[off+j]+=f.frequency[regime];
+                for(size_t j=first[i];j<=last[i];++j)if(bed[off+j]<stage[i] || bed[off+j]==toe){
+                    r.settle[off+j]+=f.frequency[regime];
+                    if(!r.strip_water.empty())r.strip_water[off+j]=bin_area[off+j];
+                }
                 continue;
             }
             const auto h=curves[i].at(stage[i]);const double u=q/h.area;
@@ -285,15 +296,30 @@ AnnualRates rates(const ReachLandformSurvey& s,const ReachLandformForcing& f,
                     if(lower>0)r.side[k]+=seconds*unit*ds*sideways/norm;
                 }
             }
+            double integrated_capacity=0.;
             for(size_t j=first[i];j<=last[i];++j){
                 const size_t k=off+j;const double d=std::max(0.,stage[i]-bed[k]);
                 if(d<=0){take[j]=0.;continue;}
                 const double local_u=conveyance>0?q*take[j]/conveyance:0.;
                 r.wet[k]+=f.frequency[regime];r.settle[k]+=f.frequency[regime];
+                if(!r.strip_water.empty()){
+                    const double width=bin_area[k]/ds;
+                    r.strip_water[k]=width*d*local_u;
+                    // The width-weighted local radii average to the hydraulic radius,
+                    // distributing the same section-average bed stress by local depth.
+                    const double radius=rr*d/(h.area/h.top);
+                    const double uniform_u=std::pow(radius,2./3.)*std::sqrt(sf)/f.manning;
+                    r.strip_capacity[k]=seconds*gravel_bedload_capacity(width,uniform_u,radius,f.grain_m,f.manning,f.skin_fraction);
+                    integrated_capacity+=r.strip_capacity[k];
+                }
                 // Field velocity range of the fast-water facies used as the
                 // transfer analogue. Never extrapolate its growth above 2.25 m/s.
                 take[j]=bin_area[k]*f.mineral_transfer_m_s*std::min(local_u,2.25)/1.575;
                 area_rate+=take[j];
+            }
+            if(!r.strip_capacity.empty() && !f.integrate_strip_capacity && integrated_capacity>0.){
+                const double scale=r.capacity[i]/integrated_capacity;
+                for(size_t j=first[i];j<=last[i];++j)r.strip_capacity[off+j]*=scale;
             }
             const double precipitated=active*(-std::expm1(-area_rate/q));
             if(area_rate>0)for(size_t j=first[i];j<=last[i];++j)
@@ -336,6 +362,8 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
         if(years>0){std::vector<int> supported=s.owners;std::sort(supported.begin(),supported.end());supported.erase(std::unique(supported.begin(),supported.end()),supported.end());stability->settle(s,out,supported);}
     }
     std::vector<double> bin_area(bins),bed(bins),mobile(bins),wear(n),coating(n),sand(n);
+    std::optional<ReachGravelLoad> strips;
+    if(f.gravel_routing!=ReachGravelRouting::section_mean && f.move_gravel)strips.emplace(nx);
     for(size_t k=0;k<bins;++k)
         for(int a=s.offsets[k];a<s.offsets[k+1];++a)bin_area[k]+=s.owned_area[a];
     while(out.years<years) {
@@ -356,23 +384,37 @@ ReachLandformResult form_reach_landform(const ReachLandformSurvey& s,const Reach
             // limit. Its sediment settles here if the receiving reach slows.
             const double upstream=f.measured_solid_inflow?f.bedload_supply_m3yr:std::min(f.bedload_supply_m3yr,rate.capacity.front());
             received=f.move_gravel?upstream*dt:0.;tributaries=0.;
+            if(strips)strips->reset(received);
             double incoming=received;
             for(size_t i=0;i<nr;++i){
-                if(f.move_gravel && !f.tributary_solid_m3yr.empty()){
-                    const double side=dt*f.tributary_solid_m3yr[i];incoming+=side;tributaries+=side;
-                }
+                const double side=f.move_gravel && !f.tributary_solid_m3yr.empty()?dt*f.tributary_solid_m3yr[i]:0.;
+                incoming+=side;tributaries+=side;
                 const size_t off=i*nx;double available=0.,wetted=0.,cement=0.;
                 for(size_t j=0;j<nx;++j){const size_t k=off+j;available+=mobile[k]*rate.wet[k];wetted+=bin_area[k]*rate.settle[k];
                     for(int a=s.offsets[k];a<s.offsets[k+1];++a)cement+=s.owned_area[a]*out.carbonate[s.owners[a]]*mineral_solid*rate.wet[k];}
-                const double passing=f.move_gravel?std::min(incoming+available,rate.capacity[i]*dt):0.;
+                double passing=f.move_gravel?std::min(incoming+available,rate.capacity[i]*dt):0.;
+                if(strips){
+                    if(!strips->advance(off,rate.strip_water,rate.strip_capacity,mobile,side,dt,
+                                        f.gravel_routing==ReachGravelRouting::stream_tubes)){
+                        if(!f.checkpoint_on_migration)throw std::runtime_error("gravel stream left the surveyed cross section");
+                        out.migration_station=int(i);break;
+                    }
+                    passing=strips->outflow;
+                }
                 const double exchange=incoming-passing;
                 const double eroded=std::min(cement,passing*sediment_density*g*rate.impact[i]*f.mineral_wear_m3_j);
                 for(size_t j=0;j<nx;++j){
                     const size_t k=off+j;if(bin_area[k]==0)continue;
                     for(int a=s.offsets[k];a<s.offsets[k+1];++a){
                         const int v=s.owners[a];const double area=s.owned_area[a],wet_area=area*rate.wet[k];
-                        if(exchange>0 && wetted>0)sand[v]+=exchange*area*rate.settle[k]/wetted;
-                        if(exchange<0 && available>0)sand[v]+=exchange*wet_area*solid*std::max(0.,out.soil[v]-s.immobile[v])/available;
+                        if(strips){
+                            const double change=strips->exchange[j];
+                            if(change>0.)sand[v]+=change*area/bin_area[k];
+                            if(change<0.)sand[v]+=change*area*solid*std::max(0.,out.soil[v]-s.immobile[v])/mobile[k];
+                        }else{
+                            if(exchange>0 && wetted>0)sand[v]+=exchange*area*rate.settle[k]/wetted;
+                            if(exchange<0 && available>0)sand[v]+=exchange*wet_area*solid*std::max(0.,out.soil[v]-s.immobile[v])/available;
+                        }
                         coating[v]+=dt*rate.mineral[k]*area/bin_area[k];
                         if(cement>0)wear[v]+=eroded*wet_area*out.carbonate[v]*mineral_solid/cement;
                     }

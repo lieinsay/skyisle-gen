@@ -107,6 +107,13 @@ void bind_local_watershed(nb::module_& module) {
         if(options.contains("measured_solid_inflow"))f.measured_solid_inflow=nb::cast<bool>(options["measured_solid_inflow"]);
         if(options.contains("checkpoint_on_migration"))f.checkpoint_on_migration=nb::cast<bool>(options["checkpoint_on_migration"]);
         if(options.contains("area_sections"))f.area_sections=nb::cast<bool>(options["area_sections"]);
+        if(options.contains("gravel_routing")){
+            const auto mode=nb::cast<std::string>(options["gravel_routing"]);
+            if(mode=="stream_tubes")f.gravel_routing=ReachGravelRouting::stream_tubes;
+            else if(mode=="mixed_strips")f.gravel_routing=ReachGravelRouting::mixed_strips;
+            else if(mode!="section_mean")throw std::invalid_argument("unknown reach gravel routing");
+        }
+        if(options.contains("integrate_strip_capacity"))f.integrate_strip_capacity=nb::cast<bool>(options["integrate_strip_capacity"]);
         if(options.contains("tributary_solid_m3yr"))f.tributary_solid_m3yr=dv(options,"tributary_solid_m3yr");
         f.manning=num(options,"manning");f.grain_m=num(options,"grain_m");
         f.skin_fraction=num(options,"skin_fraction");f.gravel_porosity=num(options,"gravel_porosity");

@@ -4,6 +4,7 @@
 
 namespace skyisle::island {
 struct LocalMesh;
+enum class ReachGravelRouting { section_mean, mixed_strips, stream_tubes };
 struct ReachDrainageSupport {
     int outlet=-1, vertices=0;
     std::vector<std::array<int,2>> edges;
@@ -35,6 +36,8 @@ struct ReachLandformForcing {
     double upstream_activated_fraction=0, outlet_slope=0, mineral_wear_m3_j=0;
     double secondary_flow_factor=0, grain_friction_tangent=0;
     double repose_degrees=0,repose_tolerance_m=.001;
+    ReachGravelRouting gravel_routing=ReachGravelRouting::section_mean;
+    bool integrate_strip_capacity=false;
     bool move_gravel=true,record_stages=false,measured_solid_inflow=false,checkpoint_on_migration=false,area_sections=false;
 };
 struct ReachLandformResult {

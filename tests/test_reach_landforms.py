@@ -48,6 +48,40 @@ def test_standard_step_respects_datum_and_uniform_normal_stage():
     np.testing.assert_allclose(np.diff(a['stage']), -.12, atol=1e-6)
 
 
+@pytest.mark.parametrize('mode', ['mixed_strips', 'stream_tubes'])
+@pytest.mark.parametrize('integrated', [False, True])
+def test_gravel_lanes_close_stock_at_a_dry_receiving_section(mode, integrated):
+    survey, options = rectangular_survey()
+    survey['immobile'] = survey['soil'].copy()
+    options.update(gravel_routing=mode, integrate_strip_capacity=integrated, area_sections=True,
+                   discharge=np.array([15.]), local_discharge=np.array([15., 15., 0., 0., 0.]), measured_solid_inflow=True,
+                   bedload_supply_m3yr=460., tributary_solid_m3yr=np.array([0., 20., 0., 0., 0.]))
+    r = _core.form_reach_landform(survey, options, .002, .002, .03)
+    assert r['gravel_in'] == pytest.approx(.96)
+    assert r['gravel_out'] == 0.
+    assert np.min(r['soil'] - survey['immobile']) >= -1e-12
+    assert (r['soil'] - survey['soil']) @ survey['area'] * .6 == pytest.approx(.96)
+    assert abs(r['gravel_residual']) < 1e-10
+
+
+def test_flow_tubes_preserve_bank_of_origin_across_an_unchanged_survey():
+    survey, options = rectangular_survey()
+    count = len(survey['x']); stock = np.zeros((len(survey['station']), count))
+    stock[0, 1] = .20
+    total_bed = (100. - .02 * survey['station'][:,None]) + np.zeros_like(stock)
+    survey.update(rock=(total_bed-stock).ravel(),soil=stock.ravel(),immobile=np.zeros(stock.size))
+    options.update(area_sections=True, discharge=np.array([30.]), local_discharge=np.array([30., 30., 30., 30., 0.]),
+                   downstream_stage=np.array([99.1]), bedload_supply_m3yr=0., mineral_transfer_m_s=0.)
+    options['gravel_routing'] = 'stream_tubes'
+    routed = _core.form_reach_landform(survey,options,.0001,.0001,.5)
+    options['gravel_routing'] = 'mixed_strips'
+    mixed = _core.form_reach_landform(survey,options,.0001,.0001,.5)
+    assert routed['soil'].reshape(stock.shape)[-1,1] > 0.
+    assert routed['soil'].reshape(stock.shape)[-1,3] == pytest.approx(0.,abs=1e-11)
+    assert mixed['soil'].reshape(stock.shape)[-1,3] > 0.
+    for r in (routed,mixed):assert abs(r['gravel_residual']) < 1e-10
+
+
 def test_compressed_exterior_gives_same_spill_after_changing_interior():
     m = fixture(2); state = m.state(); n = state['nodes']; xy = n[:, :2]
     n[:, 2] = 100. + .0001*np.sum((xy - 350.)**2, axis=1); n[:, 3] = 0.
