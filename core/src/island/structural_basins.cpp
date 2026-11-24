@@ -3,6 +3,41 @@
 #include <cmath>
 #include <stdexcept>
 namespace skyisle::island {
+LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const Shape& shape,
+    double strike,double phase,double amplitude,double wavelength,bool match_relief) {
+    if(!(wavelength>0 && amplitude>=0) || !std::isfinite(wavelength+amplitude+strike+phase)
+        || shape.mask.size()!=ground.size() || top.size()!=ground.size() || skeleton.size()!=ground.size())
+        throw std::invalid_argument("regional fold: invalid cover or wave");
+    const double nx=-std::sin(strike),ny=std::cos(strike);
+    std::vector<double> lift(ground.size(),0);
+    double sum=0,ground_sum=0,count=0;
+    double low=INFINITY,high=-INFINITY,fold_low=INFINITY,fold_high=-INFINITY;
+    for(size_t k=0;k<ground.size();++k) if(shape.mask.v[k]) {
+        const int i=int(k/ground.W),j=int(k%ground.W);
+        const double across=nx*shape.X(i,j)+ny*shape.Y(i,j);
+        lift[k]=amplitude*std::cos(2*PI*across/wavelength+phase);
+        const double z=ground.v[k];
+        sum+=lift[k];ground_sum+=z;++count;
+        low=std::min(low,z);high=std::max(high,z);
+        fold_low=std::min(fold_low,z+lift[k]);fold_high=std::max(fold_high,z+lift[k]);
+    }
+    const double mean=count>0 ? sum/count : 0.;
+    const double average=count>0 ? ground_sum/count : 0.;
+    const double scale=match_relief && fold_high>fold_low ? (high-low)/(fold_high-fold_low) : 1.;
+    double residual=0;
+    for(size_t k=0;k<ground.size();++k) if(shape.mask.v[k]) {
+        // Keep both the original island relief and its mean elevation when
+        // comparing source terrains; translate each solid column without thinning it.
+        const double change=(scale-1.)*(ground.v[k]-average)+scale*(lift[k]-mean);
+        ground.v[k]+=change;top.v[k]+=change;skeleton.v[k]+=change;residual+=change;
+    }
+    LandformRec rec;rec.kind="regional_fold_prior";rec.r=shape.mask.H*.5;rec.c=shape.mask.W*.5;
+    rec.attr.set("axis_rad",strike);rec.attr.set("phase_rad",phase);rec.attr.set("initial_amplitude_m",amplitude);
+    rec.attr.set("wave_km",wavelength);rec.attr.set("relief_scale",scale);
+    rec.attr.set("mean_displacement_residual_m",count ? residual/count:0.);
+    return rec;
+}
+
 double dome_extension(double radius,double relief) {
     if(!(radius>0 && relief>=0) || !std::isfinite(radius+relief))
         throw std::invalid_argument("structure: invalid source dome");

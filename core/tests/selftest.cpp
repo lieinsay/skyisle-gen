@@ -962,6 +962,24 @@ int main() try {
             CHECK(no_relief.h.v[k]==terrain.h.v[k]);
         }
         CHECK(std::fabs(signed_change)<1e-8 && largest_change>0);
+        auto folded=terrain;
+        shape.mask(0,0)=0;
+        island::fold_regional_cover(folded.h,folded.top,folded.skel,shape,0,0,100,3,false);
+        double fold_sum=0;
+        for(int i=0;i<21;++i)for(int j=0;j<21;++j) {
+            const double change=folded.h(i,j)-terrain.h(i,j);
+            fold_sum+=change;
+            CHECK(std::fabs((folded.skel(i,j)-terrain.skel(i,j))-change)<1e-10);
+            CHECK(std::fabs((folded.top(i,j)-terrain.top(i,j))-change)<1e-10);
+            if(i>0)CHECK(std::fabs(change-(folded.h(i,0)-terrain.h(i,0)))<1e-10);
+        }
+        CHECK(folded.h(0,0)==terrain.h(0,0) && std::fabs(fold_sum)<1e-8);
+        CHECK(std::fabs((folded.h(10,5)-terrain.h(10,5))-(folded.h(13,5)-terrain.h(13,5)))>190);
+        auto bounded=terrain;
+        shape.mask(0,0)=1;
+        island::fold_regional_cover(bounded.h,bounded.top,bounded.skel,shape,0,0,100,3);
+        auto range=[](const GridD& g){auto r=std::minmax_element(g.v.begin(),g.v.end());return *r.second-*r.first;};
+        CHECK(std::fabs(range(bounded.h)-range(terrain.h))<1e-8);
     }
     {
         island::Group g;g.H=1;g.W=4;g.res_km=.01;g.year_s=336*86400;

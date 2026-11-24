@@ -12,6 +12,7 @@
 #include "skyisle/island/landforms.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/terrain.hpp"
+#include "skyisle/island/structural_basins.hpp"
 #include "skyisle/island/territory.hpp"
 #include "layout_footprint.hpp"
 
@@ -380,11 +381,14 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
     }
     // B2 岩层：每座岛一条随机流 island:<节点>:strat:<岛号>（层厚、互层）；配置里没有 strat 段 = 不分层（旧式）
     const bool strat_on = c.get("strat.enabled", 0.0) != 0.0;
+    const bool regional_fold=strat_on && btype==0 && kernel>0 && c.get("watershed.enabled",0.)!=0
+        && c.get("watershed.regional_folds",0.)!=0;
     parallel_for(n, threads, [&](int k) {
         Rng rt = part_rng(inp, "terrain:" + std::to_string(k));
         SculptEnv env(part_rng(inp, "strat:" + std::to_string(k)));
         env.keel = keels[k];
         env.strat_on = strat_on;
+        env.regional_fold=regional_fold;
         sc[k] = sculpt_island(rt, ss.shapes[k], ages[k], sizes[k], res_km, surfs[k], reliefs[k], keels[k] + cmin, k == 0, c,
                               specs[k].on ? &specs[k] : nullptr, &env);
     });
@@ -415,6 +419,20 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
         parallel_for(n, threads, [&](int k) {
             Rng rl = part_rng(inp, "landform:" + std::to_string(k));
             landform_pass(rl, le, c, sizes[k], res_km, ss.shapes[k], sc[k]);
+            if(regional_fold) {
+                // Compose the inherited structural displacement before the physical
+                // erosion window, after the legacy shape-only carving operation.
+                Rng regional=part_rng(inp,"regional-fold:"+std::to_string(k));
+                // Wavelength scales with effective layer thickness at equal
+                // rheological contrast. Coupling the basement to the cover and
+                // keeping A/lambda fixed preserves the input fold shortening.
+                const auto& layers=sc[k].strat;
+                const bool coupled=c.get("watershed.fold_coupled",0.)!=0 && layers.t_sed>0;
+                const double ratio=coupled ? (layers.t_sed+layers.t_gab)/layers.t_sed : 1.;
+                const double amplitude=std::min(c.get("landform.fold_topo_m"),c.get("landform.fold_amp_m"))*kernel*ratio;
+                sc[k].lf.push_back(fold_regional_cover(sc[k].h,sc[k].top,sc[k].skel,ss.shapes[k],
+                    axis,regional.uniform(0,2*PI),amplitude,c.get("landform.fold_wave_km")*ratio));
+            }
         });
     }
     GridD top_g(H, W, NaN), skel_g(H, W, NaN), phi_g(H, W, NaN), loose_g;

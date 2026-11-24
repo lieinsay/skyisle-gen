@@ -500,7 +500,7 @@ Sculpt sculpt_island(Rng& rng, const Shape& s, double age, double area_km2, doub
     // 年轻的褶皱背斜本身就是岭（川东），地面也跟着抬 fold_topo_m
     LandformRec fold_rec;
     bool has_fold = false;
-    if (strat && lay.n >= 2 && c.get("landform.fold_amp_m", 0.0) > 0.0) {
+    if (strat && !env->regional_fold && lay.n >= 2 && c.get("landform.fold_amp_m", 0.0) > 0.0) {
         const double famp = c.get("landform.fold_amp_m"), fwave = c.get("landform.fold_wave_km"), ftopo = c.get("landform.fold_topo_m", 0.0);
         const double fwid = c.get("landform.fold_width_rel") * Reff;
         const int P = lay.primary, j0 = P == 0 ? 1 : 0;

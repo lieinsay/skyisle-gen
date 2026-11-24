@@ -50,6 +50,7 @@ struct SculptEnv {
     Rng rng;                            // island:<节点>:strat:<岛号>
     double keel = 0;
     bool strat_on = false;
+    bool regional_fold=false;
 };
 
 struct Sculpt {

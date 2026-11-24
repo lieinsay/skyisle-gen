@@ -16,6 +16,7 @@ LITH_PALETTE = [(20, 24, 40), (225, 222, 205), (190, 170, 120), (60, 70, 70), (1
 LANDFORM_NAMES = {
     "distributed_extension_prior": "分散断块初态（运动学先验）",
     "linked_extension_prior": "连成带的共轭断层（运动学先验）",
+    "regional_fold_prior": "汇聚带继承褶皱（运动学先验）",
     "fold_ridges": "平行岭谷",
     "tilted_block": "掀斜断块山",
     "tower_karst": "峰林",
