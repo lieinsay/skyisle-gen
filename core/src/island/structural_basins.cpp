@@ -2,13 +2,43 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <Eigen/QR>
 namespace skyisle::island {
 LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const Shape& shape,
-    double strike,double phase,double amplitude,double wavelength,bool match_relief) {
+    double strike,double phase,double amplitude,double wavelength,bool match_relief,bool inherited_phase) {
     if(!(wavelength>0 && amplitude>=0) || !std::isfinite(wavelength+amplitude+strike+phase)
         || shape.mask.size()!=ground.size() || top.size()!=ground.size() || skeleton.size()!=ground.size())
         throw std::invalid_argument("regional fold: invalid cover or wave");
     const double nx=-std::sin(strike),ny=std::cos(strike);
+    double marker_amplitude=0,surface_projection=0;
+    const double amplitude_budget=amplitude;
+    if(inherited_phase) {
+        // Fit the subsurface marker over the entire island, removing a regional
+        // plane. No river, drainage area, water level or player location enters.
+        using Five=Eigen::Matrix<double,5,1>;
+        Eigen::Matrix<double,5,5> gram=Eigen::Matrix<double,5,5>::Zero();
+        Eigen::Matrix<double,5,2> rhs=Eigen::Matrix<double,5,2>::Zero();
+        double min_across=INFINITY,max_across=-INFINITY;
+        for(size_t k=0;k<ground.size();++k) if(shape.mask.v[k]) {
+            const int i=int(k/ground.W),j=int(k%ground.W);
+            const double x=shape.X(i,j)/wavelength,y=shape.Y(i,j)/wavelength,across=nx*x+ny*y;
+            min_across=std::min(min_across,across);max_across=std::max(max_across,across);
+            Five row;row<<1.,x,y,std::cos(2*PI*across),std::sin(2*PI*across);
+            gram.noalias()+=row*row.transpose();
+            rhs.col(0).noalias()+=row*top.v[k];rhs.col(1).noalias()+=row*ground.v[k];
+        }
+        const auto fit=gram.colPivHouseholderQr();
+        amplitude=0;
+        if(max_across-min_across>=1 && fit.rank()==5) {
+            const Eigen::Matrix<double,5,2> c=fit.solve(rhs);
+            marker_amplitude=std::hypot(c(3,0),c(4,0));
+            if(marker_amplitude>1e-8) {
+                phase=std::atan2(-c(4,0),c(3,0));
+                surface_projection=c(3,1)*std::cos(phase)-c(4,1)*std::sin(phase);
+                amplitude=std::max(0.,amplitude_budget-std::max(0.,surface_projection));
+            }
+        }
+    }
     std::vector<double> lift(ground.size(),0);
     double sum=0,ground_sum=0,count=0;
     double low=INFINITY,high=-INFINITY,fold_low=INFINITY,fold_high=-INFINITY;
@@ -35,6 +65,12 @@ LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const S
     rec.attr.set("axis_rad",strike);rec.attr.set("phase_rad",phase);rec.attr.set("initial_amplitude_m",amplitude);
     rec.attr.set("wave_km",wavelength);rec.attr.set("relief_scale",scale);
     rec.attr.set("mean_displacement_residual_m",count ? residual/count:0.);
+    if(inherited_phase) {
+        rec.attr.set("phase_source","whole_island_detrended_stratigraphic_marker");
+        rec.attr.set("input_amplitude_budget_m",amplitude_budget);
+        rec.attr.set("fitted_marker_amplitude_m",marker_amplitude);
+        rec.attr.set("existing_ground_projection_m",surface_projection);
+    }
     return rec;
 }
 

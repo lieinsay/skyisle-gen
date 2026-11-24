@@ -772,6 +772,7 @@ extension_prior = true        # 显式运动学初态；关闭只用于同样板
 linked_extension = false      # 区域成谷试验：按同一有限伸展预算比较连成带的共轭正断层。
 regional_folds = false        # 区域成谷试验：汇聚带的既有构造走向、强度及褶皱尺度作用于整岛盖层。
 fold_coupled = false          # 既有沉积层与下伏辉长岩共同褶皱的端元，按有效厚度换算波长，保持输入振幅/波长。
+fold_inherited_phase = false  # 全岛去趋势层面确定相位，并从振幅预算中扣除已存在的同相地表起伏。
 
 [island.surface]              # 近期地表过程窗口（Zhouzhu 复核稿 8.4 第 1 步；docs/PLAN-SURFACE.md 第四节逐条出处；surface.cpp）：在旧成因的大尺度地面上按地球速率演化一段时间——
 # 基岩 + 松散层的 SPACE 类侵蚀与沉积、风化成土、坡面蠕移；洼地只作虚拟连通、入湖泥沙按库容淤积。开着时 sculpt_island 把旧侵蚀的浅坑淤平记作初始松散层、水系不收谷不配额湖不抬洼

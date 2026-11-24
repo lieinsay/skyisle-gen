@@ -980,6 +980,15 @@ int main() try {
         island::fold_regional_cover(bounded.h,bounded.top,bounded.skel,shape,0,0,100,3);
         auto range=[](const GridD& g){auto r=std::minmax_element(g.v.begin(),g.v.end());return *r.second-*r.first;};
         CHECK(std::fabs(range(bounded.h)-range(terrain.h))<1e-8);
+        GridD marked(21,21),marker(21,21),base(21,21,0);
+        for(int i=0;i<21;++i)for(int j=0;j<21;++j) {
+            const double wave=std::cos(2*PI*shape.Y(i,j)/3.+.7);
+            marked(i,j)=200.+50.*wave+j;
+            marker(i,j)=500.+80.*wave+2.*i;
+        }
+        const auto original=marked;
+        island::fold_regional_cover(marked,marker,base,shape,0,2.,50,3.,true,true);
+        for(size_t k=0;k<marked.size();++k)CHECK(std::fabs(marked.v[k]-original.v[k])<1e-8);
     }
     {
         island::Group g;g.H=1;g.W=4;g.res_km=.01;g.year_s=336*86400;

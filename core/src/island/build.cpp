@@ -431,7 +431,8 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
                 const double ratio=coupled ? (layers.t_sed+layers.t_gab)/layers.t_sed : 1.;
                 const double amplitude=std::min(c.get("landform.fold_topo_m"),c.get("landform.fold_amp_m"))*kernel*ratio;
                 sc[k].lf.push_back(fold_regional_cover(sc[k].h,sc[k].top,sc[k].skel,ss.shapes[k],
-                    axis,regional.uniform(0,2*PI),amplitude,c.get("landform.fold_wave_km")*ratio));
+                    axis,regional.uniform(0,2*PI),amplitude,c.get("landform.fold_wave_km")*ratio,true,
+                    c.get("watershed.fold_inherited_phase",0.)!=0));
             }
         });
     }
