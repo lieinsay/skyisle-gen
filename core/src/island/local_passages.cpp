@@ -185,6 +185,8 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
     }
     const double own=std::accumulate(rain.begin(),rain.end(),0.);
     std::vector<double> q(n);
+    if(c.get("local.submerged_bedload",0)!=0)
+        o.surface_class_m3s.assign(factors.size(),std::vector<double>(n));
     for(size_t b=0;b<factors.size();++b){
         if(!(weights[b]>=0 && factors[b]>=0) || !std::isfinite(weights[b]+factors[b]))
             throw std::invalid_argument("forming flow: nonfinite or negative flow class");
@@ -205,6 +207,7 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
                 q[target]+=lost;o.captured_m3yr[k]+=weights[b]*lost;available-=lost;
             }
             if(j>=0)r.deliver(k,available,q);else export_q+=available;
+            if(!o.surface_class_m3s.empty())o.surface_class_m3s[b][k]=available/year;
             o.surface_m3yr[k]+=weights[b]*available;
             o.area_power[k]+=weights[b]*std::pow(available/rbar,exponent);
         }

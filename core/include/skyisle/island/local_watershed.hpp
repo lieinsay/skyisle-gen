@@ -10,6 +10,7 @@ inline constexpr const char* LOCAL_WATER_REGION_AUDIT_MODEL_ID="accepted-physica
 inline constexpr bool LOCAL_WATER_SCC_LINEAR_DEFAULT=true;
 inline constexpr bool LOCAL_WATER_EXACT_CACHE_DEFAULT=true;
 inline constexpr const char* LOCAL_LOOSE_REPOSE_MODEL_ID="pl-fv-loose-repose-v1";
+inline constexpr const char* LOCAL_SUBMERGED_BEDLOAD_MODEL_ID="delivered-gravel-through-pools-v1";
 struct LocalNode {
     double x=0,z=0,rock=0,soil=0,top=0,floor=0,area=0;
     double runoff_mm=0,rain_mm=0,pet_mm=0,bfi=0;

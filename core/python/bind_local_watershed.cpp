@@ -462,6 +462,7 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_slope_runout_model_id",[]{return std::string("source-support-frictional-runout-v1");});
     module.def("local_fixed_runoff_model_id",[]{return std::string(LOCAL_RUNOFF_SOURCE_MODEL_ID);});
     module.def("local_water_region_audit_model_id",[]{return std::string(LOCAL_WATER_REGION_AUDIT_MODEL_ID);});
+    module.def("local_submerged_bedload_model_id",[]{return std::string(LOCAL_SUBMERGED_BEDLOAD_MODEL_ID);});
     module.def("local_water_exact_cache_model_id",[]{return std::string("same-evaluation-pure-query-cache-v1");});
     module.def("local_water_dry_block_cache_model_id",[]{return std::string("bit-preserving-dry-composite-blocks-v1");});
     module.def("local_hydraulic_geometry_model_id",[]{return std::string(LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID);});

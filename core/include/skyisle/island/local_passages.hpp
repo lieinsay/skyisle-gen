@@ -26,6 +26,7 @@ struct LocalPassageRouting {
     std::vector<int> cover_owner;
     std::vector<uint8_t> covered_inlet;
     std::vector<double> capacity_m3s, length_m, surface_m3yr, captured_m3yr, area_power;
+    std::vector<std::vector<double>> surface_class_m3s;
     double input_m3yr=0,exit_m3yr=0,max_budget_difference_m3yr=0;
     int contacts=0,depressions=0;
     int bounded_bank_sections=0,unconfined_bank_sections=0;
