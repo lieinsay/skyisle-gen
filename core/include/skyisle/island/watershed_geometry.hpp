@@ -3,6 +3,7 @@
 #include <unordered_map>
 namespace skyisle::island {
 struct WaterBedVertex {double x=0,z=0,bed=0,stage=0;};
+// 1 river or unclassified open water, 2 lake, 3 reconstructed slope runoff.
 struct WaterBedFace {std::array<WaterBedVertex,3> v;int island=0,kind=1;};
 // Split an exported section loft at every source PL face. The resulting bed
 // is exactly source background + PL section residual inside each face.
@@ -22,6 +23,6 @@ public:
     // Spatial candidates in original face order; callers retain exact clipping.
     std::vector<size_t> query_faces(double xmin,double zmin,double xmax,double zmax) const;
     double ground(double x,double z,int island) const;
-    double stage(double x,double z,int island) const;
+    double stage(double x,double z,int island,int* surface_kind=nullptr) const;
 };
 }

@@ -160,11 +160,16 @@ double WatershedGeometry::ground(double x,double z,int island) const {
     }
     return y;
 }
-double WatershedGeometry::stage(double x,double z,int island) const {
+double WatershedGeometry::stage(double x,double z,int island,int* surface_kind) const {
+    if(surface_kind) *surface_kind=0;
     double y=-1e100;const auto it=buckets.find(key(int(std::floor(x/bucket_m)),int(std::floor(z/bucket_m))));
     if(it!=buckets.end())for(size_t n:it->second) {
         const auto&f=faces[n];if(f.island!=island)continue;std::array<double,3>w;
-        if(weights(f,x,z,w)) {double value=0;for(int k=0;k<3;++k)value+=w[k]*f.v[k].stage;y=std::max(y,value);}
+        if(weights(f,x,z,w)) {
+            double value=0;
+            for(int k=0;k<3;++k)value+=w[k]*f.v[k].stage;
+            if(value>y) {y=value;if(surface_kind)*surface_kind=f.kind;}
+        }
     }
     return y;
 }

@@ -1,0 +1,76 @@
+"""Appearance and volume of runoff at the native publishing boundary."""
+import numpy as np
+import pytest
+from test_local_watershed import fixture
+
+
+def stored(state, heads):
+    tri = state['triangles']; ids = tri[:, :3]; owner = tri[:, 3]
+    z = state['nodes'][:, 2:4].sum(axis=1)
+    depth = heads[:, None] - z[ids] if heads.ndim == 1 else heads - z[ids]
+    a, b, c = np.sort(depth, axis=1).T
+    v = np.maximum(0., (a+b+c)/3.)
+    one = (c>0)&(b<=0); two = (a<0)&(b>0)
+    v[one] = c[one]/3 * (c[one]/(c[one]-a[one])) * (c[one]/(c[one]-b[one]))
+    u = b[two]/(b[two]-a[two]); t = c[two]/(c[two]-a[two])
+    v[two] = (t*(b[two]+c[two])+(1-t)*u*b[two])/3
+    return np.bincount(owner, weights=state['triangle_area']*v, minlength=len(state['cell_metrics']))
+
+
+def test_flowing_film_on_a_plane_reaches_both_ends_of_its_flow_path():
+    mesh = fixture(2); s = mesh.state(); faces = s['faces']; tri = s['triangles']; owner = tri[:,3]
+    xy = s['nodes'][:,:2]; ground = s['nodes'][:,2:4].sum(axis=1); area = s['cell_metrics'][:,2]
+    # Uniform thin sheet on an actual sloping PL bed. Its cell-average depths
+    # are exact, but the flat storage-equivalent levels only wet the low corners.
+    thickness = .003; volume = area*thickness
+    lo = mesh.dry_levels(); hi = np.full(len(lo),ground.max()+1.)
+    for _ in range(55):
+        h = (lo+hi)*.5;below = stored(s,h[owner]) < volume
+        lo = np.where(below,h,lo);hi = np.where(below,hi,h)
+    stage=(lo+hi)*.5
+    a,b,u,v=faces.T;edge=xy[v]-xy[u];normal=np.c_[edge[:,1],-edge[:,0]]
+    center=s['cell_metrics'][:,:2];other=np.where((b>=0)[:,None],center[np.maximum(0,b)],(xy[u]+xy[v])/2)
+    normal*=np.sign(((other-center[a])*normal).sum(axis=1))[:,None]
+    flux=thickness*(normal@np.array([-.3,.2]))
+    geom=mesh.flow_surface_geometry(stage,volume,flux)[:,2:].reshape(-1,3,4)
+    interior=((center[owner]>150)&(center[owner]<550)).all(axis=1)
+    np.testing.assert_allclose(geom[interior,:,3]-geom[interior,:,2],thickness,rtol=0,atol=1e-9)
+    np.testing.assert_allclose(stored(s,geom[:,:,3]),volume,rtol=1e-9,atol=1e-8)
+    assert (mesh.geometry(stage)[:,2:].reshape(-1,3,4)[interior,:,3]-geom[interior,:,2]).min() < 0
+
+
+def test_standing_water_dry_banks_and_no_flow_keep_the_original_surface():
+    mesh=fixture(2);s=mesh.state();h=np.maximum(mesh.dry_levels(),102.)
+    volume=stored(s,h[s['triangles'][:,3]]);q=np.zeros(len(s['faces']))
+    np.testing.assert_array_equal(mesh.flow_surface_geometry(h,volume,q),mesh.geometry(h))
+    with pytest.raises(ValueError):mesh.flow_surface_geometry(h,volume[:-1],q)
+    with pytest.raises(ValueError,match='empty storage'):
+        mesh.flow_surface_geometry(np.full_like(h,1000.),np.zeros_like(volume),q)
+
+
+def test_deep_throughflow_preserves_its_supported_pool_level():
+    mesh=fixture(2);s=mesh.state();tri=s['triangles'];a,b=s['faces'][:,:2].T
+    head=140.+s['cell_metrics'][:,0]*1e-6
+    volume=stored(s,head[tri[:,3]])
+    q=np.where(b>=0,head[a]-head[np.maximum(b,0)],0.)
+    assert np.any(q!=0.)
+    np.testing.assert_array_equal(mesh.flow_surface_geometry(head,volume,q),mesh.geometry(head))
+
+
+def test_dry_divide_between_flowing_slopes_stays_dry_and_each_cell_keeps_its_water():
+    row,col=np.indices((7,7));mesh=fixture(2,100.+np.minimum(col,6-col)*5.+.01*row)
+    s=mesh.state();n=s['nodes'];xy=n[:,:2];z=n[:,2:4].sum(axis=1);tri=s['triangles'];owner=tri[:,3]
+    a,b,u,v=s['faces'].T;center=s['cell_metrics'][:,:2];area=s['cell_metrics'][:,2]
+    volume=area*.002;lo=mesh.dry_levels();hi=np.full_like(lo,z.max()+1.)
+    for _ in range(56):
+        h=(lo+hi)/2;below=stored(s,h[owner])<volume
+        lo=np.where(below,h,lo);hi=np.where(below,hi,h)
+    head=(lo+hi)/2;inside=b>=0;crest_x=350.
+    q=np.zeros(len(u));q[inside]=np.sign((center[b[inside],0]-center[a[inside],0])*(center[a[inside],0]-crest_x))*.001
+    dividing=(xy[u,0]==crest_x)&(xy[v,0]==crest_x);q[dividing]=0.
+    assert dividing.any() and np.any(q!=0)
+    faces=mesh.flow_surface_geometry(head,volume,q);geom=faces[:,2:].reshape(-1,3,4)
+    vertices=tri[:,:3];at_divide=np.isin(vertices,np.unique(np.r_[u[dividing],v[dividing]]))
+    assert np.all((geom[:,:,3]-geom[:,:,2])[at_divide]<1e-8)
+    assert np.any(faces[:,1]==3)
+    np.testing.assert_allclose(stored(s,geom[:,:,3]),volume,rtol=1e-9,atol=1e-8)

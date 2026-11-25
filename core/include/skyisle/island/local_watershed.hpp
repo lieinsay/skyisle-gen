@@ -237,4 +237,8 @@ std::array<double,3> local_water_precision_probe(double datum);
 std::array<double,3> local_water_block_linear_probe();
 std::array<double,3> local_face_flux(const LocalMesh& mesh,int face,double head_a_hi,double head_a_lo,double head_b_hi,double head_b_lo,double manning_n);
 std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
+// Reconstruct moving water on a resolved slope from one accepted hydraulic state.
+// Output keeps the original bed and storage per control. Kind 3 denotes slope runoff.
+std::vector<WaterBedFace> local_flow_surface(const LocalMesh& mesh, const std::vector<double>& head,
+    const std::vector<double>& volume, const std::vector<double>& signed_flux);
 }
