@@ -119,6 +119,7 @@ std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>&
     return out;
 }
 void WatershedGeometry::index() {
+    terrain_vertices.clear();terrain_indices.clear();
     buckets.clear();double sum_area=0;
     for(const auto&f:faces)sum_area+=std::fabs(cross(f.v[1].x-f.v[0].x,f.v[1].z-f.v[0].z,f.v[2].x-f.v[0].x,f.v[2].z-f.v[0].z))*.5;
     // Dense corridor lofts need small buckets; a conforming island-wide mesh
@@ -149,14 +150,36 @@ std::vector<size_t> WatershedGeometry::query_faces(double xmin,double zmin,doubl
     for(int c=int(std::floor(xmin/bucket_m));c<=int(std::floor(xmax/bucket_m));++c){const auto it=buckets.find(key(c,r));if(it!=buckets.end())out.insert(out.end(),it->second.begin(),it->second.end());}
     std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;
 }
-double WatershedGeometry::ground(double x,double z,int island) const {
+bool WatershedGeometry::set_terrain_appearance(std::vector<std::array<float,5>> vertices,std::vector<std::array<uint32_t,3>> indices) {
+    if(indices.size()!=faces.size() || vertices.empty())return false;
+    for(const auto& v:vertices) {
+        const double length=std::hypot(double(v[0]),double(v[1]),double(v[2]));
+        if(!std::isfinite(length) || std::fabs(length-1.)>1e-5 || v[1]<0 ||
+           !(v[3]>=0 && v[4]>=0 && double(v[3])+v[4]<=1.+1e-6))return false;
+    }
+    for(const auto& ix:indices)for(uint32_t k:ix)if(k>=vertices.size())return false;
+    terrain_vertices=std::move(vertices);terrain_indices=std::move(indices);return true;
+}
+double WatershedGeometry::ground(double x,double z,int island,std::array<float,5>* appearance) const {
+    if(appearance)*appearance={0,0,0,-1,0};
     const double r=std::clamp((z-z0)/res,0.0,double(background.H-1)),c=std::clamp((x-x0)/res,0.0,double(background.W-1));
     double y=sample_source_grid(background,islands,r,c,island,true,true);
-    bool found=false;const auto it=buckets.find(key(int(std::floor(x/bucket_m)),int(std::floor(z/bucket_m))));
+    bool found=false;size_t best=0;std::array<double,3> selected{};
+    const auto it=buckets.find(key(int(std::floor(x/bucket_m)),int(std::floor(z/bucket_m))));
     if(it!=buckets.end())for(size_t n:it->second) {
         const auto&f=faces[n];if(f.island!=island)continue;std::array<double,3>w;
         if(!weights(f,x,z,w))continue;double value=0;for(int k=0;k<3;++k)value+=w[k]*f.v[k].bed;
-        if(!found || value<y)y=value;found=true;
+        if(!found || value<y){y=value;best=n;selected=w;}found=true;
+    }
+    if(appearance && found && best<terrain_indices.size()) {
+        appearance->fill(0.);
+        for(size_t j=0;j<3;++j) {
+            const auto& v=terrain_vertices[terrain_indices[best][j]];
+            for(size_t k=0;k<5;++k)(*appearance)[k]+=float(selected[j]*v[k]);
+        }
+        auto& v=*appearance;const double length=std::hypot(double(v[0]),double(v[1]),double(v[2]));
+        if(length>0)for(size_t k=0;k<3;++k)v[k]=float(v[k]/length);
+        v[3]=std::clamp(v[3],0.f,1.f);v[4]=std::clamp(v[4],0.f,1.f-v[3]);
     }
     return y;
 }

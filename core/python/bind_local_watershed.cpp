@@ -329,6 +329,13 @@ void bind_local_watershed(nb::module_& module) {
             for(const auto& f:faces){values.insert(values.end(),{double(f.island),double(f.kind)});for(const auto& p:f.v)values.insert(values.end(),{p.x,p.z,p.bed,p.stage});}
             return to_np(std::move(values),{faces.size(),14});
         })
+        .def("terrain_appearance",[](const LocalMesh&m,nb::handle traced,double scale){
+            const auto thickness=anyvec<double>(traced);std::vector<std::array<float,5>> values;
+            {nb::gil_scoped_release release;values=local_terrain_appearance(m,thickness,scale);}
+            std::vector<float> table;table.reserve(5*values.size());
+            for(const auto& row:values)table.insert(table.end(),row.begin(),row.end());
+            return to_np(std::move(table),{values.size(),5});
+        })
         .def("surface_current",[](const LocalMesh&m,nb::handle heads,nb::handle volumes,nb::handle fluxes){
             const auto h=anyvec<double>(heads),v=anyvec<double>(volumes),q=anyvec<double>(fluxes);
             std::vector<std::array<double,3>> current;

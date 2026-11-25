@@ -4,6 +4,17 @@ import pytest
 from test_local_watershed import fixture
 
 
+def test_geological_ground_shading_uses_the_same_bed_on_both_sides_of_a_waterline():
+    mesh=fixture(2);s=mesh.state();n=s['nodes'];label=.25*n[:,3]
+    appearance=mesh.terrain_appearance(label,.6)
+    normal=np.array([-.03,1.,.02]);normal/=np.linalg.norm(normal)
+    np.testing.assert_allclose(appearance[:,:3],np.broadcast_to(normal,appearance[:,:3].shape),atol=2e-6)
+    bare=np.exp(-n[:,3]/.6)
+    np.testing.assert_allclose(appearance[:,3],bare,atol=2e-7)
+    np.testing.assert_allclose(appearance[:,4],.25*(1.-bare),atol=2e-7)
+    with pytest.raises(ValueError):mesh.terrain_appearance(n[:,3]+2.,.6)
+
+
 def test_flow_direction_is_recovered_from_observed_face_flux_on_a_flat_floodplain():
     mesh = fixture(2,height=np.full((7,7),100.))
     state=mesh.state()

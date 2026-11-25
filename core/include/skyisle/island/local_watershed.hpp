@@ -245,4 +245,6 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& mesh, const std::v
 // Horizontal mean velocity (m/s) and whether the measured faces resolve both components.
 std::vector<std::array<double,3>> local_surface_current(const LocalMesh& mesh,
     const std::vector<double>& head,const std::vector<double>& volume,const std::vector<double>& signed_flux);
+std::vector<std::array<float,5>> local_terrain_appearance(const LocalMesh& mesh,
+    const std::vector<double>& fluvial_thickness,double cover_scale);
 }
