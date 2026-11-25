@@ -4,6 +4,31 @@ import pytest
 from test_local_watershed import fixture
 
 
+def test_flow_direction_is_recovered_from_observed_face_flux_on_a_flat_floodplain():
+    mesh = fixture(2,height=np.full((7,7),100.))
+    state=mesh.state()
+    xy=state['nodes'][:,:2]
+    a,b,u,v=state['faces'].T
+    edge=xy[v]-xy[u]
+    width=np.linalg.norm(edge,axis=1)
+    normal=np.column_stack((edge[:,1],-edge[:,0]))/width[:,None]
+    mid=(xy[u]+xy[v])*.5
+    normal*=np.where(((mid-state['cell_metrics'][a,:2])*normal).sum(1)>0,1.,-1.)[:,None]
+    velocity=np.array([.35,-.12]);depth=.15
+    heads=mesh.dry_levels()+depth
+    inventory=state['cell_metrics'][:,2]*depth
+    flow=width*depth*(normal@velocity)
+    result=mesh.surface_current(heads,inventory,flow)
+    assert np.all(result[:,2]==1)
+    np.testing.assert_allclose(result[:,:2],np.broadcast_to(velocity,result[:,:2].shape),atol=1e-10)
+    stopped=mesh.surface_current(heads,inventory,flow*0.)
+    np.testing.assert_array_equal(stopped[:,:2],np.zeros_like(stopped[:,:2]))
+    assert np.all(stopped[:,2]==1)
+    np.testing.assert_array_equal(mesh.surface_current(mesh.dry_levels(),inventory*0.,flow*0.),np.zeros_like(result))
+    with pytest.raises(ValueError):
+        mesh.surface_current(heads,inventory,flow[:-1])
+
+
 def stored(state, heads):
     tri = state['triangles']; ids = tri[:, :3]; owner = tri[:, 3]
     z = state['nodes'][:, 2:4].sum(axis=1)

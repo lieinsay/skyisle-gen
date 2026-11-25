@@ -77,7 +77,7 @@ std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces) {
             if(da>0)p.push_back(a);
             if((da>0 && db<=0)||(da<=0 && db>0))p.push_back(mix(a,b,da/(da-db)));
         }
-        for(size_t j=1;j+1<p.size();++j)out.push_back({{p[0],p[j],p[j+1]},f.island,f.kind});
+        for(size_t j=1;j+1<p.size();++j){out.push_back(f);out.back().v={p[0],p[j],p[j+1]};}
     }
     return out;
 }
@@ -113,7 +113,7 @@ std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>&
         }
         for(const auto&poly:pieces)for(size_t j=1;j+1<poly.size();++j) {
             const auto&a=poly[0];const auto&b=poly[j];const auto&c=poly[j+1];
-            if(std::fabs(cross(b.x-a.x,b.z-a.z,c.x-a.x,c.z-a.z))>1e-8)out.push_back({{a,b,c},f.island,f.kind});
+            if(std::fabs(cross(b.x-a.x,b.z-a.z,c.x-a.x,c.z-a.z))>1e-8){out.push_back(f);out.back().v={a,b,c};}
         }
     }
     return out;
@@ -160,15 +160,16 @@ double WatershedGeometry::ground(double x,double z,int island) const {
     }
     return y;
 }
-double WatershedGeometry::stage(double x,double z,int island,int* surface_kind) const {
+double WatershedGeometry::stage(double x,double z,int island,int* surface_kind,const WaterBedFace** selected) const {
     if(surface_kind) *surface_kind=0;
+    if(selected)*selected=nullptr;
     double y=-1e100;const auto it=buckets.find(key(int(std::floor(x/bucket_m)),int(std::floor(z/bucket_m))));
     if(it!=buckets.end())for(size_t n:it->second) {
         const auto&f=faces[n];if(f.island!=island)continue;std::array<double,3>w;
         if(weights(f,x,z,w)) {
             double value=0;
             for(int k=0;k<3;++k)value+=w[k]*f.v[k].stage;
-            if(value>y) {y=value;if(surface_kind)*surface_kind=f.kind;}
+            if(value>y) {y=value;if(surface_kind)*surface_kind=f.kind;if(selected)*selected=&f;}
         }
     }
     return y;

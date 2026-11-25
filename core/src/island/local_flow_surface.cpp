@@ -157,4 +157,44 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
     }
     return result;
 }
+
+std::vector<std::array<double,3>> local_surface_current(const LocalMesh& m,
+        const std::vector<double>& head,const std::vector<double>& volume,const std::vector<double>& flux) {
+    if(head.size()!=m.cells.size() || volume.size()!=head.size() || flux.size()!=m.faces.size())
+        throw std::invalid_argument("surface current: incomplete hydraulic snapshot");
+    struct Fit { double xx=0,xz=0,zz=0,bx=0,bz=0; };
+    std::vector<Fit> fits(m.cells.size());
+    for(size_t k=0;k<head.size();++k)
+        if(!std::isfinite(head[k]) || !(volume[k]>=0 && std::isfinite(volume[k])))
+            throw std::invalid_argument("surface current: invalid storage or stage");
+    for(size_t i=0;i<m.faces.size();++i) {
+        const auto& f=m.faces[i];const auto& u=m.nodes[f.u];const auto& v=m.nodes[f.v];
+        const double q=flux[i];
+        if(!std::isfinite(q))throw std::invalid_argument("surface current: invalid measured discharge");
+        double nx=(v.z-u.z)/f.length,nz=(u.x-v.x)/f.length;
+        const auto& a=m.cells[f.a];
+        if(nx*((u.x+v.x)*.5-a.x)+nz*((u.z+v.z)*.5-a.z)<0){nx=-nx;nz=-nz;}
+        auto add=[&](int k) {
+            if(k<0 || volume[k]==0)return;
+            const double stage=q==0?head[k]:head[q<0 && f.b>=0?f.b:f.a];
+            const double d0=stage-(u.rock+u.soil),d1=stage-(v.rock+v.soil);
+            const double low=std::min(d0,d1),high=std::max(d0,d1);
+            if(high<=0)return;
+            const double section=.5*f.length*(low>=0?high+low:high*(high/(high-low)));
+            // Area-weighted fit of signed normal velocity Q / wetted section.
+            // Changing owner reverses both Q and the face normal.
+            auto& w=fits[k];
+            w.xx+=section*nx*nx;w.xz+=section*nx*nz;w.zz+=section*nz*nz;
+            w.bx+=q*nx;w.bz+=q*nz;
+        };
+        add(f.a);add(f.b);
+    }
+    std::vector<std::array<double,3>> result(fits.size());
+    for(size_t k=0;k<fits.size();++k) {
+        const auto& w=fits[k];const double det=w.xx*w.zz-w.xz*w.xz,trace=w.xx+w.zz;
+        if(det<=64*std::numeric_limits<double>::epsilon()*trace*trace)continue;
+        result[k]={(w.zz*w.bx-w.xz*w.bz)/det,(w.xx*w.bz-w.xz*w.bx)/det,1.};
+    }
+    return result;
+}
 }

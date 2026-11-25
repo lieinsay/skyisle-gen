@@ -329,6 +329,14 @@ void bind_local_watershed(nb::module_& module) {
             for(const auto& f:faces){values.insert(values.end(),{double(f.island),double(f.kind)});for(const auto& p:f.v)values.insert(values.end(),{p.x,p.z,p.bed,p.stage});}
             return to_np(std::move(values),{faces.size(),14});
         })
+        .def("surface_current",[](const LocalMesh&m,nb::handle heads,nb::handle volumes,nb::handle fluxes){
+            const auto h=anyvec<double>(heads),v=anyvec<double>(volumes),q=anyvec<double>(fluxes);
+            std::vector<std::array<double,3>> current;
+            {nb::gil_scoped_release release;current=local_surface_current(m,h,v,q);}
+            std::vector<double> values;values.reserve(3*current.size());
+            for(const auto& row:current)values.insert(values.end(),row.begin(),row.end());
+            return to_np(std::move(values),{current.size(),3});
+        })
         .def("dry_levels",[](const LocalMesh&m){std::vector<double>h(m.cells.size(),1e100);for(const auto&t:m.triangles)for(int k:{t.a,t.b,t.c})h[t.cell]=std::min(h[t.cell],m.nodes[k].rock+m.nodes[k].soil);return arr(h);})
         .def("water",[](const LocalMesh&m,nb::dict weather,nb::handle config,const std::vector<int>&snapshots,double initial,double max_step,nb::object progress,nb::object frame){
             LocalWaterForcing w;w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);

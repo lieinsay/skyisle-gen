@@ -4,7 +4,12 @@
 namespace skyisle::island {
 struct WaterBedVertex {double x=0,z=0,bed=0,stage=0;};
 // 1 river or unclassified open water, 2 lake, 3 reconstructed slope runoff.
-struct WaterBedFace {std::array<WaterBedVertex,3> v;int island=0,kind=1;};
+struct WaterBedFace {
+    std::array<WaterBedVertex,3> v;
+    int island=0,kind=1;
+    double flow_x=0,flow_z=0;
+    bool current_known=false;
+};
 // Split an exported section loft at every source PL face. The resulting bed
 // is exactly source background + PL section residual inside each face.
 std::vector<WaterBedFace> watershed_strip_faces(const GridD& background,const Grid<int16_t>& ids,
@@ -23,6 +28,6 @@ public:
     // Spatial candidates in original face order; callers retain exact clipping.
     std::vector<size_t> query_faces(double xmin,double zmin,double xmax,double zmax) const;
     double ground(double x,double z,int island) const;
-    double stage(double x,double z,int island,int* surface_kind=nullptr) const;
+    double stage(double x,double z,int island,int* surface_kind=nullptr,const WaterBedFace** selected=nullptr) const;
 };
 }
