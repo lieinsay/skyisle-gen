@@ -1094,6 +1094,52 @@ void bind_island(nb::module_& m) {
     m.def("make_config", [](nb::dict cfg) { return cfg_from(cfg); });
 
     // ---------------------------------------------------------------- 整群生成（P6b）：地形 → 水系 → 资源 → 四季 → 天气 → 聚落
+    // Inspect the same complete source group consumed by the game exporter.
+    // Return counters rather than transferring a world's worth of rasters to Python.
+    m.def("audit_group_water", [](nb::dict inp, nb::handle planet, nb::handle cfg, int threads) {
+        const NodeInputs ni=inp_from(inp);PlanetView pv_tmp;Config c_tmp;
+        const auto& pv=pv_of(planet,pv_tmp);const auto& c=cfg_of(cfg,c_tmp);
+        size_t land=0,invalid_ground=0,river_points=0,invalid_river=0,stems=0,lakes=0,drawn=0,invalid_lake=0,wet_cells=0;
+        int islands=0,cycles=0;double worst_balance=0.,resolution=0.;
+        {
+            nb::gil_scoped_release release;
+            const Group g=generate(ni,pv,c,0,5,0.,threads);
+            islands=int(g.islands.size());resolution=g.res_km*1000.;
+            for(size_t i=0;i<g.height.size();++i)if(g.island_id.v[i]>=0) {
+                ++land;if(!std::isfinite(g.height.v[i]))++invalid_ground;
+            }
+            const auto& r=g.rnet;river_points=r.cell.size();stems=r.segs.size();
+            for(const auto* column:{&r.surf,&r.bed,&r.w,&r.d,&r.w_mean,&r.d_mean})
+                if(column->size()!=river_points)throw std::runtime_error("water source audit: incomplete river section");
+            for(size_t i=0;i<river_points;++i) {
+                const int cell=r.cell[i];
+                if(cell<0 || size_t(cell)>=g.height.size() || g.island_id.v[cell]<0 ||
+                   !std::isfinite(r.surf[i]) || !std::isfinite(r.bed[i]) || r.surf[i]<r.bed[i] ||
+                   !(r.w[i]>=0 && r.d[i]>=0 && std::isfinite(r.w[i]) && std::isfinite(r.d[i])) ||
+                   !(r.w_mean[i]>=0 && r.d_mean[i]>=0 && std::isfinite(r.w_mean[i]) && std::isfinite(r.d_mean[i])))++invalid_river;
+            }
+            const auto water=lake_balance(g);lakes=water.lakes.size();cycles=water.cycles_cut;
+            for(const auto& lake:water.lakes) {
+                const double input=lake.q_catch+lake.q_shore+lake.q_up+lake.p_lake;
+                const double residual=std::abs(input-lake.e_lake-lake.q_out)/std::max(1.,std::abs(input));
+                worst_balance=std::max(worst_balance,residual);
+                bool bad=!(lake.bottom_z<=lake.level_z+1e-9 && lake.level_z<=lake.spill_z+1e-9 &&
+                           std::isfinite(lake.level_z) && lake.area_m2>=0 && lake.volume_m3>=0 &&
+                           std::isfinite(lake.area_m2) && std::isfinite(lake.volume_m3) && std::isfinite(residual));
+                if(lake.status!=LAKE_DRY && lake.channel_cells==0 && lake.area_m2>0)++drawn;
+                for(int cell:lake.cells) {
+                    if(cell<0 || size_t(cell)>=g.height.size() || g.island_id.v[cell]!=lake.island)bad=true;
+                    else if(g.height.v[cell]<lake.level_z)++wet_cells;
+                }
+                if(bad)++invalid_lake;
+            }
+        }
+        nb::dict out;out["islands"]=islands;out["land_cells"]=land;out["resolution_m"]=resolution;
+        out["river_stems"]=stems;out["river_points"]=river_points;out["basins"]=lakes;out["drawn_lakes"]=drawn;
+        out["wet_basin_cells"]=wet_cells;out["invalid_ground"]=invalid_ground;out["invalid_river"]=invalid_river;
+        out["invalid_lake"]=invalid_lake;out["cycles_cut"]=cycles;out["maximum_relative_water_residual"]=worst_balance;
+        return out;
+    },"inp"_a,"planet"_a,"cfg"_a,"threads"_a=1);
     m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads, const std::vector<double>& lod_resolutions) {
         const NodeInputs ni = inp_from(inp);
         PlanetView pv_tmp;
