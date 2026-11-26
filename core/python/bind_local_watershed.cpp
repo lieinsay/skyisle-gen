@@ -149,19 +149,28 @@ void bind_local_watershed(nb::module_& module) {
             nb::dict out;out["vertices"]=to_np(std::move(ids),{p.vertices.size(),3});out["weights"]=to_np(std::move(w),{p.weights.size(),3});
             out["max_quad_rock_error_m3"]=p.max_quad_rock_error_m3;out["max_quad_soil_error_m3"]=p.max_quad_soil_error_m3;return out;})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
-        .def("condition_early_rock",[](LocalMesh&m,ArrD2 height,ArrD2 top,ArrS2 mask,double fx,double fz,double step,double cx,double cz,bool erosion){
+        .def("condition_early_rock",[](LocalMesh&m,ArrD2 height,ArrD2 top,ArrS2 mask,double fx,double fz,double step,double cx,double cz,bool erosion,bool include_native_band){
             const auto h=grid_from(height),t=grid_from(top);Grid<int16_t> land(int(mask.shape(0)),int(mask.shape(1)));std::copy(mask.data(),mask.data()+mask.size(),land.v.begin());
-            RockDetailLedger r;{nb::gil_scoped_release release;r=condition_early_rock(m,h,t,land,fx,fz,step,cx,cz,erosion);}
+            RockDetailLedger r;{nb::gil_scoped_release release;r=condition_early_rock(m,h,t,land,fx,fz,step,cx,cz,erosion,include_native_band);}
             nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;out["maximum_cut_m"]=r.maximum_cut_m;
             out["maximum_rise_m"]=r.maximum_rise_m;out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;
             out["missing_overlap_nodes"]=r.missing_overlap_nodes;out["unused_positive_m3"]=r.unused_positive_m3;out["unused_negative_m3"]=r.unused_negative_m3;return out;
-        })
+        },nb::arg("height"),nb::arg("strat_top"),nb::arg("land"),nb::arg("fine_x"),nb::arg("fine_z"),
+          nb::arg("spacing"),nb::arg("source_x"),nb::arg("source_z"),nb::arg("differential_erosion"),nb::arg("include_native_band")=false)
         .def("common_early_rock",[](LocalMesh& m,nb::handle first,nb::handle second){
             const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
             {nb::gil_scoped_release release;r=common_early_rock(m,a,b);}
             nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;out["maximum_cut_m"]=r.maximum_cut_m;
             out["maximum_rise_m"]=r.maximum_rise_m;out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;return out;
         })
+        .def("condition_exposed_basin_rock",[](LocalMesh& m,nb::handle first,nb::handle second,const LocalMesh& pilot,double scale){
+            const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
+            {nb::gil_scoped_release release;r=condition_exposed_basin_rock(m,a,b,pilot,scale);}
+            nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;
+            out["maximum_cut_m"]=r.maximum_cut_m;out["maximum_rise_m"]=r.maximum_rise_m;
+            out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;
+            out["unused_positive_m3"]=r.unused_positive_m3;out["unused_negative_m3"]=r.unused_negative_m3;return out;
+        },nb::arg("first_rock_m"),nb::arg("second_rock_m"),nb::arg("pilot"),nb::arg("cover_scale_m"))
         .def("colluvial_storm",[](const LocalMesh&m,nb::handle config,const nb::dict& weather,const nb::dict& material){
             Config tmp;const auto& c=cfg_of(config,tmp);const auto w=climate_forcing(weather);ColluvialMaterial p;
             p.cohesion_pa=num(material,"cohesion_pa");p.friction_deg=num(material,"friction_deg");p.conductivity_m_s=num(material,"conductivity_m_s");

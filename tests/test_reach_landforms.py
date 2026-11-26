@@ -112,6 +112,47 @@ def test_two_rock_reconstructions_cannot_create_unsupported_detail():
     assert np.all(np.abs(dz) <= np.minimum(abs(a), abs(b))+1e-9)
 
 
+def test_independent_rock_band_checks_native_samples_and_conserves_rock():
+    state=fixture(2).state();state['hydraulic']=False
+    nodes=state['nodes'];x,z=nodes[:,:2].T
+    plane=115.+x*.01-z*.02
+    nodes[:,2]=plane
+    fine_z,fine_x=np.indices((17,17))*50.
+    # The finer survey has a regional datum/tilt relative to the source.
+    fine=145.+fine_x*.04-fine_z*.02
+    top=np.full_like(fine,200.);land=np.ones_like(fine,dtype=np.int16)
+    args=(fine,top,land,0.,0.,50.,50.,50.,True,True)
+    mesh=_core.local_mesh_restore(state)
+    mesh.condition_early_rock(*args)
+    np.testing.assert_allclose(mesh.state()['nodes'][:,2],plane,atol=1e-9)
+    high=(x==350.) & (z==350.);low=(x==450.) & (z==350.)
+    nodes[high,2]+=12.;nodes[low,2]-=12.
+    mesh=_core.local_mesh_restore(state)
+    report=mesh.condition_early_rock(*args)
+    change=mesh.state()['nodes'][:,2]-nodes[:,2]
+    assert change[high].item() < -1. and change[low].item() > 1.
+    assert abs(change@nodes[:,6])<1e-6 and abs(report['residual_m3'])<1e-6
+    np.testing.assert_array_equal(change[nodes[:,12]!=0],0.)
+
+
+def test_lake_rock_survey_preserves_each_native_columns_budget_and_buried_ground():
+    state=fixture(2).state();state['hydraulic']=False;n=state['nodes']
+    mesh=_core.local_mesh_restore(state)
+    first=n[:,2]+np.where(np.arange(len(n))%2==0,2.,-2.)
+    second=n[:,2]+.5*(first-n[:,2])
+    pilot=mesh.state();bed=pilot['nodes'];xy=bed[:,:2]
+    bed[:,2]=100.+.0001*((xy-350.)**2).sum(1);bed[:,3]=0.
+    buried=(xy[:,0]<250.);bed[buried,3]=15.
+    result=mesh.condition_exposed_basin_rock(first,second,_core.local_mesh_restore(pilot),.1)
+    change=mesh.state()['nodes'][:,2]-n[:,2]
+    assert result['changed_nodes'] and abs(result['residual_m3'])<1e-6
+    np.testing.assert_allclose(change[buried],0.,atol=1e-10)
+    np.testing.assert_allclose(np.bincount(n[:,11].astype(int),weights=change*n[:,6]),0.,atol=1e-6)
+    dry=_core.local_mesh_restore(state)
+    dry.condition_exposed_basin_rock(first,second,_core.local_mesh_restore(state),.1)
+    np.testing.assert_array_equal(dry.state()['nodes'][:,2],n[:,2])
+
+
 def test_accepted_sediment_is_passive_for_water_and_respects_finite_stock():
     m = fixture(1); s = m.state(); n = s['nodes']; nc = len(s['cell_metrics'])
     w = dict(forcing(1), duration_seconds=50., moment_day=0, moment_seconds=50.)

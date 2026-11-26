@@ -70,6 +70,7 @@ struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
 // Read-only exact minimax escape height on the PL terrain graph. No artificial
 // drainage gradient is added; a flat or directly draining point has no basin.
 LocalDepression local_depression(const LocalMesh& mesh,int node);
+std::vector<double> local_escape_levels(const LocalMesh& mesh,const std::vector<double>& ground,int stop_at=-1);
 struct LocalSlideRecord {
     double year=0,toe_x=0,toe_z=0,deposit_x=0,deposit_z=0,distance_m=0;
     double scar_m2=0,rock_m3=0,loose_solid_m3=0,deposit_m3=0,export_m3=0;

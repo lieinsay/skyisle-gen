@@ -191,18 +191,25 @@ LocalRoute local_routes(const LocalMesh&m,const std::vector<double>&z) {
     for(auto it=r.order.rbegin();it!=r.order.rend();++it)if(r.receiver[*it]>=0)r.water[r.receiver[*it]]+=r.water[*it];
     return r;
 }
-LocalDepression local_depression(const LocalMesh&m,int node) {
-    if(node<0 || node>=int(m.nodes.size()))throw std::invalid_argument("local depression: terrain node outside mesh");
-    const size_t n=m.nodes.size();std::vector<double>ground(n),level(n,std::numeric_limits<double>::infinity());std::vector<uint8_t>closed(n);
+std::vector<double> local_escape_levels(const LocalMesh&m,const std::vector<double>& ground,int stop_at) {
+    const size_t n=m.nodes.size();std::vector<double>level(n,std::numeric_limits<double>::infinity());std::vector<uint8_t>closed(n);
+    if(ground.size()!=n)throw std::invalid_argument("local depression: wrong ground size");
     using Item=std::pair<double,int>;std::priority_queue<Item,std::vector<Item>,std::greater<Item>>queue;
-    for(size_t k=0;k<n;++k){ground[k]=m.nodes[k].rock+m.nodes[k].soil;if(!std::isfinite(ground[k]))throw std::invalid_argument("local depression: nonfinite bed");if(m.nodes[k].boundary){level[k]=ground[k];queue.push({level[k],int(k)});}}
+    for(size_t k=0;k<n;++k){if(!std::isfinite(ground[k]))throw std::invalid_argument("local depression: nonfinite bed");if(m.nodes[k].boundary){level[k]=ground[k];queue.push({level[k],int(k)});}}
     while(!queue.empty()) {
-        const auto[height,k]=queue.top();queue.pop();if(closed[k])continue;closed[k]=1;if(k==node)break;
+        const auto[height,k]=queue.top();queue.pop();if(closed[k])continue;closed[k]=1;if(k==stop_at)break;
         for(int p=m.offsets[k];p<m.offsets[k+1];++p){const int j=m.adjacent[p];if(closed[j])continue;const double next=std::max(height,ground[j]);if(next<level[j]){level[j]=next;queue.push({next,j});}}
     }
-    if(!closed[node])throw std::runtime_error("local depression: component has no open boundary");
+    return level;
+}
+LocalDepression local_depression(const LocalMesh&m,int node) {
+    if(node<0 || node>=int(m.nodes.size()))throw std::invalid_argument("local depression: terrain node outside mesh");
+    std::vector<double> ground;ground.reserve(m.nodes.size());
+    for(const auto& n:m.nodes)ground.push_back(n.rock+n.soil);
+    const auto level=local_escape_levels(m,ground,node);
+    if(!std::isfinite(level[node]))throw std::runtime_error("local depression: component has no open boundary");
     LocalDepression result;result.spill_level=level[node];result.bottom=ground[node];if(result.bottom>=result.spill_level)return result;
-    std::fill(closed.begin(),closed.end(),0);std::vector<int>pending{node};closed[node]=1;
+    std::vector<uint8_t>closed(m.nodes.size());std::vector<int>pending{node};closed[node]=1;
     while(!pending.empty()){const int k=pending.back();pending.pop_back();result.nodes.push_back(k);for(int p=m.offsets[k];p<m.offsets[k+1];++p){const int j=m.adjacent[p];if(!closed[j] && ground[j]<result.spill_level){closed[j]=1;pending.push_back(j);}}}
     std::sort(result.nodes.begin(),result.nodes.end());return result;
 }

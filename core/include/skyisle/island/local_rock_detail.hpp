@@ -7,10 +7,13 @@ struct RockDetailLedger {
     int changed_nodes=0,missing_overlap_nodes=0;
 };
 // A finer early terrain is a second generated observation. Retain only its
-// unresolved relief, conditioned on the existing source grid. This is performed
-// on initial rock, before long-term erosion, sediment routing or water replay.
+// unresolved relief before long-term erosion, sediment routing or water replay.
+// include_native_band also tests the native samples against a registered local
+// datum. Those candidates can be compared using condition_exposed_basin_rock.
 RockDetailLedger condition_early_rock(LocalMesh&,const GridD& height,const GridD& strat_top,
     const Grid<int16_t>& land,double fine_x,double fine_z,double fine_spacing,
-    double source_x,double source_z,bool differential_erosion);
+    double source_x,double source_z,bool differential_erosion,bool include_native_band=false);
 RockDetailLedger common_early_rock(LocalMesh&,const std::vector<double>& first,const std::vector<double>& second);
+RockDetailLedger condition_exposed_basin_rock(LocalMesh&,const std::vector<double>& first,const std::vector<double>& second,
+                                             const LocalMesh& pilot,double cover_scale_m);
 }

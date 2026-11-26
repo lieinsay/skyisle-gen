@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -29,18 +30,60 @@ RockDetailLedger balance(LocalMesh& m,const std::vector<double>& dz,RockDetailLe
 }
 }
 RockDetailLedger condition_early_rock(LocalMesh&m,const GridD& h,const GridD& t,const Grid<int16_t>& land,
-    double fx,double fz,double step,double cx,double cz,bool erosion) {
+    double fx,double fz,double step,double cx,double cz,bool erosion,bool include_native_band) {
     if(m.hydraulic || !(step>0 && step<m.source_res) || h.H!=t.H || h.W!=t.W || h.H!=land.H || h.W!=land.W ||
        !std::isfinite(step+fx+fz+cx+cz))throw std::invalid_argument("rock detail: inconsistent source grids");
     auto sample=[&](double x,double z){
         const double row=(z-fz)/step,col=(x-fx)/step;const int i=int(std::floor(row)),j=int(std::floor(col));
         for(int di=0;di<2;++di)for(int dj=0;dj<2;++dj)
             if(!land.in(i+di,j+dj) || land(i+di,j+dj)!=1)return std::array<double,2>{NAN,NAN};
-        return std::array<double,2>{sample_source_grid(h,land,row,col,1,true,false),sample_source_grid(t,land,row,col,1,true,false)};
+        return std::array<double,2>{sample_source_grid(h,land,row,col,1,!include_native_band,false),
+                                    sample_source_grid(t,land,row,col,1,!include_native_band,false)};
     };
+    auto key_of=[](int i,int j){return (uint64_t(uint32_t(i))<<32)|uint32_t(j);};
+    if(include_native_band) {
+        // The two maps may disagree in datum and regional tilt. Register them
+        // on their common coarse support, then transfer only the independently
+        // resolved relief. A separable 1:2:1 average exactly reproduces affine
+        // offsets and spans the nearest neighbours on the native lattice.
+        std::unordered_map<uint64_t,double> difference,trend;
+        auto contrast=[&](const std::array<double,2>& a){return erosion?a[0]-a[1]:a[0];};
+        for(const auto& n:m.nodes) {
+            const double x=(n.x-cx)/m.source_res,y=(n.z-cz)/m.source_res;
+            const int j=int(std::lround(x)),i=int(std::lround(y));
+            if(std::abs(x-j)>1e-8 || std::abs(y-i)>1e-8)continue;
+            const auto observation=sample(n.x,n.z);
+            if(std::isfinite(observation[0]+observation[1]))
+                difference[key_of(i,j)]=contrast(observation)-(erosion?n.rock-n.top:n.rock);
+        }
+        auto coarse_trend=[&](int i,int j) {
+            const auto key=key_of(i,j);
+            auto cached=trend.find(key);if(cached!=trend.end())return cached->second;
+            double total=0.;
+            for(int di=-1;di<=1;++di)for(int dj=-1;dj<=1;++dj) {
+                auto v=difference.find(key_of(i+di,j+dj));
+                if(v==difference.end())return std::numeric_limits<double>::quiet_NaN();
+                total+=(di==0?2.:1.)*(dj==0?2.:1.)*v->second;
+            }
+            trend.emplace(key,total/16.);return total/16.;
+        };
+        RockDetailLedger out;std::vector<double> dz(m.nodes.size());double area=0.;
+        for(size_t k=0;k<m.nodes.size();++k) {
+            const auto& n=m.nodes[k];if(n.boundary)continue;
+            const double x=(n.x-cx)/m.source_res,y=(n.z-cz)/m.source_res;
+            const int j=int(std::floor(x)),i=int(std::floor(y));const double u=x-j,v=y-i;
+            const double weights[]={(1.-u)*(1.-v),u*(1.-v),(1.-u)*v,u*v};
+            const auto observation=sample(n.x,n.z);double regional_offset=0.;
+            for(int c=0;c<4;++c)if(weights[c]>0)regional_offset+=weights[c]*coarse_trend(i+c/2,j+c%2);
+            if(!std::isfinite(regional_offset+observation[0]+observation[1])){++out.missing_overlap_nodes;continue;}
+            dz[k]=std::max(n.floor-n.rock,contrast(observation)-(erosion?n.rock-n.top:n.rock)-regional_offset);
+            area+=n.area;
+        }
+        return balance(m,dz,out,area);
+    }
     std::unordered_map<uint64_t,std::array<double,2>> corners;
     auto corner=[&](int i,int j){
-        const auto key=(uint64_t(uint32_t(i))<<32)|uint32_t(j);
+        const auto key=key_of(i,j);
         auto it=corners.find(key);if(it!=corners.end())return it->second;
         const auto v=sample(cx+j*m.source_res,cz+i*m.source_res);corners.emplace(key,v);return v;
     };
@@ -73,5 +116,56 @@ RockDetailLedger common_early_rock(LocalMesh& m,const std::vector<double>& first
         area+=n.area;
     }
     return balance(m,dz,{},area);
+}
+
+RockDetailLedger condition_exposed_basin_rock(LocalMesh& m,const std::vector<double>& first,const std::vector<double>& second,
+                                              const LocalMesh& pilot,double cover_scale) {
+    const size_t n=m.nodes.size();
+    if(m.hydraulic || pilot.hydraulic || m.source_res!=pilot.source_res || pilot.nodes.size()!=n ||
+       first.size()!=n || second.size()!=n || !(cover_scale>0 && std::isfinite(cover_scale)))
+        throw std::invalid_argument("exposed basin rock: incompatible reference or observations");
+    std::vector<double> ground(n),wet_area(n),delta(n);
+    for(size_t k=0;k<n;++k) {
+        const auto& before=m.nodes[k];const auto& after=pilot.nodes[k];
+        if(before.x!=after.x || before.z!=after.z || before.source_cell!=after.source_cell || before.area!=after.area ||
+           !std::isfinite(first[k]+second[k]) || first[k]<before.floor-1e-8 || second[k]<before.floor-1e-8)
+            throw std::invalid_argument("exposed basin rock: source columns differ");
+        ground[k]=after.rock+after.soil;
+    }
+    const auto escape=local_escape_levels(pilot,ground);
+    for(const auto& t:pilot.triangles) {
+        const int ids[]={t.a,t.b,t.c};double sill=std::numeric_limits<double>::infinity();
+        for(int v:ids)if(escape[v]>ground[v])sill=std::min(sill,escape[v]);
+        if(!std::isfinite(sill))continue;
+        const auto area=local_wet_vertex_areas(t,{ground[t.a],ground[t.b],ground[t.c]},sill);
+        for(int j=0;j<3;++j)wet_area[ids[j]]+=area[j];
+    }
+    // Use the pilot only to locate rock that can be exposed in a basin. Two
+    // independent early surveys supply the proposed relief; neither weather
+    // nor water depth is fed back as a prescribed elevation.
+    std::unordered_map<int,std::array<double,2>> budget;
+    double support=0.;
+    for(size_t k=0;k<n;++k) {
+        const auto& c=m.nodes[k];if(c.boundary || wet_area[k]<=0 || !(c.area>0))continue;
+        const double a=first[k]-c.rock,b=second[k]-c.rock;
+        if(a*b<=0)continue;
+        const double exposed=std::exp(-pilot.nodes[k].soil/cover_scale);
+        delta[k]=std::max(c.floor-c.rock,std::copysign(std::min(std::abs(a),std::abs(b)),a)*
+                                std::min(1.,wet_area[k]/c.area)*exposed);
+        budget[c.source_cell][delta[k]>0?0:1]+=std::abs(delta[k])*c.area;
+        support+=c.area;
+    }
+    double unused_positive=0.,unused_negative=0.;
+    for(const auto& entry:budget) {
+        const auto& v=entry.second;const double paired=std::min(v[0],v[1]);
+        unused_positive+=v[0]-paired;unused_negative+=v[1]-paired;
+    }
+    for(size_t k=0;k<n;++k)if(delta[k]!=0.) {
+        const auto& v=budget.at(m.nodes[k].source_cell);
+        delta[k]*=std::min(v[0],v[1])/v[delta[k]>0?0:1];
+    }
+    auto result=balance(m,delta,{},support);
+    result.unused_positive_m3+=unused_positive;result.unused_negative_m3+=unused_negative;
+    return result;
 }
 }
