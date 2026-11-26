@@ -1100,6 +1100,7 @@ void bind_island(nb::module_& m) {
         const NodeInputs ni=inp_from(inp);PlanetView pv_tmp;Config c_tmp;
         const auto& pv=pv_of(planet,pv_tmp);const auto& c=cfg_of(cfg,c_tmp);
         size_t land=0,invalid_ground=0,river_points=0,invalid_river=0,stems=0,lakes=0,drawn=0,invalid_lake=0,wet_cells=0;
+        size_t flow_basins=0,daily_samples=0,invalid_basin_references=0,invalid_daily_values=0;
         int islands=0,cycles=0;double worst_balance=0.,resolution=0.;
         {
             nb::gil_scoped_release release;
@@ -1109,6 +1110,14 @@ void bind_island(nb::module_& m) {
                 ++land;if(!std::isfinite(g.height.v[i]))++invalid_ground;
             }
             const auto& r=g.rnet;river_points=r.cell.size();stems=r.segs.size();
+            flow_basins=r.basins.size();
+            for(const auto& seg:r.segs)
+                if(seg.basin < -1 || (seg.basin>=0 && size_t(seg.basin)>=flow_basins))++invalid_basin_references;
+            for(const auto& basin:r.basins) {
+                if(basin.index.size()!=g.weather.day.size())++invalid_basin_references;
+                daily_samples+=basin.index.size();
+                for(double value:basin.index)if(!(value>=0. && std::isfinite(value)))++invalid_daily_values;
+            }
             for(const auto* column:{&r.surf,&r.bed,&r.w,&r.d,&r.w_mean,&r.d_mean})
                 if(column->size()!=river_points)throw std::runtime_error("water source audit: incomplete river section");
             for(size_t i=0;i<river_points;++i) {
@@ -1136,6 +1145,8 @@ void bind_island(nb::module_& m) {
         }
         nb::dict out;out["islands"]=islands;out["land_cells"]=land;out["resolution_m"]=resolution;
         out["river_stems"]=stems;out["river_points"]=river_points;out["basins"]=lakes;out["drawn_lakes"]=drawn;
+        out["flow_basins"]=flow_basins;out["daily_flow_samples"]=daily_samples;
+        out["invalid_basin_references"]=invalid_basin_references;out["invalid_daily_flow"]=invalid_daily_values;
         out["wet_basin_cells"]=wet_cells;out["invalid_ground"]=invalid_ground;out["invalid_river"]=invalid_river;
         out["invalid_lake"]=invalid_lake;out["cycles_cut"]=cycles;out["maximum_relative_water_residual"]=worst_balance;
         return out;
