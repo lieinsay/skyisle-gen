@@ -54,4 +54,120 @@ LocalTerrainProjection local_project_terrain(const LocalMesh& parent,LocalMesh& 
     target.porosity=parent.porosity;
     return out;
 }
+
+RegisteredRockProjection apply_registered_rock(const LocalMesh& survey,const std::vector<double>& correction,LocalMesh& target) {
+    if(survey.island!=target.island || survey.source_res!=target.source_res || survey.hydraulic || target.hydraulic ||
+       correction.size()!=survey.nodes.size())throw std::invalid_argument("registered rock: incompatible survey");
+    struct Quad {
+        std::vector<int> source,target_faces;
+        double area=0,target_area=0,expected=0,got=0,absolute=0,up=0,down=0,factor=0;
+    };
+    std::unordered_map<int,Quad> quads;
+    for(size_t k=0;k<correction.size();++k) {
+        if(!std::isfinite(correction[k]) || (survey.nodes[k].boundary && correction[k]!=0.))
+            throw std::invalid_argument("registered rock: invalid source adjustment");
+    }
+    for(size_t i=0;i<survey.triangles.size();++i) {
+        const auto& t=survey.triangles[i];auto& q=quads[survey.cells[t.cell].source_cell];
+        q.source.push_back(int(i));q.area+=t.area;
+        for(int id:{t.a,t.b,t.c}){q.expected+=t.area*correction[id]/3.;q.absolute+=t.area*std::abs(correction[id])/3.;}
+    }
+    struct Sample {double delta=0,lo=0,hi=0;int owner=-1;bool measured=false;};
+    std::vector<Sample> values(target.nodes.size());
+    std::vector<bool> shared(survey.nodes.size(),false);
+    for(size_t i=0;i<target.triangles.size();++i) {
+        const auto& t=target.triangles[i];
+        const int cell=target.cells[t.cell].source_cell;const auto found=quads.find(cell);
+        if(found==quads.end())throw std::invalid_argument("registered rock: unmatched target support");
+        auto& q=found->second;q.target_area+=t.area;q.target_faces.push_back(int(i));
+        for(int id:{t.a,t.b,t.c}) {
+            auto& p=values[id];const auto& n=target.nodes[id];
+            if(p.owner==-1) {
+                bool covered=false;
+                for(int j:q.source) {
+                    const auto& src=survey.triangles[j];auto weight=vertex_basis(survey,src,n);
+                    if(!inside(weight))continue;
+                    const double d[]={correction[src.a],correction[src.b],correction[src.c]};
+                    for(auto& v:weight)v=std::clamp(v,0.,1.);
+                    const double sum=weight[0]+weight[1]+weight[2];
+                    p.delta=(weight[0]*d[0]+weight[1]*d[1]+weight[2]*d[2])/sum;
+                    p.lo=std::max(n.floor-n.rock,std::min({d[0],d[1],d[2]}));
+                    p.hi=std::max({d[0],d[1],d[2]});
+                    const auto largest=std::max_element(weight.begin(),weight.end());
+                    p.measured=*largest>=1.-1e-10;
+                    if(p.measured)shared[std::array<int,3>{src.a,src.b,src.c}[largest-weight.begin()]]=true;
+                    if(p.lo>p.hi+1e-8 || (p.measured && p.delta<p.lo-1e-8))
+                        throw std::invalid_argument("registered rock: adjustment crosses the rock floor");
+                    p.delta=std::clamp(p.delta,std::min(p.lo,p.hi),p.hi);
+                    p.owner=cell;covered=true;break;
+                }
+                if(!covered)throw std::invalid_argument("registered rock: target vertex outside survey");
+            } else if(p.owner!=cell)p.owner=-2;
+            q.got+=t.area*p.delta/3.;
+        }
+    }
+    // Different adaptive transition diagonals need not be nested away from a
+    // surveyed outcrop. Remap the adjustment alone. On a nonmatching support,
+    // only unmeasured interior nodes may compensate a volume discrepancy, and
+    // only within the measured local range. Shared vertices remain exact.
+    for(size_t i=0;i<values.size();++i) {
+        const auto& p=values[i];if(p.owner<0 || p.measured || target.nodes[i].boundary)continue;
+        auto& q=quads.at(p.owner);const double a=target.nodes[i].area;
+        q.up+=(p.hi-p.delta)*a;q.down+=(p.delta-p.lo)*a;
+    }
+    RegisteredRockProjection result;
+    for(auto& item:quads) {
+        auto& q=item.second;
+        if(std::abs(q.area-q.target_area)>1e-9*std::max(1.,q.area))
+            throw std::invalid_argument("registered rock: different source and target footprints");
+        const double error=q.expected-q.got,tol=1e-7+1e-10*q.absolute;
+        if(std::abs(error)>tol) {
+            const double room=error>0?q.up:q.down;
+            if(room<=0. || std::abs(error)>room+tol)
+                throw std::invalid_argument("registered rock: target lacks interior support for conservative transfer");
+            q.factor=std::clamp(error/room,-1.,1.);++result.adjusted_quads;
+        }
+        q.got=0.;
+    }
+    for(size_t i=0;i<values.size();++i) {
+        auto& p=values[i];const auto& n=target.nodes[i];
+        if(p.owner==-1 || (n.boundary && std::abs(p.delta)>1e-8))
+            throw std::invalid_argument("registered rock: target boundary differs");
+        if(p.owner>=0 && !p.measured && !n.boundary) {
+            const double f=quads.at(p.owner).factor;
+            const double adjustment=f*(f>0?p.hi-p.delta:p.delta-p.lo);
+            p.delta+=adjustment;
+            result.maximum_redistribution_m=std::max(result.maximum_redistribution_m,std::abs(adjustment));
+        }
+    }
+    for(const auto& t:target.triangles) {
+        auto& q=quads.at(target.cells[t.cell].source_cell);
+        for(int id:{t.a,t.b,t.c})q.got+=t.area*values[id].delta/3.;
+    }
+    for(const auto& item:quads) {
+        const auto& q=item.second;const double error=std::abs(q.expected-q.got);
+        if(error>1e-7+1e-10*q.absolute)throw std::runtime_error("registered rock: unclosed native rock budget");
+        result.max_native_volume_error_m3=std::max(result.max_native_volume_error_m3,error);
+    }
+    // Even a conservative coarsening may cancel two neighbouring outcrops. Every
+    // original observation must be recoverable on the target's linear surface.
+    for(const auto& t:survey.triangles)for(int id:{t.a,t.b,t.c}) {
+        if(shared[id])continue;
+        const auto& p=survey.nodes[id];
+        const auto& q=quads.at(survey.cells[t.cell].source_cell);
+        bool found=false;
+        for(int i:q.target_faces) {
+            const auto& face=target.triangles[i];const auto w=vertex_basis(target,face,p);
+            if(!inside(w))continue;
+            const double actual=w[0]*values[face.a].delta+w[1]*values[face.b].delta+w[2]*values[face.c].delta;
+            if(std::abs(actual-correction[id])>1e-8)
+                throw std::invalid_argument("registered rock: target cannot represent an original observation");
+            found=true;break;
+        }
+        if(!found)throw std::invalid_argument("registered rock: missing original observation");
+        shared[id]=true;
+    }
+    for(size_t i=0;i<values.size();++i)target.nodes[i].rock+=values[i].delta;
+    return result;
+}
 }

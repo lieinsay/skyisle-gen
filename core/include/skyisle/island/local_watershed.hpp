@@ -47,6 +47,11 @@ struct LocalTerrainProjection {
     double max_quad_rock_error_m3=0,max_quad_soil_error_m3=0;
 };
 LocalTerrainProjection local_project_terrain(const LocalMesh& parent,LocalMesh& target);
+struct RegisteredRockProjection {
+    double max_native_volume_error_m3=0,maximum_redistribution_m=0;
+    size_t adjusted_quads=0;
+};
+RegisteredRockProjection apply_registered_rock(const LocalMesh& survey,const std::vector<double>& correction,LocalMesh& target);
 struct LocalRoute {
     std::vector<int> receiver,order,secondary;
     std::vector<double> filled,length,water,secondary_fraction;

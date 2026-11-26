@@ -149,6 +149,12 @@ void bind_local_watershed(nb::module_& module) {
             nb::dict out;out["vertices"]=to_np(std::move(ids),{p.vertices.size(),3});out["weights"]=to_np(std::move(w),{p.weights.size(),3});
             out["max_quad_rock_error_m3"]=p.max_quad_rock_error_m3;out["max_quad_soil_error_m3"]=p.max_quad_soil_error_m3;return out;})
         .def("node_lith",[](const LocalMesh&m){std::vector<uint8_t>lith;for(const auto&v:m.nodes)lith.push_back(uint8_t(lith_at(v.rock,v.top,v.floor,m.strat)));return arr(lith);})
+        .def("apply_registered_rock",[](LocalMesh& target,const LocalMesh& source,nb::handle values){
+            const auto change=anyvec<double>(values);RegisteredRockProjection result;
+            {nb::gil_scoped_release release;result=apply_registered_rock(source,change,target);}
+            nb::dict r;r["max_native_volume_error_m3"]=result.max_native_volume_error_m3;
+            r["maximum_redistribution_m"]=result.maximum_redistribution_m;r["adjusted_quads"]=result.adjusted_quads;return r;
+        },nb::arg("source"),nb::arg("correction_m"))
         .def("condition_early_rock",[](LocalMesh&m,ArrD2 height,ArrD2 top,ArrS2 mask,double fx,double fz,double step,double cx,double cz,bool erosion,bool include_native_band){
             const auto h=grid_from(height),t=grid_from(top);Grid<int16_t> land(int(mask.shape(0)),int(mask.shape(1)));std::copy(mask.data(),mask.data()+mask.size(),land.v.begin());
             RockDetailLedger r;{nb::gil_scoped_release release;r=condition_early_rock(m,h,t,land,fx,fz,step,cx,cz,erosion,include_native_band);}

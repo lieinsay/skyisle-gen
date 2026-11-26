@@ -17,6 +17,47 @@ def fixture(refinement,height=None,levels=None,column_shift=None):
     if column_shift is not None:initial['column_shift_m']=column_shift
     return _core.local_mesh_create(initial,pilot,layer,0,refinement,dict(res_m=100.,x0_km=0.,y0_km=0.)).hydraulic_mesh()
 
+
+def test_registered_rock_correction_keeps_observations_when_simulation_grid_changes():
+    def solid(res):
+        s=fixture(res,levels=np.full((6,6),res,dtype=np.uint8)).state()
+        s['hydraulic']=False
+        return _core.local_mesh_restore(s)
+    reference=solid(2);s=reference.state();v=s['nodes']
+    d=np.maximum(0.,1.-np.linalg.norm(v[:,:2]-[350.,350.],axis=1)/80.)*3.
+    d-=np.maximum(0.,1.-np.linalg.norm(v[:,:2]-[450.,350.],axis=1)/80.)*3.
+    for res in (2,4,8):
+        target=solid(res);before=target.state()['nodes'].copy()
+        report=target.apply_registered_rock(reference,d)
+        after=target.state()['nodes'];change=after[:,2]-before[:,2]
+        lookup={tuple(p):i for i,p in enumerate(after[:,:2])}
+        np.testing.assert_allclose(change[[lookup[tuple(p)] for p in v[:,:2]]],d,atol=1e-10)
+        np.testing.assert_array_equal(after[:,3:],before[:,3:])
+        assert abs(change@after[:,6]-d@v[:,6])<1e-6
+        assert report['max_native_volume_error_m3']<1e-6
+    with pytest.raises(ValueError):solid(4).apply_registered_rock(reference,d[:-1])
+
+def test_registered_outcrops_survive_an_adaptive_transition_and_reject_lossy_coarsening():
+    def solid(levels):
+        state=fixture(int(levels.max()),levels=levels).state()
+        state['hydraulic']=False
+        return _core.local_mesh_restore(state)
+    levels=np.ones((6,6),np.uint8);levels[2:4,2:4]=4
+    reference=solid(levels);points=reference.state()['nodes']
+    delta=np.sin(points[:,0]/55.)*np.cos(points[:,1]/63.);delta[points[:,12]>0]=0.
+    fine=solid(np.maximum(levels,2));before=fine.state()['nodes']
+    transfer=fine.apply_registered_rock(reference,delta)
+    after=fine.state()['nodes']
+    assert transfer['adjusted_quads']>0 and transfer['max_native_volume_error_m3']<1e-7
+    lookup={tuple(p):i for i,p in enumerate(after[:,:2])}
+    shared=[(i,lookup[tuple(p)]) for i,p in enumerate(points[:,:2]) if tuple(p) in lookup]
+    i,j=np.array(shared).T
+    np.testing.assert_allclose(after[j,2]-before[j,2],delta[i],rtol=0.,atol=1e-10)
+    np.testing.assert_array_equal(before[:,3:],after[:,3:])
+    coarse=solid(np.ones_like(levels));original=coarse.state()['nodes']
+    with pytest.raises(ValueError):coarse.apply_registered_rock(reference,delta)
+    np.testing.assert_array_equal(coarse.state()['nodes'],original)
+
 def config():
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
     c=copy.deepcopy(c);c['surface'].update(window_yr=1000.,dt_yr=100.,slide_return_yr=0.)
