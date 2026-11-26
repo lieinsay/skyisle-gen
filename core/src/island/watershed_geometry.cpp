@@ -68,17 +68,19 @@ std::vector<WaterBedFace> watershed_strip_faces(const GridD& h,const Grid<int16_
     }
     return out;
 }
+void append_wet_faces(const WaterBedFace& f,double minimum_depth,std::vector<WaterBedFace>& out) {
+    std::array<WaterBedVertex,4> polygon;size_t count=0;
+    for(int k=0;k<3;++k) {
+        const auto& a=f.v[k];const auto& b=f.v[(k+1)%3];
+        const double da=a.stage-a.bed-minimum_depth,db=b.stage-b.bed-minimum_depth;
+        if(da>0)polygon[count++]=a;
+        if((da>0)!=(db>0))polygon[count++]=mix(a,b,da/(da-db));
+    }
+    for(size_t j=1;j+1<count;++j){out.push_back(f);out.back().v={polygon[0],polygon[j],polygon[j+1]};}
+}
 std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces) {
     std::vector<WaterBedFace> out;
-    for(const auto& f:faces) {
-        std::vector<WaterBedVertex> p;
-        for(int k=0;k<3;++k) {
-            const auto&a=f.v[k];const auto&b=f.v[(k+1)%3];const double da=a.stage-a.bed,db=b.stage-b.bed;
-            if(da>0)p.push_back(a);
-            if((da>0 && db<=0)||(da<=0 && db>0))p.push_back(mix(a,b,da/(da-db)));
-        }
-        for(size_t j=1;j+1<p.size();++j){out.push_back(f);out.back().v={p[0],p[j],p[j+1]};}
-    }
+    for(const auto& f:faces)append_wet_faces(f,0.,out);
     return out;
 }
 std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>& faces) {
@@ -150,15 +152,16 @@ std::vector<size_t> WatershedGeometry::query_faces(double xmin,double zmin,doubl
     for(int c=int(std::floor(xmin/bucket_m));c<=int(std::floor(xmax/bucket_m));++c){const auto it=buckets.find(key(c,r));if(it!=buckets.end())out.insert(out.end(),it->second.begin(),it->second.end());}
     std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;
 }
-bool WatershedGeometry::set_terrain_appearance(std::vector<std::array<float,5>> vertices,std::vector<std::array<uint32_t,3>> indices) {
-    if(indices.size()!=faces.size() || vertices.empty())return false;
+bool WatershedGeometry::set_terrain_appearance(std::vector<std::array<float,5>> vertices,std::vector<std::array<uint32_t,3>> indices,double cover_scale) {
+    if(indices.size()!=faces.size() || vertices.empty() || !std::isfinite(cover_scale) || cover_scale<0)return false;
     for(const auto& v:vertices) {
         const double length=std::hypot(double(v[0]),double(v[1]),double(v[2]));
         if(!std::isfinite(length) || std::fabs(length-1.)>1e-5 || v[1]<0 ||
-           !(v[3]>=0 && v[4]>=0 && double(v[3])+v[4]<=1.+1e-6))return false;
+           !std::isfinite(v[3]) || !std::isfinite(v[4]) || v[3]<0 || v[4]<0)return false;
+        if(cover_scale>0 ? v[4]>v[3] : double(v[3])+v[4]>1.+1e-6)return false;
     }
     for(const auto& ix:indices)for(uint32_t k:ix)if(k>=vertices.size())return false;
-    terrain_vertices=std::move(vertices);terrain_indices=std::move(indices);return true;
+    terrain_vertices=std::move(vertices);terrain_indices=std::move(indices);cover_scale_m=cover_scale;return true;
 }
 double WatershedGeometry::ground(double x,double z,int island,std::array<float,5>* appearance) const {
     if(appearance)*appearance={0,0,0,-1,0};
@@ -179,6 +182,12 @@ double WatershedGeometry::ground(double x,double z,int island,std::array<float,5
         }
         auto& v=*appearance;const double length=std::hypot(double(v[0]),double(v[1]),double(v[2]));
         if(length>0)for(size_t k=0;k<3;++k)v[k]=float(v[k]/length);
+        if(cover_scale_m>0) {
+            const double soil=std::max(0.,double(v[3]));
+            const double covered=-std::expm1(-soil/cover_scale_m);
+            v[3]=float(1.-covered);
+            v[4]=float(soil>0 ? covered*v[4]/soil : 0.);
+        }
         v[3]=std::clamp(v[3],0.f,1.f);v[4]=std::clamp(v[4],0.f,1.f-v[3]);
     }
     return y;

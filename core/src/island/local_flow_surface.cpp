@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace skyisle::island {
@@ -42,6 +43,75 @@ void observe(SurfaceCell& cell, const SurfaceCell& other, double dh, double flux
     cell.transport_x+=flux*(other.x-cell.x);
     cell.transport_z+=flux*(other.z-cell.z);
     if (flux>0 && slope_drop<0) cell.downhill_drop=std::max(cell.downhill_drop,-dh);
+}
+
+// A supported pool face is submerged on both sides by more than the observed
+// head difference. A slope reconstruction may improve continuity there but
+// cannot introduce an extra step or remove the only shared wet interval.
+void preserve_submerged_edges(const LocalMesh& m,const std::vector<double>& head,
+                              std::vector<WaterBedFace>& result) {
+    if(std::none_of(result.begin(),result.end(),[](const auto& f){return f.kind==3;}))return;
+    std::vector<int> first(m.edges.size(),-1),parent(m.cells.size());
+    std::vector<uint8_t> restore(m.cells.size(),0);
+    std::iota(parent.begin(),parent.end(),0);
+    auto root=[&](int i) {
+        while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
+        return i;
+    };
+    auto levels=[&](int ti,int corner,int start) {
+        const auto& tri=m.triangles[ti];const int ids[]={tri.a,tri.b,tri.c};
+        const auto& v=result[ti].v;
+        std::array<double,2> z={v[corner].stage,v[(corner+1)%3].stage};
+        if(ids[corner]!=start)std::swap(z[0],z[1]);
+        return z;
+    };
+    auto wet_span=[](double d0,double d1,double& lo,double& hi) {
+        if(d0<=0 && d1<=0){hi=lo;return;}
+        if(d0<=0)lo=std::max(lo,d0/(d0-d1));
+        if(d1<=0)hi=std::min(hi,d0/(d0-d1));
+    };
+    for(int ti=0;ti<int(m.triangles.size());++ti) {
+        const auto& t=m.triangles[ti];const int ids[]={t.a,t.b,t.c};
+        for(int k=0;k<3;++k) {
+            const int u=ids[k],v=ids[(k+1)%3];
+            const auto it=std::find(m.adjacent.begin()+m.offsets[u],m.adjacent.begin()+m.offsets[u+1],v);
+            if(it==m.adjacent.begin()+m.offsets[u+1])throw std::invalid_argument("flow surface: missing shared bed edge");
+            const int edge=m.edge_index[size_t(it-m.adjacent.begin())];
+            if(first[edge]<0){first[edge]=3*ti+k;continue;}
+            const int other=first[edge]/3;
+            const bool slope_a=result[ti].kind==3,slope_b=result[other].kind==3;
+            if(!slope_a && !slope_b)continue;
+            const int a=t.cell,b=m.triangles[other].cell;
+            const double z0=m.nodes[u].rock+m.nodes[u].soil,z1=m.nodes[v].rock+m.nodes[v].soil;
+            const double common=std::min(head[a],head[b]),drop=std::abs(head[a]-head[b]);
+            if(common-std::min(z0,z1)<=drop)continue;
+            int ra=root(a),rb=root(b);
+            // Two mutually wet tilted controls must be restored together if a
+            // third neighbour anchors one of them. Fixed controls do not link
+            // otherwise independent tributaries. The result is order independent.
+            if(slope_a && slope_b && ra!=rb) {
+                parent[rb]=ra;restore[ra]|=restore[rb];rb=ra;
+            }
+            const auto left=levels(ti,k,u),right=levels(other,first[edge]%3,u);
+            const double d0=left[0]-right[0],d1=left[1]-right[1];
+            double lo=0.,hi=1.;
+            wet_span(common-z0,common-z1,lo,hi);
+            const double jump=std::max(std::abs(d0+(d1-d0)*lo),std::abs(d0+(d1-d0)*hi));
+            const double roundoff=128.*std::numeric_limits<double>::epsilon()*std::max({1.,std::abs(head[a]),std::abs(head[b])});
+            lo=0.;hi=1.;
+            wet_span(left[0]-z0,left[1]-z1,lo,hi);
+            wet_span(right[0]-z0,right[1]-z1,lo,hi);
+            if(jump>drop+roundoff || hi<=lo) {
+                if(slope_a)restore[ra]=1;
+                if(slope_b)restore[rb]=1;
+            }
+        }
+    }
+    for(size_t i=0;i<result.size();++i) {
+        auto& f=result[i];const int cell=m.triangles[i].cell;
+        if(f.kind!=3 || !restore[root(cell)])continue;
+        f.kind=1;for(auto& v:f.v)v.stage=head[cell];
+    }
 }
 }
 
@@ -163,6 +233,7 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
             for (auto& v:face.v) v.stage=v.bed+depth;
         }
     }
+    preserve_submerged_edges(m,head,result);
     return result;
 }
 

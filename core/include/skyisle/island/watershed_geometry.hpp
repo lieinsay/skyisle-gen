@@ -16,18 +16,23 @@ std::vector<WaterBedFace> watershed_strip_faces(const GridD& background,const Gr
     double x0,double z0,double res,const std::vector<SourceShape>& sections,
     const std::vector<std::array<int32_t,2>>& edges,const std::vector<double>& stages);
 std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces);
+// Clip the footprint at a depth while retaining the original bed and stage.
+void append_wet_faces(const WaterBedFace& face,double minimum_depth,std::vector<WaterBedFace>& out);
 std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>& faces);
 class WatershedGeometry {
     std::unordered_map<int64_t,std::vector<size_t>> buckets;
     double bucket_m=10;
     std::vector<std::array<float,5>> terrain_vertices;
     std::vector<std::array<uint32_t,3>> terrain_indices;
+    double cover_scale_m=0;
 public:
     GridD background;Grid<int16_t> islands;
     double x0=0,z0=0,res=100;
     std::vector<WaterBedFace> faces;
     void index();
-    bool set_terrain_appearance(std::vector<std::array<float,5>> vertices,std::vector<std::array<uint32_t,3>> indices);
+    // A positive scale selects soil and transported thicknesses (m); legacy
+    // fields already contain exposed-rock and fluvial fractions.
+    bool set_terrain_appearance(std::vector<std::array<float,5>> vertices,std::vector<std::array<uint32_t,3>> indices,double cover_scale=0);
     // Spatial candidates in original face order; callers retain exact clipping.
     std::vector<size_t> query_faces(double xmin,double zmin,double xmax,double zmax) const;
     double ground(double x,double z,int island,std::array<float,5>* appearance=nullptr) const;

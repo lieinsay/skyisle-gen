@@ -134,6 +134,33 @@ def test_a_straight_rock_crest_is_lit_uniformly_along_its_length():
     np.testing.assert_allclose(at(375., 325.), on_edge, atol=1e-6)
 
 
+def test_reconstruction_at_multiple_outlets_cannot_tear_a_submerged_common_edge():
+    row, col = np.indices((7, 7))
+    mesh = fixture(2, 100.+4.*col+1.5*row, levels=np.full((6, 6), 2, dtype=np.uint8))
+    state = mesh.state()
+    t = state['triangles']; center=state['cell_metrics'][:, :2]
+    a, b = state['faces'][:, :2].T
+    head = np.maximum(mesh.dry_levels()+.02, 111.+np.minimum(0.,center[:,1]-350.)*.03+center[:,0]*1e-8)
+    volume = stored(state,head[t[:,3]])
+    edges = np.flatnonzero(b>=0);flux=np.zeros(len(a));low=np.zeros(len(edges))
+    flux[edges]=mesh.face_discharges(edges,head[a[edges]],low,head[b[edges]],low,.04)
+    output=mesh.flow_surface_geometry(head,volume,flux)[:,2:].reshape(-1,3,4)
+    pairs={}
+    for i,(v0,v1,v2,owner) in enumerate(t):
+        for p,q,u,v in [(0,1,v0,v1),(1,2,v1,v2),(2,0,v2,v0)]:
+            pairs.setdefault(tuple(sorted((u,v))),[]).append((owner,output[i,[p,q],3].mean()))
+    bed=state['nodes'][:,2:4].sum(1);tested=0
+    for (u,v),pair in pairs.items():
+        if len(pair)!=2:continue
+        (i,stage_i),(j,stage_j)=pair
+        difference=abs(head[i]-head[j])
+        if min(head[i],head[j])-.5*(bed[u]+bed[v])<=difference:continue
+        tested+=1
+        assert abs(stage_i-stage_j)<=difference+1e-8
+    assert tested>0
+    np.testing.assert_allclose(stored(state,output[:,:,3]),volume,atol=1e-8)
+
+
 def test_dry_divide_between_flowing_slopes_stays_dry_and_each_cell_keeps_its_water():
     row,col=np.indices((7,7));mesh=fixture(2,100.+np.minimum(col,6-col)*5.+.01*row)
     s=mesh.state();n=s['nodes'];xy=n[:,:2];z=n[:,2:4].sum(axis=1);tri=s['triangles'];owner=tri[:,3]
