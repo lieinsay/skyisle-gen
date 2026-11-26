@@ -10,11 +10,13 @@ std::vector<std::array<float,5>> local_terrain_appearance(const LocalMesh& mesh,
         throw std::invalid_argument("terrain appearance: missing sediment or invalid exposure scale");
     using Vec=std::array<double,3>;
     std::vector<Vec> sums(mesh.nodes.size());
+    std::vector<bool> rim_vertex(mesh.nodes.size(),false);
     auto edge=[](const LocalNode& from,const LocalNode& to)->Vec {
         return {to.x-from.x,(to.rock+to.soil)-(from.rock+from.soil),to.z-from.z};
     };
     for(const auto& tri:mesh.triangles) {
         const int id[]={tri.a,tri.b,tri.c};
+        rim_vertex[tri.b]=rim_vertex[tri.c]=true;
         const Vec a=edge(mesh.nodes[id[0]],mesh.nodes[id[1]]),b=edge(mesh.nodes[id[0]],mesh.nodes[id[2]]);
         Vec normal{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]};
         const double length=std::hypot(normal[0],normal[1],normal[2]);
@@ -40,6 +42,22 @@ std::vector<std::array<float,5>> local_terrain_appearance(const LocalMesh& mesh,
         const double fluvial=soil>0?(1.-rock)*std::min(1.,deposited/soil):0.;
         result[k]={float(length?n[0]/length:0.),float(length?n[1]/length:1.),float(length?n[2]/length:0.),
                    float(rock),float(fluvial)};
+    }
+    // A Cartesian control is triangulated from its centre, including along
+    // hanging edges. Sample its centre from the same perimeter normal field.
+    // Otherwise a straight crease influences every other row of vertices and
+    // a smooth slope acquires teeth where the four triangles meet.
+    std::fill(sums.begin(),sums.end(),Vec{});
+    for(const auto& tri:mesh.triangles) {
+        if(rim_vertex[tri.a] || mesh.nodes[tri.a].boundary)continue;
+        const auto& b=mesh.nodes[tri.b];const auto& c=mesh.nodes[tri.c];
+        const double span=std::hypot(b.x-c.x,b.z-c.z);
+        for(int axis=0;axis<3;++axis)
+            sums[tri.a][axis]+=span*(result[tri.b][axis]+result[tri.c][axis]);
+    }
+    for(size_t i=0;i<result.size();++i) {
+        const auto& n=sums[i];const double length=std::hypot(n[0],n[1],n[2]);
+        if(length>0)for(int axis=0;axis<3;++axis)result[i][axis]=float(n[axis]/length);
     }
     return result;
 }

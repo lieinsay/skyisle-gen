@@ -93,6 +93,47 @@ def test_deep_throughflow_preserves_its_supported_pool_level():
     np.testing.assert_array_equal(mesh.flow_surface_geometry(head,volume,q),mesh.geometry(head))
 
 
+def test_slow_lake_margin_stays_level_when_a_higher_trickle_enters_it():
+    _, col = np.indices((7, 7))
+    mesh = fixture(2, 100. + 4. * col, levels=np.full((6, 6), 2, dtype=np.uint8))
+    state = mesh.state()
+    triangle = state['triangles']
+    center = state['cell_metrics'][:, :2]
+    a, b, u, v = state['faces'].T
+    lake = 111. + center[:, 0] * 1e-9
+    head = np.maximum(lake, mesh.dry_levels() + .01)
+    volume = stored(state, head[triangle[:, 3]])
+    q = np.zeros(len(a))
+    inside = b >= 0
+    q[inside] = np.sign(head[a[inside]] - head[b[inside]]) * .001
+    z = state['nodes'][:, 2:4].sum(axis=1)
+    owner = triangle[:, 3]
+    # Pool controls on the sloping shore have both submerged and exposed bed.
+    shore = ((head == lake) & (center[:, 0] > 300.) & (center[:, 0] < 350.) &
+             (center[:, 1] > 120.) & (center[:, 1] < 550.))
+    assert shore.any() and np.any(z[triangle[shore[owner], :3]] > head[owner[shore[owner]], None])
+    feeding = inside & (shore[a] | shore[b.clip(min=0)]) & (abs(head[a]-head[b.clip(min=0)]) > .5)
+    assert np.any(feeding & (q != 0))
+    geom = mesh.flow_surface_geometry(head, volume, q)
+    np.testing.assert_array_equal(geom[shore[owner]], mesh.geometry(head)[shore[owner]])
+
+
+def test_a_straight_rock_crest_is_lit_uniformly_along_its_length():
+    _, col = np.indices((7, 7))
+    mesh = fixture(2, 180. - abs(col - 3.) * 40., levels=np.full((6, 6), 2, dtype=np.uint8))
+    state = mesh.state()
+    nodes = state['nodes']
+    normals = mesh.terrain_appearance(np.zeros(len(nodes)), .6)[:, :3]
+    def at(x, z):
+        ids = np.flatnonzero((nodes[:, 0] == x) & (nodes[:, 1] == z))
+        assert len(ids) == 1
+        return normals[ids[0]]
+    # Same cross-slope station on the side of a fan and at its centre.
+    on_edge = at(350., 300.) + at(400., 300.)
+    on_edge /= np.linalg.norm(on_edge)
+    np.testing.assert_allclose(at(375., 325.), on_edge, atol=1e-6)
+
+
 def test_dry_divide_between_flowing_slopes_stays_dry_and_each_cell_keeps_its_water():
     row,col=np.indices((7,7));mesh=fixture(2,100.+np.minimum(col,6-col)*5.+.01*row)
     s=mesh.state();n=s['nodes'];xy=n[:,:2];z=n[:,2:4].sum(axis=1);tri=s['triangles'];owner=tri[:,3]

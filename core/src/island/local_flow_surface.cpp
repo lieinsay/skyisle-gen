@@ -10,9 +10,10 @@ namespace {
 struct SurfaceCell {
     double area=0, x=0, z=0, mean_bed=0, low=std::numeric_limits<double>::infinity();
     double low_x=0, low_z=0, gx=0, gz=0, mean_depth=0;
-    double flat_error=0, slope_error=0, downhill_drop=0, head_difference=0;
+    double flat_error=0, slope_error=0, downhill_drop=0;
+    double outgoing_flux=0, outgoing_flux_drop=0;
     double transport_x=0, transport_z=0, outlet_bed=std::numeric_limits<double>::infinity();
-    bool inflow=false, outflow=false, broken_exchange=false;
+    bool inflow=false, broken_exchange=false;
     std::vector<int> dry_crests;
 };
 
@@ -33,8 +34,11 @@ void observe(SurfaceCell& cell, const SurfaceCell& other, double dh, double flux
     const double w=std::abs(flux);
     cell.flat_error+=w*dh*dh;
     cell.slope_error+=w*(slope_drop-dh)*(slope_drop-dh);
-    cell.head_difference=std::max(cell.head_difference,std::abs(dh));
-    cell.inflow|=flux<0;cell.outflow|=flux>0;
+    cell.inflow|=flux<0;
+    if (flux>0) {
+        cell.outgoing_flux+=flux;
+        cell.outgoing_flux_drop+=flux*std::max(0.,-dh);
+    }
     cell.transport_x+=flux*(other.x-cell.x);
     cell.transport_z+=flux*(other.z-cell.z);
     if (flux>0 && slope_drop<0) cell.downhill_drop=std::max(cell.downhill_drop,-dh);
@@ -112,12 +116,16 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
         // The bed-following (kinematic) surface must explain the observed head
         // differences better than a level pool, and an outgoing head drop must
         // exceed the average column. Otherwise retain the measured pool surface.
+        // Only the receiving water can draw this inventory down. A tiny
+        // tributary entering above the pool contributes no downstream drop.
+        // Weight multiple receiving faces by what actually leaves through them.
+        if (c.outgoing_flux_drop<=c.mean_depth*c.outgoing_flux) continue;
         const bool follows_slope=c.downhill_drop>c.mean_depth && c.slope_error<c.flat_error;
         // Near a common low vertex consecutive representatives can coincide or
         // point across the local gradient. The actual inflow and outflow still
         // witness through-transport. Use it only where the lowest vertex drains
         // at an actual outlet and the head difference exceeds the stored column.
-        const bool broken_runoff=c.broken_exchange && c.inflow && c.outflow && c.low>=c.outlet_bed-1e-9 && c.head_difference>c.mean_depth;
+        const bool broken_runoff=c.broken_exchange && c.inflow && c.low>=c.outlet_bed-1e-9;
         if (!follows_slope && !broken_runoff) continue;
         auto tilt=[&](double x,double z){return c.gx*(x-c.x)+c.gz*(z-c.z);};
         double hi=-std::numeric_limits<double>::infinity(),mean=0;
