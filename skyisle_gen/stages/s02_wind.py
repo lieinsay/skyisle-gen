@@ -65,12 +65,14 @@ def band_id_of(lat: np.ndarray, lon: np.ndarray, bands: dict, band_local: dict |
     return np.where(tier == 0, 0, np.where(north, tier, tier + 4))
 
 
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    c = core()
-    W = c.planet_stage2(c.make_config(planet_config(ctx.cfg)), part(ctx, 1))
-    put_part(ctx, 2, W)
-    a = c.winds_arrays(W)
+def compute(ctx, config):
+    from ..engine import core, part
+    return core().planet_stage2(config, part(ctx, 1))
+
+
+def write(ctx, winds):
+    from ..engine import core
+    a = core().winds_arrays(winds)
     return _write(ctx, a["lats"], a["lons"], a["u"], a["v"], a["band"], a["g_lat"], a["g_lon"], a["g_edge"])
 
 

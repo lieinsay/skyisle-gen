@@ -76,7 +76,7 @@ skyisle_gen/
   engine.py      （P6c / P6d）C++ 桥：行星层配置展平（shared / skeleton / s01–s09 / 槽位表 / 手工特征表；表的数组展成 key.n 与 key.<i>.<子键>）、
                  阶段 key 的 "+cpp"；各步的 C++ 对象按（run, 阶段, key）进程内缓存，没有就从 npz / json 读回（part；⑧ 不读回）
   config.py      TOML 加载/深合并/--set/校验（通过率∈[0,1]、r≤0.98、半衰序 daily≤trade≤migrate≤envoy、eps0>0；engine.backend 只认 cpp）
-  stages/s01…s10 十步；①–⑨ 的 run(ctx) 调 C++（core/src/planet/stage*.cpp）、`_write` 写 npz/json/md + 摘要，⑩ 全在 Python
+  stages/s01…s10 十步；①–⑨ 的 compute 调 C++（core/src/planet/stage*.cpp）、write 写 npz/json/md + 摘要，⑩ 全在 Python
                  ⑨ s09_polity 政治层（第四批 R7：人口、诸邦、采邑、名分/附庸、变法与兼并史），⑩ s10_output 输出（原 ⑨）
   localwind.py   只剩八条局部带界的键与取值（EDGE_KEYS / edge_lats，⑤ 与 check 用）；板块（第三批 2）、岛对风的扰动（第三批 3）、水汽降水（第三批 4）都在 C++（stage3 / stage4.cpp）
   graph.py       CSR、Dijkstra(heapq)、Brandes 抽样介数、弱连通分量 —— check（P6 的反事实介数）/ probe / 操作台的路径用的纯 Python 版，注意 inf 比较；管线里用的是 C++ 版 core/include/skyisle/planet/graph.hpp

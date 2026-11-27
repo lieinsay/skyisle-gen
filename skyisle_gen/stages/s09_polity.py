@@ -64,12 +64,14 @@ def consolidation_stage(years: float, p: dict) -> str:
 
 
 # ---------------------------------------------------------------- 主流程
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    cc = core()
-    Pol = cc.planet_stage9(cc.make_config(planet_config(ctx.cfg)), part(ctx, 3), part(ctx, 4), part(ctx, 5), part(ctx, 6), part(ctx, 7))
-    put_part(ctx, 9, Pol)
-    return _write(ctx, cc.polity_arrays(Pol))
+def compute(ctx, config):
+    from ..engine import core, part
+    return core().planet_stage9(config, part(ctx, 3), part(ctx, 4), part(ctx, 5), part(ctx, 6), part(ctx, 7))
+
+
+def write(ctx, polity):
+    from ..engine import core
+    return _write(ctx, core().polity_arrays(polity))
 
 
 def _write(ctx, R: dict) -> dict:

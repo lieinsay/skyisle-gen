@@ -69,12 +69,14 @@ def node_phi(cfg: dict, planet_bands: dict, lat: np.ndarray, lon: np.ndarray,
     return phis
 
 
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    cc = core()
-    B = cc.planet_stage5(cc.make_config(planet_config(ctx.cfg)), part(ctx, 1), part(ctx, 2), part(ctx, 3), part(ctx, 4))
-    put_part(ctx, 5, B)
-    return _write(ctx, cc.barriers_arrays(B))
+def compute(ctx, config):
+    from ..engine import core, part
+    return core().planet_stage5(config, part(ctx, 1), part(ctx, 2), part(ctx, 3), part(ctx, 4))
+
+
+def write(ctx, barriers):
+    from ..engine import core
+    return _write(ctx, core().barriers_arrays(barriers))
 
 
 def _write(ctx, R: dict) -> dict:

@@ -17,12 +17,14 @@ CLASS_ZH = {"dense": "密接群岛", "medium": "中疏诸岛", "sparse": "稀疏
 KIND_KNN, KIND_FAR, KIND_EXPEDITION, KIND_FALLBACK = 0, 1, 2, 3
 
 
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    c = core()
-    I = c.planet_stage3(c.make_config(planet_config(ctx.cfg)), int(ctx.seed), part(ctx, 1), part(ctx, 2))
-    put_part(ctx, 3, I)
-    return _write(ctx, c.islands_arrays(I))
+def compute(ctx, config):
+    from ..engine import core, part
+    return core().planet_stage3(config, int(ctx.seed), part(ctx, 1), part(ctx, 2))
+
+
+def write(ctx, islands):
+    from ..engine import core
+    return _write(ctx, core().islands_arrays(islands))
 
 
 def _write(ctx, R: dict) -> dict:

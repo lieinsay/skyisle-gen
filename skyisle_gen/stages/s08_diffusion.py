@@ -17,16 +17,18 @@ from .. import MODES
 
 
 # ---------------------------------------------------------------- run
-def run(ctx):
+def compute(ctx, config):
     cfg8 = ctx.section(8)
     if cfg8.get("engine", "field") == "mc":
         raise NotImplementedError(
             "Monte Carlo 引擎为保留接口（docs/12 §七：确定性场版本已足够）。请用 engine='field'")
-    from ..engine import core, part, planet_config, put_part
-    cc = core()
-    D = cc.planet_stage8(cc.make_config(planet_config(ctx.cfg)), int(ctx.seed), part(ctx, 3), part(ctx, 5), part(ctx, 6), part(ctx, 7))
-    put_part(ctx, 8, D)
-    return _write(ctx, _from_cpp(ctx, cc.diffusion_arrays(D)))
+    from ..engine import core, part
+    return core().planet_stage8(config, int(ctx.seed), part(ctx, 3), part(ctx, 5), part(ctx, 6), part(ctx, 7))
+
+
+def write(ctx, diffusion):
+    from ..engine import core
+    return _write(ctx, _from_cpp(ctx, core().diffusion_arrays(diffusion)))
 
 
 def _from_cpp(ctx, D: dict) -> dict:

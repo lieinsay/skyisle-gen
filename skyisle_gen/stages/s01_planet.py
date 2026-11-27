@@ -5,14 +5,15 @@ Python 参考版删于 2026-09-30（git tag python-reference-final，DESIGN-NOTE
 """
 from __future__ import annotations
 
-from ..engine import core, planet_config, put_part
+from ..engine import core
 
 
-def run(ctx):
-    c = core()
-    P = c.planet_stage1(c.make_config(planet_config(ctx.cfg)))
-    put_part(ctx, 1, P)
-    return _write(ctx, c.planet_json(P))
+def compute(ctx, config):
+    return core().planet_stage1(config)
+
+
+def write(ctx, planet):
+    return _write(ctx, core().planet_json(planet))
 
 
 def _write(ctx, out: dict) -> dict:

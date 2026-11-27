@@ -15,12 +15,14 @@ from ..localwind import EDGE_KEYS, edge_lats
 from ..skeleton import year_days
 
 
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    cc = core()
-    Cl = cc.planet_stage4(cc.make_config(planet_config(ctx.cfg)), int(ctx.seed), part(ctx, 1), part(ctx, 2), part(ctx, 3))
-    put_part(ctx, 4, Cl)
-    R = cc.climate_arrays(Cl)
+def compute(ctx, config):
+    from ..engine import core, part
+    return core().planet_stage4(config, int(ctx.seed), part(ctx, 1), part(ctx, 2), part(ctx, 3))
+
+
+def write(ctx, climate):
+    from ..engine import core
+    R = core().climate_arrays(climate)
     R["moisture"] = {"dt_s": round(R.pop("dt_s"), 1), "n_steps": int(R.pop("n_steps"))}
     return _write(ctx, R)
 

@@ -15,12 +15,14 @@ CENTER_IDS = ["north_west", "north_east", "south"]
 CENTER_ZH = {"north_west": "北带西中心", "north_east": "北带东中心", "south": "南带中心"}
 
 
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    cc = core()
-    Ce = cc.planet_stage7(cc.make_config(planet_config(ctx.cfg)), part(ctx, 1), part(ctx, 3), part(ctx, 4), part(ctx, 5), part(ctx, 6))
-    put_part(ctx, 7, Ce)
-    return _write(ctx, cc.centers_arrays(Ce))
+def compute(ctx, config):
+    from ..engine import core, part
+    return core().planet_stage7(config, part(ctx, 1), part(ctx, 3), part(ctx, 4), part(ctx, 5), part(ctx, 6))
+
+
+def write(ctx, centers):
+    from ..engine import core
+    return _write(ctx, core().centers_arrays(centers))
 
 
 def _write(ctx, R: dict) -> dict:

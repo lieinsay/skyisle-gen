@@ -17,7 +17,7 @@ import numpy as np
 
 from . import __version__
 from .config import canonical, dump_toml, section_hash
-from .engine import cpp_key_suffix
+from .engine import CPP_STAGES, core, cpp_key_suffix, planet_config, put_part
 
 STAGES = [
     (1, "s01_planet"),
@@ -116,6 +116,7 @@ def run(cfg: dict, seed: int, out_root: Path, upto: int = 10,
              6: s06_routes, 7: s07_centers, 8: s08_diffusion, 9: s09_polity, 10: s10_output}
 
     chain_broken = False
+    config_for_core = None
     for idx, name in STAGES:
         if idx > upto:
             break
@@ -134,7 +135,17 @@ def run(cfg: dict, seed: int, out_root: Path, upto: int = 10,
         chain_broken = True
         t0 = time.perf_counter()
         log(f"[{name}] running …")
-        summary = impls[idx].run(ctx) or {}
+        # 写到一半失败的阶段不能用上一次的完成标记命中缓存。
+        meta_p.unlink(missing_ok=True)
+        stage = impls[idx]
+        product = None
+        if idx in CPP_STAGES:
+            if config_for_core is None:
+                config_for_core = core().make_config(planet_config(ctx.cfg))
+            product = stage.compute(ctx, config_for_core)
+            summary = stage.write(ctx, product)
+        else:
+            summary = stage.run(ctx) or {}
         dt = time.perf_counter() - t0
         meta = {
             "stage_key": key,
@@ -151,6 +162,8 @@ def run(cfg: dict, seed: int, out_root: Path, upto: int = 10,
             meta["engine"] = "cpp"
         meta_p.write_text(json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=1),
                           encoding="utf-8")
+        if product is not None:
+            put_part(ctx, idx, product)
         line = "; ".join(f"{k}={v}" for k, v in summary.items() if not isinstance(v, (dict, list)))
         log(f"[{name}] done in {dt:.1f}s  {line}")
 

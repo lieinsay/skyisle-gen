@@ -1,7 +1,7 @@
 """行星层的 C++ 桥（docs/PLAN-CORE.md 第六节；行星计划 P6c / P6d）。
 
-①–⑨ 与第三层的算法只在 C++ 核心（skyisle_gen._core）里；Python 参考后端 2026-09-30 删了（git tag python-reference-final，
-DESIGN-NOTES 四点四十二）。各步的 run(ctx) 调 C++、再由共用的 _write 写 npz / json 与摘要；⑩ 输出（九格表、出图）只在 Python。
+①–⑨ 与第三层的算法在 C++ 核心（skyisle_gen._core）。pipeline.run 将行星配置交给各阶段的 compute，
+由各阶段的 write 写 npz / json 与摘要，之后登记 C++ 对象；⑩ 输出（九格表、出图）在 Python。
 
 各步的产物是 C++ 的不透明对象（_core.PlanetParams / Winds / Islands / Climate / Barriers / Routes / Centers / Diffusion / Polity），
 按（run 目录, 阶段, 阶段 key）缓存在进程内：

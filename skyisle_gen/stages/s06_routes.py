@@ -11,14 +11,16 @@ import numpy as np
 from .. import MODES
 
 
-def run(ctx):
-    from ..engine import core, part, planet_config, put_part
-    cc = core()
+def compute(ctx, config):
+    from ..engine import core, part
     threads = max(1, int((ctx.cfg.get("engine") or {}).get("threads", 4)))
-    R = cc.planet_stage6(cc.make_config(planet_config(ctx.cfg)), int(ctx.seed), part(ctx, 2), part(ctx, 3), part(ctx, 4), part(ctx, 5),
-                         threads=threads)
-    put_part(ctx, 6, R)
-    return _write(ctx, cc.routes_arrays(R))
+    return core().planet_stage6(config, int(ctx.seed), part(ctx, 2), part(ctx, 3), part(ctx, 4), part(ctx, 5),
+                                threads=threads)
+
+
+def write(ctx, routes):
+    from ..engine import core
+    return _write(ctx, core().routes_arrays(routes))
 
 
 def _write(ctx, R: dict) -> dict:

@@ -12,6 +12,7 @@ pytest.importorskip("skyisle_gen._core", reason="C++ 扩展没编：python core/
 
 from skyisle_gen.config import load_config          # noqa: E402
 from skyisle_gen.pipeline import run                # noqa: E402
+from skyisle_gen.stages import s01_planet           # noqa: E402
 
 # 小世界只测确定性、缓存链与归一化，不测原则庚：1600 岛的骨架窗内岛太少，τ_c 放宽到 0.3
 SMALL = ["s03.islands.n_islands=1600", "s07.regions.n_regions=12",
@@ -40,6 +41,28 @@ def test_determinism_bytewise(two_runs):
     a, b = two_runs
     ha, hb = _hash_dir(a), _hash_dir(b)
     assert ha == hb, "同 seed 双跑产物不一致"
+
+
+def test_stage_retries_after_partial_write(tmp_path, monkeypatch):
+    cfg = load_config()
+    run_dir = run(cfg, 42, tmp_path, upto=1)
+    stage_dir = run_dir / "s01_planet"
+    planet = stage_dir / "planet.json"
+    expected = planet.read_bytes()
+
+    def fail_write(ctx, result):
+        planet.write_text("{", encoding="utf-8")
+        raise OSError("模拟写盘中断")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s01_planet, "write", fail_write)
+        with pytest.raises(OSError, match="模拟写盘中断"):
+            run(cfg, 42, tmp_path, upto=1, force_from=1)
+    assert not (stage_dir / "_meta.json").exists()
+
+    run(cfg, 42, tmp_path, upto=1)
+    assert planet.read_bytes() == expected
+    assert (stage_dir / "_meta.json").exists()
 
 
 def test_stage8_param_change_keeps_upstream(two_runs, tmp_path):
