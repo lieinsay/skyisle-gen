@@ -671,7 +671,7 @@ def run_island_check(ctx, node: int | None, year: int = 0, sets: list[str] | Non
     h1 = hash_products(out)
     generate(ctx, node, year=year, sets=sets, log=lambda *a: None)
     h2 = hash_products(out)
-    items = evaluate(g, out, ctx=ctx, node=node, c=ctx.cfg["island"], det_hashes=(h1, h2))
+    items = evaluate(g, out, ctx=ctx, node=node, c=g["island_config"], det_hashes=(h1, h2))
     print_report(items, node)
     (out / "check.json").write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
     return exit_code(items)

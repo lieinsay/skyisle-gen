@@ -16,7 +16,7 @@
 ## 运行编排与状态
 
 - **行星**由 `pipeline.run` 持有本次 `Context`，计算阶段键链并落 `config.resolved.toml`。遇到第一个 C++ 阶段缓存未命中时，将配置转成一份核心 `Config`，交给各阶段的 `compute`。调用 `write` 并更新 `_meta.json` 成功后，管线登记该步原生结果。`engine.part` 先查进程内缓存（run 路径、阶段、键），再从已写产物恢复。⑩ 读取盘上的阶段产物，出图并生成九格表和验收报告。查看 [管线编排](../skyisle_gen/pipeline.py) 和 [原生对象缓存](../skyisle_gen/engine.py)。
-- **岛群**从 run 的配置快照与①②③④阶段键确认来源，按默认值、快照、当次 `--set` 合并配置。原生输入来自①③④，完整生成还能读取⑥邻边与⑨人口、邦都。`products_stale` 按产物齐备、版本戳及天气年份判断是否重算。操作台会串行生成岛群，并从产物目录取展示数据。查看 [岛群配置与版本戳](../skyisle_gen/island/__init__.py)、[原生输入拼装](../skyisle_gen/island/engine.py) 和 [操作台调度](../skyisle_gen/web/server.py)。
+- **岛群**从 run 的配置快照与①②③④阶段键确认来源。`resolve_island_settings` 合并默认值、快照和当次 `--set`，整群调用使用自己持有的配置。`products_stale` 用覆盖前的版本戳及天气年份判断是否重算。带岛群覆盖的产物在 `meta.config_overrides` 留下有效覆盖项，供操作台刷新后恢复。原生输入来自①③④，完整生成还能读取⑥邻边与⑨人口、邦都。查看 [岛群配置与版本戳](../skyisle_gen/island/__init__.py)、[原生输入拼装](../skyisle_gen/island/engine.py) 和 [操作台调度](../skyisle_gen/web/server.py)。
 
 ## 底层 API 与文件读写
 

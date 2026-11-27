@@ -44,7 +44,7 @@ def run_batch(ctx, sample: int = 30, year: int = 0, sets: list[str] | None = Non
             h1 = hash_products(out)
             generate(ctx, node, year=year, sets=sets, log=lambda *a: None)
             det = (h1, hash_products(out))
-        items = evaluate(g, out, ctx=ctx, node=node, c=ctx.cfg["island"], det_hashes=det)
+        items = evaluate(g, out, ctx=ctx, node=node, c=g["island_config"], det_hashes=det)
         code = exit_code(items)
         worst = max(worst, code)
         J, C = g["json"], g["climate"]

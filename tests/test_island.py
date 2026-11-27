@@ -92,8 +92,8 @@ def test_reach_sediment_budget_and_water_width(small_ctx):
     assert "sed_source_kg_y" not in old
     assert a["json"]["hydro"]["sediment"]["relative_error"] < 1e-10
     cells = a["rivernet"]["cell"]
-    ratio = small_ctx.cfg["island"]["hydro"]["bf_ratio_channel"]
-    aw = small_ctx.cfg["island"]["hydro"]["at_station_width_b"]
+    ratio = a["island_config"]["hydro"]["bf_ratio_channel"]
+    aw = a["island_config"]["hydro"]["at_station_width_b"]
     np.testing.assert_allclose(a["rivernet"]["w_mean"], a["w_ch_m"].ravel()[cells]/ratio**aw, rtol=1e-5)
 
 
@@ -661,14 +661,22 @@ def test_island_stamp_tracks_config_and_upstream(small_ctx, tmp_path):
 def test_products_stale_and_stamp_written(small_ctx):
     """盘上的岛群产物该不该重算（控制台据此自动重生成）：刚生成的是现成；戳对不上、缺文件、天气年份不对都要重算。"""
     from skyisle_gen import island as isl
+    from skyisle_gen.web.server import App, Handler
     node = _pick_node(small_ctx)
-    isl.generate(small_ctx, node, res_m=400.0, steps=STEPS, log=lambda *a: None)
+    overrides = ["island.hydro.at_station_width_b=0.31"]
+    isl.generate(small_ctx, node, res_m=400.0, steps=STEPS, sets=overrides, log=lambda *a: None)
     assert isl.products_stale(small_ctx, node) is None
     assert isl.products_stale(small_ctx, node, year=1) is not None          # 没有 weather_y1.csv
     p = small_ctx.out_dir / "islands" / str(node) / "island.json"
     orig = p.read_text(encoding="utf-8")
     J = json.loads(orig)
     assert J["meta"]["island_version"] == isl.ISLAND_VERSION and len(J["meta"]["stamp"]) == 16
+    assert J["meta"]["config_overrides"] == overrides
+    handler = Handler.__new__(Handler)
+    handler.app = App(small_ctx.out_dir.parent)
+    cached = handler._island_data(small_ctx.out_dir.name, node, 0)
+    assert cached["island_cfg"]["hydro"]["at_station_width_b"] == 0.31
+    assert p.read_text(encoding="utf-8") == orig
     try:
         J["meta"]["stamp"] = "0" * 16                                       # 假装是旧代码生成的
         p.write_text(json.dumps(J, ensure_ascii=False), encoding="utf-8")

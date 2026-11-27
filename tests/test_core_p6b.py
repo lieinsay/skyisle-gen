@@ -160,9 +160,9 @@ def _gen(ctx, node, root, threads=4, sets=(), **kw):
                         return_state=True, out_root=root, **kw)
 
 
-def _hard_fails(ctx, node, g, out):
+def _hard_fails(node, g, out):
     from skyisle_gen.island.check import evaluate
-    return [i["id"] for i in evaluate(g, out, node=node, c=ctx.cfg["island"]) if not i["pass"] and i["hard"]]   # 不给 ctx：IS-daily（软项、慢）不跑
+    return [i["id"] for i in evaluate(g, out, node=node, c=g["island_config"]) if not i["pass"] and i["hard"]]   # 不给 ctx：IS-daily（软项、慢）不跑
 
 
 def test_generate_products(small_ctx, tmp_path):
@@ -178,7 +178,7 @@ def test_generate_products(small_ctx, tmp_path):
             assert (b / f).exists(), (node, f)
         n_days = len(gb["weather"]["days"])
         assert all(gb["daily"][k].shape == (n_days,) for k in ("day", "season", "temp_c", "wind_u", "wind_v", "precip_mm"))
-        assert not _hard_fails(small_ctx, node, gb, b), node
+        assert not _hard_fails(node, gb, b), node
 
 
 def test_generate_p3_resources(small_ctx, tmp_path):
@@ -190,7 +190,7 @@ def test_generate_p3_resources(small_ctx, tmp_path):
     out, ga = _gen(small_ctx, node, tmp_path / "a", sets=extra)
     kinds = {d["kind"] for d in ga["resources"]["deposits"]} | {o["kind"] for o in ga["resources"]["occurrences"]}
     assert {"salt", "saltspring", "fossil", "hotspring"} <= kinds, kinds
-    assert not _hard_fails(small_ctx, node, ga, out)
+    assert not _hard_fails(node, ga, out)
     isl.island_config(small_ctx, ["island.terrain.age_young=0.3", "island.resources.density_per_100km2.salt=0.05",
                                   "island.resources.fossil_per_km2=0.1"])   # --set 会留在 ctx 上：改回默认（之前漏了，后面的测试都跑在 age_young 0.6 上）
 
@@ -209,7 +209,7 @@ def test_generate_p5_farmland(small_ctx, tmp_path):
         # 第 3、4 个有河的群（A5 起 river_min_mm 400，#1 也有河了，排在前面；要的是有没人住的小岛可放庙、墓岛的那两群）
         for node in _nodes(small_ctx, 4)[2:4]:
             out, gb = _gen(small_ctx, node, tmp_path / "a", sets=extra)
-            assert not _hard_fails(small_ctx, node, gb, out), node
+            assert not _hard_fails(node, gb, out), node
             S = gb["settle"]
             seen |= {u["kind"] for u in S["uses"]} | {x["occupancy"] for x in S["specials"]} | ({"废村"} if S["ruins"] else set())
             seen |= {"烽火台"} if any("烽火" in r["functions"] for r in S["relays"]) else set()      # P7：烽火台归中转站
@@ -233,7 +233,7 @@ def test_generate_p6_waterworks(small_ctx, tmp_path):
     for extra in (OLD_FLOOD + vw, OLD_FLOOD + vw + forced, OLD_FLOOD + vw + forced + zetian):
         for node in _nodes(small_ctx, 2):
             out, gb = _gen(small_ctx, node, tmp_path / "a", sets=extra)
-            assert not _hard_fails(small_ctx, node, gb, out), node
+            assert not _hard_fails(node, gb, out), node
             S = gb["settle"]
             W = S["waterworks"]
             assert S["farmland"]["cultivated_km2"] == S["farmland"]["quota_km2"]
@@ -264,7 +264,7 @@ def test_generate_p6b_manage(small_ctx, tmp_path):
         # 三点五十二（stream_min_km2 0.3）之后小世界的湿地/圩田挪了位：前两个节点不再走「圩村」分支，取三个
         for node in _nodes(small_ctx, 3)[:3]:
             out, gb = _gen(small_ctx, node, tmp_path / "a", sets=extra)
-            assert not _hard_fails(small_ctx, node, gb, out), node
+            assert not _hard_fails(node, gb, out), node
             for k in ("landcover_natural", "landuse"):
                 assert gb[k].dtype == np.uint8 and gb[k].shape == gb["island_id"].shape, (node, k)
             S = gb["settle"]
@@ -295,7 +295,7 @@ def test_generate_bigworks(small_ctx, tmp_path):
     for extra in (OLD_FLOOD, OLD_FLOOD + forced):
         for node in _nodes(small_ctx, 3):
             out, gb = _gen(small_ctx, node, tmp_path / "a", sets=extra)
-            assert not _hard_fails(small_ctx, node, gb, out), node
+            assert not _hard_fails(node, gb, out), node
             S = gb["settle"]
             W = S["waterworks"]
             assert W["summary"]["village_works"] is False and not W["heads"] and not W["ponds"]
@@ -332,7 +332,7 @@ def test_generate_p7_market(small_ctx, tmp_path):
     for extra in ([], forced):
         for node in _nodes(small_ctx, 3):                      # 第三群才有烽火台（群边高处的没人住的岛）
             out, gb = _gen(small_ctx, node, tmp_path / "a", sets=extra)
-            assert not _hard_fails(small_ctx, node, gb, out), node
+            assert not _hard_fails(node, gb, out), node
             S = gb["settle"]
             seen |= {"大泊场"} if S["harbors"] else set()
             seen |= {"镇挨着大泊场"} if any(t["harbor"] is not None for t in S["towns"]) else set()

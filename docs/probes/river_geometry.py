@@ -85,7 +85,7 @@ def main():
         ctx = _ctx_from_run(args.run)
         g = island.generate(ctx, node, steps=4, sets=args.set,
                             write=False, log=lambda *a: None)
-        row = compare(g, node, ctx.cfg["island"]["hydro"]["bf_ratio_channel"])
+        row = compare(g, node, g["island_config"]["hydro"]["bf_ratio_channel"])
         results.append(row)
         print(json.dumps({"node": node, "eligible_length_km": row["numerically_eligible_main_length_km"],
                           "continuous_ge15_km": [row["baseline"]["main"]["continuous_ge_m_max_km"]["15"]] +

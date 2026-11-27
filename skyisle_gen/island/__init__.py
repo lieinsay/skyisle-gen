@@ -8,6 +8,8 @@ generate 一次调 _core.generate 算完（island/engine.py 拼回 g 与 island.
 from __future__ import annotations
 
 import time
+from copy import copy, deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -47,7 +49,6 @@ def products_stale(ctx, node: int, year: int = 0) -> str | None:
     判据只有三条：文件齐不齐、meta.stamp 与当前代码 / 配置 / 上游对不对得上、天气年份对不对。
     （2026-10-01 之前只查「文件在不在」——09-25 生成的产物会一直被当成命中。）"""
     import json
-    island_config(ctx)          # 顺带把 ctx.island_stamp 算出来
     out = ctx.out_dir / "islands" / str(node)
     need = ("island.json", "climate.json", "terrain.npz", "rivers.json", "resources.json",
             "settlements.json", "preview.png", "preview_main.png", f"weather_y{year}.csv")
@@ -59,8 +60,9 @@ def products_stale(ctx, node: int, year: int = 0) -> str | None:
     except (OSError, ValueError) as e:
         return f"island.json 读不出来（{e}）"
     got = J.get("meta", {}).get("stamp")
-    if got != ctx.island_stamp:
-        return (f"版本戳不符（盘上 {got or '无'} ≠ 当前 {ctx.island_stamp}）："
+    stamp = resolve_island_settings(ctx).stamp
+    if got != stamp:
+        return (f"版本戳不符（盘上 {got or '无'} ≠ 当前 {stamp}）："
                 f"生成器版本、[island] 配置或上游 ①②③④ 变过")
     try:
         C = json.loads((out / "climate.json").read_text(encoding="utf-8"))
@@ -72,28 +74,36 @@ def products_stale(ctx, node: int, year: int = 0) -> str | None:
     return None
 
 
-def island_config(ctx, sets: list[str] | None = None) -> dict:
-    """[island] 段：默认值 ← run 的 config.resolved.toml（若有）← --set。不进管线缓存 key。"""
+@dataclass(frozen=True)
+class IslandSettings:
+    island: dict
+    engine: dict
+    stamp: str
+    island_overrides: tuple[str, ...]
+
+
+def resolve_island_settings(ctx, sets: list[str] | None = None) -> IslandSettings:
+    """从默认值、run 快照和本次覆盖取得有效配置，版本戳采用覆盖前的快照。"""
     import tomllib
     with open(CONFIG_DIR / "default.toml", "rb") as fh:
         full = tomllib.load(fh)
-    base = full.get("island", {})
-    cfg = _deep_merge(base, ctx.cfg.get("island", {}))
-    if not hasattr(ctx, "island_stamp"):     # 第一次调用时算（--set 之前），之后沿用：戳记的是配置本身
-        ctx.island_stamp = island_stamp(ctx, cfg, _deep_merge(full.get("engine", {}), ctx.cfg.get("engine", {})))
-    if sets:
-        tmp = {"island": cfg}
-        apply_sets(tmp, [s for s in sets if s.startswith("island.")])
-        cfg = tmp["island"]
-    ctx.cfg["island"] = cfg
-    # [engine]（C++ 的线程数）：同样是 default.toml ← run 的快照 ← --set engine.x=v，不进缓存 key
-    eng = _deep_merge(full.get("engine", {}), ctx.cfg.get("engine", {}))
-    if sets:
-        tmp = {"engine": eng}
-        apply_sets(tmp, [s for s in sets if s.startswith("engine.")])
-        eng = tmp["engine"]
-    ctx.cfg["engine"] = eng
-    return cfg
+    cfg = {key: _deep_merge(full.get(key, {}), deepcopy(ctx.cfg.get(key, {}))) for key in ("island", "engine")}
+    stamp = getattr(ctx, "island_stamp", None)
+    if stamp is None:
+        stamp = island_stamp(ctx, cfg["island"], cfg["engine"])
+    overrides = tuple(s for s in sets or () if s.startswith(("island.", "engine.")))
+    apply_sets(cfg, overrides)
+    island_overrides = tuple(s for s in overrides if s.startswith("island."))
+    return IslandSettings(cfg["island"], cfg["engine"], stamp, island_overrides)
+
+
+def island_config(ctx, sets: list[str] | None = None) -> dict:
+    """向工具专用的上下文应用配置，后续调用沿用该上下文中的值。"""
+    settings = resolve_island_settings(ctx, sets)
+    ctx.cfg["island"] = settings.island
+    ctx.cfg["engine"] = settings.engine
+    ctx.island_stamp = settings.stamp
+    return settings.island
 
 
 def _node_inputs(ctx, node: int) -> dict:
@@ -133,15 +143,19 @@ def generate(ctx, node: int, year: int = 0, res_m: float | None = None, export: 
              sets: list[str] | None = None, steps: int = 9, log=print, return_state: bool = False, out_root: Path | None = None,
              write: bool = True, lod_resolutions: list[float] | None = None):
     """生成一个岛群的全部产物，写到 out/<run>/islands/<node>/（out_root 给了就写到 out_root/<node>/，对照工具用）。返回目录。
-    g["timing"] 记地形、水系两步与整群算法部分（generate，不含写产物）的用时（不进产物）。write=False：只算不写，返回 g（用时对照用）。"""
+    g["timing"] 记生成用时，g["island_config"] 记本次有效岛群配置。write=False 时返回 g；return_state=True 时返回目录与 g。"""
     from .output import write_preview, write_preview_main, write_terrain
-    c = island_config(ctx, sets)
+    settings = resolve_island_settings(ctx, sets)
+    c = settings.island
+    ctx = copy(ctx)
+    ctx.cfg = {**ctx.cfg, "island": c, "engine": settings.engine}
     inp = _node_inputs(ctx, node)
     t0 = time.perf_counter()
     log(f"[island {node}] 陆地 {inp['area_km2']:.0f} km²（主岛 {inp['main_area_km2']:.0f}）台面 {inp['height_m']:.0f} m 可耕 {inp['arable_frac']:.3f} "
         f"河 {'有' if inp['has_river'] else '无'} 岛龄 {inp['age']:.2f} 降水 {inp['precip']:.2f} 温差 {inp['season_range']:.1f} °C")
     from .engine import generate_cpp            # 行星计划 P6b：整群在 C++ 里算，g 拼回同形；写产物在下面
     g = generate_cpp(ctx, node, c, inp, year=year, res_m=res_m, steps=steps, log=log, lod_resolutions=lod_resolutions)
+    g["island_config"] = c
     g["json"]["meta"]["capture_model"] = ("topographic-v1" if c["hydro"].get("capture_topographic_v1", False) else "legacy")
     g["json"]["meta"]["channel_model"] = "reach-gravel-v1" if c["hydro"].get("reach_geometry_v1", False) else "mean-flow-v1"
     g["json"]["meta"]["capture_passes"] = max(1, min(4, int(c["hydro"].get("capture_topographic_passes", 1)))) if c["hydro"].get("capture_topographic_v1", False) else 1
@@ -151,7 +165,9 @@ def generate(ctx, node: int, year: int = 0, res_m: float | None = None, export: 
     out =(ctx.out_dir / "islands" if out_root is None else Path(out_root)) / str(node)
     g["json"]["meta"]["seconds"] = round(time.perf_counter() - t0, 2)
     g["json"]["meta"]["island_version"] = ISLAND_VERSION
-    g["json"]["meta"]["stamp"] = ctx.island_stamp
+    g["json"]["meta"]["stamp"] = settings.stamp
+    if settings.island_overrides:
+        g["json"]["meta"]["config_overrides"] = list(settings.island_overrides)
     write_terrain(out, g)
     if "climate" in g:
         from .climate import write_climate

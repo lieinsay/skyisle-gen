@@ -38,7 +38,7 @@ def capture(run, out, nodes):
         np.savez_compressed(d / "fields.npz", **{k: g[k] for k in names})
         write_json(d / "rivers.json", rivers_doc(g))
         write_json(d / "island.json", g["json"])
-        write_json(d / "source.json", dict(config=ctx.cfg["island"], sets=sets,
+        write_json(d / "source.json", dict(config=g["island_config"], sets=sets,
                    strat_raw=g["strat_raw"], pyd_sha=kernel_sha()))
 
 

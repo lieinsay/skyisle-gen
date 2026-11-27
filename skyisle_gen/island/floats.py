@@ -19,16 +19,17 @@ CALIB = {"abs_median_m": (300.0, 600.0), "abs_p90_m": (800.0, 1200.0), "max_m": 
 _CTX = None
 
 
-def _worker_init(run_dir: str):
+def _worker_init(run_dir: str, sets: list[str] | None):
     global _CTX
     from ..cli import _ctx_from_run
+    from . import island_config
     _CTX = _ctx_from_run(run_dir)
+    island_config(_CTX, sets)
 
 
-def _worker(args):
-    node, sets = args
-    from . import _node_inputs, build_terrain, island_config
-    c = island_config(_CTX, sets)
+def _worker(node):
+    from . import _node_inputs, build_terrain
+    c = _CTX.cfg["island"]
     inp = _node_inputs(_CTX, node)
     g = build_terrain(_CTX, node, c, inp, log=lambda *a, **k: None)
     J = g["json"]
@@ -77,16 +78,16 @@ def summarize(d: np.ndarray, dage: np.ndarray, rim: np.ndarray, c: dict) -> dict
 
 def run_floats(ctx, jobs: int = 1, sets: list[str] | None = None, nodes: list[int] | None = None, log=print) -> int:
     from concurrent.futures import ProcessPoolExecutor
-    from . import island_config
-    c = island_config(ctx, sets)
+    from . import resolve_island_settings
+    c = resolve_island_settings(ctx, sets).island
     fc = c.get("float") or {}
     n_all = ctx.load_npz(3, "islands")["lat"].size
     nodes = list(range(n_all)) if nodes is None else nodes
     log(f"[floats] {len(nodes)} 群，{jobs} 进程，浮高 {'开' if fc.get('enabled') else '关'}")
     t0 = time.time()
     rows, grps = [], []
-    with ProcessPoolExecutor(max(1, jobs), initializer=_worker_init, initargs=(str(ctx.out_dir),)) as ex:
-        for i, (r, gp) in enumerate(ex.map(_worker, [(k, sets) for k in nodes], chunksize=4)):
+    with ProcessPoolExecutor(max(1, jobs), initializer=_worker_init, initargs=(str(ctx.out_dir), sets)) as ex:
+        for i, (r, gp) in enumerate(ex.map(_worker, nodes, chunksize=4)):
             rows += r
             grps.append(gp)
             if (i + 1) % 1000 == 0 or i + 1 == len(nodes):

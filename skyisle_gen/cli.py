@@ -171,7 +171,7 @@ def main(argv=None):
             return run_floats(ctx, jobs=jobs, sets=a.sets, nodes=nodes)
         if a.what == "stats":
             from .island.climate import classify_all, print_stats
-            print_stats(classify_all(ctx, isl.island_config(ctx, a.sets)))
+            print_stats(classify_all(ctx, isl.resolve_island_settings(ctx, a.sets).island))
             return 0
         if a.what == "lod":
             import os

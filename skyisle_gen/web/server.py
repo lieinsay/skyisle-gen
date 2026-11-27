@@ -141,11 +141,11 @@ class Handler(BaseHTTPRequestHandler):
                 rid = q["run"]
                 f = self.app.out_root / rid / "islands" / "season_stats.json"
                 if not f.exists() or q.get("force") == "1":
-                    from ..island import island_config
+                    from ..island import resolve_island_settings
                     from ..island.climate import classify_all
                     ctx = self.app.ctx(rid)
                     with self.app.island_lock:
-                        classify_all(ctx, island_config(ctx), log=lambda *a: None)
+                        classify_all(ctx, resolve_island_settings(ctx).island, log=lambda *a: None)
                 self._send(f.read_bytes())
             elif p == "/api/island/data":
                 self._json(self._island_data(q["run"], int(q["node"]), int(q.get("year", 0)), q.get("force") == "1"))
@@ -261,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
     def _island_data(self, rid, node, year, force=False, sets=None):
         ctx = self.app.ctx(rid)
         out = ctx.out_dir / "islands" / str(node)
-        from ..island import generate, products_stale
+        from ..island import generate, products_stale, resolve_island_settings
         if force or products_stale(ctx, node, year):
             with self.app.island_lock:
                 generate(ctx, node, year=year, sets=list(sets or []), log=lambda *a: None)
@@ -272,7 +272,8 @@ class Handler(BaseHTTPRequestHandler):
         RV = json.loads((out / "rivers.json").read_text(encoding="utf-8")) if (out / "rivers.json").exists() else None
         if RV:
             RV = build_river_display(RV)
-        return {"node": node, "run": rid, "year": year, "island": J, "climate": C, "settlements": S, "resources": RS, "rivers": RV, "island_cfg": ctx.cfg.get("island", {}),
+        settings = resolve_island_settings(ctx, J["meta"].get("config_overrides"))
+        return {"node": node, "run": rid, "year": year, "island": J, "climate": C, "settlements": S, "resources": RS, "rivers": RV, "island_cfg": settings.island,
                 "preview_res": f"/api/island/preview?run={rid}&node={node}&res=1&t={int(time.time())}",
                 "preview": f"/api/island/preview?run={rid}&node={node}&t={int(time.time())}",
                 "preview_main": f"/api/island/preview?run={rid}&node={node}&main=1&t={int(time.time())}"}

@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,7 @@ def _parse_value(s: str) -> Any:
     return s
 
 
-def apply_sets(cfg: dict, sets: list[str]) -> dict:
+def apply_sets(cfg: dict, sets: Iterable[str]) -> dict:
     for item in sets:
         if "=" not in item:
             raise ValueError(f"--set 需要 a.b.c=value 形式，得到：{item}")

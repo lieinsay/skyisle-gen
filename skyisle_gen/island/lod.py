@@ -144,16 +144,17 @@ def write_lod(root: Path, res: float, arr: dict, meta: dict) -> Path:
 _CTX = None
 
 
-def _worker_init(run_dir: str):
+def _worker_init(run_dir: str, sets: list[str] | None):
     global _CTX
     from ..cli import _ctx_from_run
+    from . import island_config
     _CTX = _ctx_from_run(run_dir)
+    island_config(_CTX, sets)
 
 
 def _worker(args):
-    node, res_list, sets, weather, year = args
-    from . import island_config
-    c = island_config(_CTX, sets)
+    node, res_list, weather, year = args
+    c = _CTX.cfg["island"]
     root = _CTX.out_dir / LOD_DIR
     rows = []
     for res, (arr, meta) in build_lod(_CTX, node, c, res_list, weather=weather, year=year).items():
@@ -211,8 +212,8 @@ def run_lod(ctx, res_list: list[float], nodes: list[int], jobs: int, force: bool
     t0 = time.time()
     done = []
     if todo:
-        with ProcessPoolExecutor(max(1, jobs), initializer=_worker_init, initargs=(str(ctx.out_dir),)) as ex:
-            for i, rows in enumerate(ex.map(_worker, [(k, res_list, sets, weather, year) for k in todo], chunksize=1)):
+        with ProcessPoolExecutor(max(1, jobs), initializer=_worker_init, initargs=(str(ctx.out_dir), sets)) as ex:
+            for i, rows in enumerate(ex.map(_worker, [(k, res_list, weather, year) for k in todo], chunksize=1)):
                 done += rows
                 if (i + 1) % 200 == 0 or i + 1 == len(todo):
                     el = time.time() - t0

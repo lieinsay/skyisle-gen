@@ -395,6 +395,6 @@ def test_cpp_generate_passes_checks(small_ctx):
     out, g = isl.generate(small_ctx, node, res_m=300.0, log=lambda *a: None, return_state=True)
     h1 = hash_products(out)
     isl.generate(small_ctx, node, res_m=300.0, log=lambda *a: None)
-    items = evaluate(g, out, ctx=small_ctx, node=node, c=small_ctx.cfg["island"], det_hashes=(h1, hash_products(out)), daily_years=10)
+    items = evaluate(g, out, ctx=small_ctx, node=node, c=g["island_config"], det_hashes=(h1, hash_products(out)), daily_years=10)
     bad = [i["id"] for i in items if not i["pass"] and i["hard"]]
     assert not bad, bad
