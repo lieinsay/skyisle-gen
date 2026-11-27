@@ -38,7 +38,15 @@ def diff_npz(fa: Path, fb: Path, rel: str, tol: float) -> list[str]:
         if k not in zb.files:
             continue
         x, y = za[k], zb[k]
-        if x.dtype != y.dtype or x.shape != y.shape:
+        if x.dtype.kind == y.dtype.kind == "U" and x.ndim == y.ndim == 0 and str(x).startswith(("{", "[")):
+            # 元数据是标量 JSON。用时的位数会改变 Unicode 存储宽度，应先解析再比较。
+            try:
+                same = strip(json.loads(str(x))) == strip(json.loads(str(y)))
+            except ValueError:
+                same = x.dtype == y.dtype and str(x) == str(y)
+            if not same:
+                bad.append(f"{rel}:{k} JSON 不同")
+        elif x.dtype != y.dtype or x.shape != y.shape:
             bad.append(f"{rel}:{k} 形 {x.dtype}{x.shape} vs {y.dtype}{y.shape}")
         elif x.dtype.kind in "fc":
             if np.array_equal(x.view(np.uint8), y.view(np.uint8)):
@@ -55,13 +63,6 @@ def diff_npz(fa: Path, fb: Path, rel: str, tol: float) -> list[str]:
                 continue
             bad.append(f"{rel}:{k} 差 {int((x != y).sum())} / {x.size} 个，最大绝对差 {dmax:.3g}、相对差 {rmax:.3g}"
                        + (f"，NaN 位置不同 {nan_mismatch}" if nan_mismatch else ""))
-        elif x.dtype.kind == "U" and x.ndim == 0 and str(x)[:1] in "{[":
-            try:                                     # 粗版的 meta / weather_meta：JSON 串，按值比、去掉用时
-                same = strip(json.loads(str(x))) == strip(json.loads(str(y)))
-            except ValueError:
-                same = str(x) == str(y)
-            if not same:
-                bad.append(f"{rel}:{k} JSON 不同")
         elif not np.array_equal(x, y):
             bad.append(f"{rel}:{k} 差 {int((x != y).sum())} / {x.size} 个")
     return bad
