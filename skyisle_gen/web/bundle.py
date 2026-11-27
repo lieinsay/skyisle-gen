@@ -15,6 +15,40 @@ from ..stages.s03_islands import CLASS_NAMES, CLASS_ZH
 from ..stages.s05_barriers import REGIONAL_ORDER
 
 
+def build_river_display(rivers: dict) -> dict:
+    """按源河网的接合关系生成调试台折线，保留点击探针所需的列。"""
+    if "segments" not in rivers:
+        return rivers
+
+    display = rivers.copy()
+    segments = display.pop("segments")
+    display["n_segments"] = len(segments)
+    cols = {name: index for index, name in enumerate(display["cols"])}
+    if "w_channel_m" not in cols:
+        return display
+
+    row, col = cols["row"], cols["col"]
+    hydro_cols = [cols[name] for name in ("w_channel_m", "level", "acc_km2", "w_mean_m", "q_mean")]
+
+    def point(p):
+        return [p[row] + 0.5, p[col] + 0.5, *(p[index] for index in hydro_cols)]
+
+    lines = []
+    for segment in segments:
+        points = [point(p) for p in segment["pts"]]
+        if not points:
+            continue
+        down, join = segment.get("down", -1), segment.get("join", -1)
+        if 0 <= down < len(segments) and 0 <= join < len(segments[down]["pts"]):
+            junction = point(segments[down]["pts"][join])
+            if points[-1][:2] != junction[:2]:
+                points.append(junction)
+        if len(points) >= 2:
+            lines.append({"island": segment["island"], "basin": segment["basin"], "pts": points})
+    display["lines"] = lines
+    return display
+
+
 def _arr(a: np.ndarray, dtype: str) -> dict:
     a = np.ascontiguousarray(np.asarray(a).astype(dtype))
     return {"dtype": dtype, "shape": list(a.shape),
