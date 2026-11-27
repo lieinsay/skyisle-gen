@@ -6,6 +6,7 @@
 #include <cmath>
 #include <functional>
 #include <stdexcept>
+#include <utility>
 
 #include "skyisle/island/build.hpp"
 #include "skyisle/island/climate.hpp"
@@ -23,26 +24,31 @@ double now_s() {
 }
 }  // namespace
 
-Group generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, int year, int steps, double res_m, int threads,
-               const std::vector<double>& lod_resolutions, std::vector<LodBlock>* lods) {
-    if (lods) {
-        lods->clear();
-        if (!lod_resolutions.empty() && steps < 2) throw std::invalid_argument("LOD requires the hydro stage");
-        for (double res : lod_resolutions) {
-            if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
-        }
+std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double>& resolutions_m) {
+    std::vector<int> factors;
+    for (double res : resolutions_m) factors.push_back(std::max(1, int(pyround(res / (g.res_km * 1000.0), 0))));
+    std::sort(factors.begin(), factors.end(), std::greater<int>());
+    factors.erase(std::unique(factors.begin(), factors.end()), factors.end());
+    std::vector<LodBlock> lods;
+    for (int f : factors) lods.push_back(block_reduce(g, f));
+    return lods;
+}
+
+GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options) {
+    const int steps = options.steps;
+    if (!options.lod_resolutions_m.empty() && steps < 2) throw std::invalid_argument("LOD requires the hydro stage");
+    for (double res : options.lod_resolutions_m) {
+        if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
     }
-    Group g = build_terrain(inp, pv, c, res_m, threads);
+
+    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}};
+    Group& g = result.group;
     finalize_islands(g);
     if (steps >= 2) {
-        build_hydro(g, pv, c, threads);
+        build_hydro(g, pv, c, options.threads);
         finalize_islands(g);
-        if (lods) {
-            std::vector<int> factors;
-            for (double res : lod_resolutions) factors.push_back(std::max(1, int(pyround(res / (g.res_km * 1000.0), 0))));
-            std::sort(factors.begin(), factors.end(), std::greater<int>());
-            factors.erase(std::unique(factors.begin(), factors.end()), factors.end());
-            for (int f : factors) lods->push_back(block_reduce(g, f));
+        if (!options.lod_resolutions_m.empty()) {
+            result.lods = block_reduce_lods(g, options.lod_resolutions_m);
         }
         build_resources(g, c);
         detect_landforms(g, c);
@@ -57,15 +63,27 @@ Group generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, int
     if (steps >= 4) {
         const double t0 = now_s();
         g.wparams = season_params(g.clim, c);
-        Rng r = part_rng(g.inp, "weather:" + std::to_string(year));
+        Rng r = part_rng(g.inp, "weather:" + std::to_string(options.year));
         g.weather = simulate_year(r, g.clim, g.daily, g.wparams, g.inp.height_m, c, g.islands[0].rim_j, g.inp.lapse_c_per_km);
-        g.year = year;
+        g.year = options.year;
         g.has_weather = true;
         g.sec_climate += now_s() - t0;
     }
     if (steps >= 5) build_settlements(g, pv, c);
     if (g.has_weather) build_rivernet(g, c);   // C3：河的数据（逐日径流指数读天气；有聚落时悬沙读已垦）
-    return g;
+    return result;
+}
+
+Group generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, int year, int steps, double res_m, int threads,
+               const std::vector<double>& lod_resolutions, std::vector<LodBlock>* lods) {
+    GenerationOptions options{year, steps, res_m, threads, {}};
+    if (lods) {
+        lods->clear();
+        options.lod_resolutions_m = lod_resolutions;
+    }
+    GeneratedGroup result = generate(inp, pv, c, options);
+    if (lods) *lods = std::move(result.lods);
+    return std::move(result.group);
 }
 
 LodBlock block_reduce(const Group& g, int f) {

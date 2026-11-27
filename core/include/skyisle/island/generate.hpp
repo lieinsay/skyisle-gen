@@ -5,12 +5,6 @@
 
 namespace skyisle::island {
 
-struct LodBlock;
-// steps：1 地形；2 + 水系与资源；3 + 四季与逐日曲线；4 + 逐日天气（year 年）；5 + 聚落（与 Python 版 generate 的 steps 同义）
-// lods 非空时，在原生水系完成、资源与聚落修改地表之前取各档粗版；不再另跑布局、地形或水系。
-Group generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, int year = 0, int steps = 5, double res_m = 0.0, int threads = 1,
-               const std::vector<double>& lod_resolutions = {}, std::vector<LodBlock>* lods = nullptr);
-
 // 粗版：按 f × f 块降采样（右 / 下边补虚空到 f 的整数倍）
 struct LodBlock {
     int H = 0, W = 0, f = 1;
@@ -19,5 +13,27 @@ struct LodBlock {
     std::vector<int16_t> island;                   // 块内陆地最多的岛号（−1 = 虚空）
 };
 LodBlock block_reduce(const Group& g, int f);
+
+// 按米给出正的有限格距，取整为原生格距的倍数，去重并从粗到细返回。
+std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double>& resolutions_m);
+
+struct GenerationOptions {
+    int year = 0;         // 该世界历法的年份，决定逐日天气随机流
+    int steps = 5;        // 1 地形，2 加水系与资源，3 加四季与逐日曲线，4 加逐日天气，5 加聚落
+    double res_m = 0.0;   // 原生格距（m），0 取配置值 island.res_m
+    int threads = 1;
+    std::vector<double> lod_resolutions_m;
+};
+
+struct GeneratedGroup {
+    Group group;
+    std::vector<LodBlock> lods;  // 原生水系完成时采样，早于资源与聚落对地表的改动
+};
+
+[[nodiscard]] GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options);
+
+// 兼容以位置参数和可选输出参数调用的 C++ 工具。
+Group generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, int year = 0, int steps = 5, double res_m = 0.0, int threads = 1,
+               const std::vector<double>& lod_resolutions = {}, std::vector<LodBlock>* lods = nullptr);
 
 }  // namespace skyisle::island

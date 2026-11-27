@@ -1157,12 +1157,13 @@ void bind_island(nb::module_& m) {
         Config c_tmp;
         const PlanetView& pv = pv_of(planet, pv_tmp);
         const Config& c = cfg_of(cfg, c_tmp);
-        Group g;
-        std::vector<LodBlock> lods;
+        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions};
+        GeneratedGroup result;
         {
             nb::gil_scoped_release rel;
-            g = generate(ni, pv, c, year, steps, res_m, threads, lod_resolutions, lod_resolutions.empty() ? nullptr : &lods);
+            result = generate(ni, pv, c, options);
         }
+        Group& g = result.group;
         nb::dict d;
         d["terrain"] = terrain_dict(g);
         if (g.has_hydro) d["hydro"] = hydro_dict(g);
@@ -1186,7 +1187,7 @@ void bind_island(nb::module_& m) {
         if (g.has_rnet) d["rivernet"] = rivernet_dict(g.rnet);
         if (!lod_resolutions.empty()) {
             nb::list entries;
-            for (LodBlock& b : lods) {
+            for (LodBlock& b : result.lods) {
                 const double res = g.res_km * 1000.0 * b.f;
                 nb::dict entry = lod_dict(std::move(b));
                 entry["res_m"] = res;

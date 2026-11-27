@@ -11,7 +11,7 @@
 ## 生成业务
 
 - **行星**从 ① 历法与零点、② 风带、③ 岛群与板块、④ 局地气候，推到 ⑤ 障碍、⑥ 航路、⑦ 文明中心、⑧ 文化扩散、⑨ 政治。各步返回相应的结果结构，例如 `stage4` 返回 `Climate`。相对降水、年雨毫米和季节份额分别有自己的字段。查看 [地理与气候接口](../core/include/skyisle/planet/planet.hpp) 和 [航路与社会接口](../core/include/skyisle/planet/civ.hpp)。
-- **岛群**从 `NodeInputs` 和 `PlanetView` 取得本群标量及全星球约束。`generate` 依次完成原生地形、汇流和河湖、资源、气候与第 `year` 年逐日天气，再算聚落与河网；随生成请求取的粗版在水系完成后采样。原生格距用 m，`Group.res_km` 用 km，天气随机流带年份。查看 [输入与结果类型](../core/include/skyisle/island/types.hpp) 和 [生成顺序](../core/src/island/generate.cpp)。
+- **岛群**从 `NodeInputs` 和 `PlanetView` 取得本群标量及全星球约束。`generate` 依次完成原生地形、汇流和河湖、资源、气候与第 `year` 年逐日天气，再算聚落与河网。`GenerationOptions` 的格距用 m，`Group.res_km` 用 km，天气随机流带年份。`GeneratedGroup` 返回细版计算结果及水系完成时采样的粗版，按格距去重并从粗到细排列。查看 [输入类型](../core/include/skyisle/island/types.hpp)、[请求与结果](../core/include/skyisle/island/generate.hpp) 和 [生成顺序](../core/src/island/generate.cpp)。
 
 ## 运行编排与状态
 
@@ -20,7 +20,7 @@
 
 ## 底层 API 与文件读写
 
-- **调用边界**将配置展成 `num`、`vec`、`str` 表。行星用 `planet_config`，岛群用 `flat_config` 并转换板块键名。nanobind 把表转成核心 `Config`，将结果转回数组和字典。州渚从出厂 `config.tsv` 读同类配置表并直接调用静态库。查看 [配置结构](../core/include/skyisle/config.hpp)、[行星绑定](../core/python/bind_planet.cpp)、[社会绑定](../core/python/bind_civ.cpp)、[岛群绑定](../core/python/bind_island.cpp) 和 [州渚配置入口](../../../src/gen_config.cpp)。
+- **调用边界**将配置展成 `num`、`vec`、`str` 表。行星用 `planet_config`，岛群用 `flat_config` 并转换板块键名。nanobind 把表转成核心 `Config`，将结果转回数组和字典。州渚从出厂 `config.tsv` 读同类配置表，按世界和节点提交整群请求，将返回值转到游戏导出层。查看 [配置结构](../core/include/skyisle/config.hpp)、[行星绑定](../core/python/bind_planet.cpp)、[社会绑定](../core/python/bind_civ.cpp)、[岛群绑定](../core/python/bind_island.cpp) 和 [州渚配置入口](../../../src/gen_config.cpp)。
 - **文件边界**由行星各步的 `write` 固定字段、精度和顺序。岛群的 `output`、`climate`、`resources` 写 `terrain.npz`、`rivers.json`、`island.json`、逐日天气及预览。州渚的 `gen_export` 转为游戏文件，由 `GroupWorld` 经 Godot 读入。开局细包随游戏发货，按需生成采用当前核心和对应世界的配置。查看 [岛群写出](../skyisle_gen/island/output.py)、[游戏导出](../../../src/gen_export.cpp) 和 [游戏读包](../../../src/world.cpp)。
 
 ## 验证入口
