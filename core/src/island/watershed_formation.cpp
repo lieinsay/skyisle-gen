@@ -10,7 +10,7 @@ namespace skyisle::island {
 
 WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObservation,2>& observations,
         const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed,
-        std::vector<double>* registered_rock) {
+        std::vector<double>* registered_rock, const std::function<void(int,double)>& progress) {
     if (registered_rock) {
         registered_rock->resize(early.nodes.size());
         for (size_t i = 0; i < early.nodes.size(); ++i) (*registered_rock)[i] = early.nodes[i].rock;
@@ -29,7 +29,7 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
     }
     bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
     bed.terrain = std::move(early);
-    bed.solid = local_evolve(bed.terrain, bed.forming_config, seed);
+    bed.solid = local_evolve(bed.terrain, bed.forming_config, seed, progress);
     return bed;
 }
 

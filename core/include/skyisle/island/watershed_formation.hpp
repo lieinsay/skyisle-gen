@@ -31,7 +31,7 @@ struct WatershedReplay {
 // 用两档同源岩面和原始覆土登记露岩，再用真实天气从这份岩土起算。
 WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObservation,2>& observations,
         const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed,
-        std::vector<double>* registered_rock = nullptr);
+        std::vector<double>* registered_rock = nullptr, const std::function<void(int,double)>& progress = {});
 
 // 按已演化的河道及演化前后的溢流洼地选择同源细网。格距过渡至多相差一档。
 std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::vector<double>& registered_rock,

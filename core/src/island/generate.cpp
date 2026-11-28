@@ -296,11 +296,19 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         result.watershed_beds.reserve(result.watershed_initial.size());
         for (size_t i = 0; i < result.watershed_initial.size(); ++i) {
             const auto& early = result.watershed_initial[i];
+            const auto progress = [&](int refinement) -> std::function<void(int,double)> {
+                if (!options.watershed_progress) return {};
+                const auto report = [&,refinement](int, double years) {
+                    options.watershed_progress(i,result.watershed_initial.size(),early.island,refinement,years);
+                };
+                report(0, 0.);
+                return report;
+            };
             const auto* column_shift = regional_shift.size() ? &regional_shift : nullptr;
             const Config config = column_shift ? growing_fold_config(c, early, std::move(mesh_shifts[i])) : c;
             std::vector<double> registered_rock;
             auto bed = form_watershed_bed(early, result.watershed_rock[i], config, weather, static_cast<int>(spinup_days),
-                inp.seed, detail_source ? &registered_rock : nullptr);
+                inp.seed, detail_source ? &registered_rock : nullptr, progress(options.watershed_refinement));
             if (detail_source) {
                 const Group& source = *detail_source;
                 const int detail = options.watershed_detail_refinement;
@@ -313,7 +321,7 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
                     const Config refined_config = column_shift ? growing_fold_config(c, refined, std::move(detailed_shift)) : c;
                     bed.forming_config = local_forming_weather(refined, refined_config, weather, static_cast<int>(spinup_days));
                     bed.terrain = std::move(refined);
-                    bed.solid = local_evolve(bed.terrain, bed.forming_config, inp.seed);
+                    bed.solid = local_evolve(bed.terrain, bed.forming_config, inp.seed, progress(detail));
                 }
                 if (options.watershed_replay && options.watershed_replay->refinement > 0) {
                     const int water_refinement = options.watershed_replay->refinement;

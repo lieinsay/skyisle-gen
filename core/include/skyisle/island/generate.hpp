@@ -35,6 +35,8 @@ struct GenerationOptions {
     int watershed_detail_refinement = 0;  // 0 保留先导网格。正数在形成的河道和洼地细网重演地貌。
     // 打包时逐岛接收成熟地貌，释放已使用的调查网。无接收者时仍保留全部诊断结果。
     std::function<void(const Group&, const WatershedBed&, const LocalWaterForcing&)> receive_watershed_bed;
+    // 顺序号、总岛数、原生岛号、加密倍数和已演化年数，回调抛出异常时结束本次生成。
+    std::function<void(size_t,size_t,int,int,double)> watershed_progress;
 };
 
 struct GeneratedGroup {
