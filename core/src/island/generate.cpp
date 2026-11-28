@@ -12,6 +12,7 @@
 #include "skyisle/island/build.hpp"
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/landforms.hpp"
+#include "skyisle/island/local_passages.hpp"
 #include "skyisle/island/resources.hpp"
 #include "skyisle/island/rivernet.hpp"
 #include "skyisle/island/settle.hpp"
@@ -25,7 +26,8 @@ double now_s() {
 }
 
 void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, const PlanetView& pv,
-        const Config& config, const GenerationOptions& options, std::vector<LocalMesh>& water_targets) {
+        const Config& config, const GenerationOptions& options, std::vector<LocalMesh>& water_targets,
+        std::optional<Group>& detail_source) {
     Config reference = config;
     reference.num["surface.enabled"] = 1;
     reference.num["watershed.enabled"] = 1;
@@ -69,7 +71,7 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
         for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
             if (!supported[island]) continue;
             output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
-            if (options.watershed_replay && options.watershed_replay->refinement != 0) {
+            if (!options.watershed_detail_refinement && options.watershed_replay && options.watershed_replay->refinement != 0) {
                 water_targets.push_back(local_mesh(initial, survey, island, options.watershed_replay->refinement));
             }
         }
@@ -95,6 +97,7 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
             output.watershed_rock[i][scale] = observe_early_rock(output.watershed_initial[i], initial, fine);
         }
     }
+    if (options.watershed_detail_refinement > 0) detail_source = std::move(initial);
 }
 
 WeatherYear build_weather_year(const Group& group, const Config& config, int year) {
@@ -118,6 +121,11 @@ LocalWaterForcing collect_watershed_weather(const Group& group, const Config& co
         append(build_weather_year(group, config, group.year + offset));
     }
     return forcing;
+}
+
+bool is_nested_refinement(int parent, int detail) {
+    const int ratio = detail / parent;
+    return ratio >= 2 && detail <= 64 && detail % parent == 0 && (ratio & (ratio - 1)) == 0;
 }
 }  // namespace
 
@@ -152,13 +160,15 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     if (options.watershed_replay && !options.watershed_formation_spinup) {
         throw std::invalid_argument("watershed replay requires a formed bed");
     }
-    if (options.watershed_replay && options.watershed_replay->refinement != 0) {
-        const int refinement = options.watershed_replay->refinement;
-        const int parent = options.watershed_refinement;
-        const int ratio = refinement / parent;
-        if (ratio < 2 || refinement > 64 || refinement % parent || (ratio & (ratio - 1))) {
-            throw std::invalid_argument("watershed replay needs nested refinement of the formed terrain");
-        }
+    if (options.watershed_detail_refinement && (!options.watershed_formation_spinup ||
+            (options.watershed_refinement & (options.watershed_refinement - 1)) ||
+            !is_nested_refinement(options.watershed_refinement, options.watershed_detail_refinement))) {
+        throw std::invalid_argument("watershed detail requires a formed bed and nested dyadic refinement");
+    }
+    if (options.watershed_replay && options.watershed_replay->refinement != 0 &&
+            !is_nested_refinement(std::max(options.watershed_refinement, options.watershed_detail_refinement),
+                                  options.watershed_replay->refinement)) {
+        throw std::invalid_argument("watershed replay needs nested refinement of the formed terrain");
     }
     for (double res : options.lod_resolutions_m) {
         if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
@@ -178,7 +188,8 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         detect_landforms(g, c);
     }
     std::vector<LocalMesh> water_targets;
-    if (options.watershed_refinement > 0) prepare_watershed_initial(result, inp, pv, c, options, water_targets);
+    std::optional<Group> detail_source;
+    if (options.watershed_refinement > 0) prepare_watershed_initial(result, inp, pv, c, options, water_targets, detail_source);
     if (steps >= 3) {
         const double t0 = now_s();
         g.clim = build_climate(g.inp, pv, c);
@@ -205,9 +216,30 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         }
         result.watershed_beds.reserve(result.watershed_initial.size());
         for (size_t i = 0; i < result.watershed_initial.size(); ++i) {
-            result.watershed_beds.push_back(form_watershed_bed(result.watershed_initial[i], result.watershed_rock[i],
-                c, weather, static_cast<int>(spinup_days), inp.seed));
+            const auto& early = result.watershed_initial[i];
+            std::vector<double> registered_rock;
+            auto bed = form_watershed_bed(early, result.watershed_rock[i], c, weather, static_cast<int>(spinup_days),
+                inp.seed, detail_source ? &registered_rock : nullptr);
+            if (detail_source) {
+                const Group& source = *detail_source;
+                const int detail = options.watershed_detail_refinement;
+                auto levels = watershed_detail_levels(bed, source.H, source.W, detail);
+                if (*std::max_element(levels.begin(), levels.end()) > options.watershed_refinement) {
+                    auto refined = local_mesh(source, source, early.island, detail, levels);
+                    apply_registered_rock(early, registered_rock, refined);
+                    bed.forming_config = local_forming_weather(refined, c, weather, static_cast<int>(spinup_days));
+                    bed.terrain = std::move(refined);
+                    bed.solid = local_evolve(bed.terrain, bed.forming_config, inp.seed);
+                }
+                if (options.watershed_replay && options.watershed_replay->refinement > 0) {
+                    const int water_refinement = options.watershed_replay->refinement;
+                    for (auto& level : levels) level *= water_refinement / detail;
+                    water_targets.push_back(local_mesh(source, source, early.island, water_refinement, levels));
+                }
+            }
+            result.watershed_beds.push_back(std::move(bed));
         }
+        detail_source.reset();
         if (options.watershed_replay) {
             result.watershed_replays.reserve(result.watershed_beds.size());
             for (size_t i = 0; i < result.watershed_beds.size(); ++i) {

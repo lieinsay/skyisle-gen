@@ -31,6 +31,7 @@ struct GenerationOptions {
     std::optional<std::vector<int>> watershed_rock_islands;  // 请求独立两档岩面。空数组覆盖所有可构网的岛。
     std::optional<int> watershed_formation_spinup;  // 生成演化床面，丢弃供水统计开始前的整年数。
     std::optional<WatershedReplayOptions> watershed_replay;
+    int watershed_detail_refinement = 0;  // 0 保留先导网格。正数在形成的河道和洼地细网重演地貌。
 };
 
 struct GeneratedGroup {

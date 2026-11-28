@@ -51,6 +51,7 @@ add_library(skyisle_core STATIC
     src/island/lateral_erosion.cpp
     src/island/local_rock_detail.cpp
     src/island/watershed_formation.cpp
+    src/island/watershed_detail.cpp
     src/island/contact_solution.cpp
     src/island/local_water.cpp
     src/island/local_flow_surface.cpp

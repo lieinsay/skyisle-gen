@@ -9,7 +9,12 @@
 namespace skyisle::island {
 
 WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObservation,2>& observations,
-        const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed) {
+        const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed,
+        std::vector<double>* registered_rock) {
+    if (registered_rock) {
+        registered_rock->resize(early.nodes.size());
+        for (size_t i = 0; i < early.nodes.size(); ++i) (*registered_rock)[i] = early.nodes[i].rock;
+    }
     WatershedBed bed;
     bed.subgrid_rock = common_early_rock(early, observations[0].subgrid, observations[1].subgrid);
     bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
@@ -19,6 +24,9 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
     bed.solid = local_evolve(bed.terrain, bed.forming_config, seed);
     bed.exposed_rock = condition_exposed_basin_rock(early, observations[0].native_band,
         observations[1].native_band, bed.terrain, config.get("surface.h_star_m"));
+    if (registered_rock) {
+        for (size_t i = 0; i < early.nodes.size(); ++i) (*registered_rock)[i] = early.nodes[i].rock - (*registered_rock)[i];
+    }
     if (bed.exposed_rock.changed_nodes > 0) {
         bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
         bed.terrain = std::move(early);

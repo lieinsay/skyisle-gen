@@ -1155,7 +1155,8 @@ void bind_island(nb::module_& m) {
     m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads,
                         const std::vector<double>& lod_resolutions, int watershed_refinement, int watershed_years,
                         const std::optional<std::vector<int>>& watershed_rock_islands,
-                        std::optional<int> watershed_formation_spinup, const std::optional<nb::dict>& watershed_replay) {
+                        std::optional<int> watershed_formation_spinup, const std::optional<nb::dict>& watershed_replay,
+                        int watershed_detail_refinement) {
         const NodeInputs ni = inp_from(inp);
         PlanetView pv_tmp;
         Config c_tmp;
@@ -1163,6 +1164,7 @@ void bind_island(nb::module_& m) {
         const Config& c = cfg_of(cfg, c_tmp);
         GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement,
                                         watershed_years, watershed_rock_islands, watershed_formation_spinup};
+        options.watershed_detail_refinement = watershed_detail_refinement;
         if (watershed_replay) {
             const auto& request = *watershed_replay;
             WatershedReplayOptions replay;
@@ -1289,7 +1291,8 @@ void bind_island(nb::module_& m) {
         return d;
     }, "inp"_a, "planet"_a, "cfg"_a, "year"_a = 0, "steps"_a = 5, "res_m"_a = 0.0, "threads"_a = 1,
        "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0, "watershed_years"_a = 0,
-       "watershed_rock_islands"_a = nb::none(), "watershed_formation_spinup"_a = nb::none(), "watershed_replay"_a = nb::none());
+       "watershed_rock_islands"_a = nb::none(), "watershed_formation_spinup"_a = nb::none(), "watershed_replay"_a = nb::none(),
+       "watershed_detail_refinement"_a = 0);
 
     // 粗版的块降采样（lod._block_reduce）：输入群栅格的 island_id / height / landcover / river / lake
     m.def("block_reduce", [](ArrS2 island_id, ArrD2 height, ArrU2 landcover, ArrU2 river, ArrB2 lake, int f) {

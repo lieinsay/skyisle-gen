@@ -143,12 +143,14 @@ def generate(ctx, node: int, year: int = 0, res_m: float | None = None, export: 
              sets: list[str] | None = None, steps: int = 9, log=print, return_state: bool = False, out_root: Path | None = None,
              write: bool = True, lod_resolutions: list[float] | None = None, watershed_refinement: int = 0,
              watershed_years: int = 0, watershed_rock_islands: list[int] | None = None,
-             watershed_formation_spinup: int | None = None, watershed_replay: dict | None = None):
+             watershed_formation_spinup: int | None = None, watershed_replay: dict | None = None,
+             watershed_detail_refinement: int = 0):
     """生成一个岛群的全部产物，写到 out/<run>/islands/<node>/（out_root 给了就写到 out_root/<node>/，对照工具用）。返回目录。
     g["timing"] 记生成用时，g["island_config"] 记本次有效岛群配置。write=False 时返回 g；return_state=True 时返回目录与 g。
     watershed_refinement 请求原生流域初态网格，watershed_years 请求从 year 起的逐日水文气象。
     watershed_rock_islands 请求独立两档早期岩面，空列表表示所有可构网的岛。
     watershed_formation_spinup 请求演化床面并跳过指定年数的供水预热。
+    watershed_detail_refinement 由已演化河道和洼地确定细化地貌的位置。
     watershed_replay 以逐日天气回放到指定时刻，要求已请求床面。数据随内存结果返回。"""
     from .output import write_preview, write_preview_main, write_terrain
     settings = resolve_island_settings(ctx, sets)
@@ -163,7 +165,8 @@ def generate(ctx, node: int, year: int = 0, res_m: float | None = None, export: 
     g = generate_cpp(ctx, node, c, inp, year=year, res_m=res_m, steps=steps, log=log,
                      lod_resolutions=lod_resolutions, watershed_refinement=watershed_refinement,
                      watershed_years=watershed_years, watershed_rock_islands=watershed_rock_islands,
-                     watershed_formation_spinup=watershed_formation_spinup, watershed_replay=watershed_replay)
+                     watershed_formation_spinup=watershed_formation_spinup, watershed_replay=watershed_replay,
+                     watershed_detail_refinement=watershed_detail_refinement)
     g["island_config"] = c
     g["json"]["meta"]["capture_model"] = ("topographic-v1" if c["hydro"].get("capture_topographic_v1", False) else "legacy")
     g["json"]["meta"]["channel_model"] = "reach-gravel-v1" if c["hydro"].get("reach_geometry_v1", False) else "mean-flow-v1"
