@@ -1,4 +1,8 @@
 # 岛群精细地貌与水文。合入 [island] 后，所有具备陆地四边形的岛沿用同一份调查及天气。
+[island.hydro]
+capture_topographic_v1 = true  # 沿用岛群原有的地形夺流及河段断面，供原生概览、聚落和无细网的陆地使用。
+reach_geometry_v1 = true
+
 [island.watershed]
 group_refinement = 2
 detail_refinement = 8    # 河道和有连续面积的天然湖盆，在百米母格内解析到 12.5 米。
