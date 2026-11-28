@@ -44,6 +44,10 @@ struct GeneratedGroup {
     std::vector<WatershedReplay> watershed_replays;
 };
 
+// 有整群精细地貌配置时，从配置取样本尺度与天气窗口。显式初态请求仍可单独核对早期地貌。
+GenerationOptions resolve_group_watershed(const Config& config, GenerationOptions request);
+WatershedReplayOptions watershed_moment(const Config& config, int day, double seconds);
+
 [[nodiscard]] GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options);
 
 // 兼容以位置参数和可选输出参数调用的 C++ 工具。

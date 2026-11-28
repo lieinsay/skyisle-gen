@@ -171,7 +171,37 @@ std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double
     return lods;
 }
 
-GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options) {
+GenerationOptions resolve_group_watershed(const Config& config, GenerationOptions request) {
+    if (request.steps < 4 || request.watershed_refinement != 0 || !config.has("watershed.group_refinement")) return request;
+    auto integer = [&](const char* key) {
+        const double value = config.get(key);
+        if (!(value >= 0 && value <= std::numeric_limits<int>::max() && value == std::floor(value))) {
+            throw std::invalid_argument(std::string(key) + " requires a nonnegative integer");
+        }
+        return static_cast<int>(value);
+    };
+    request.watershed_refinement = integer("watershed.group_refinement");
+    if (!request.watershed_refinement) return request;
+    if (!request.watershed_detail_refinement) request.watershed_detail_refinement = integer("watershed.detail_refinement");
+    if (!request.watershed_years) request.watershed_years = integer("watershed.weather_years");
+    if (!request.watershed_formation_spinup) request.watershed_formation_spinup = integer("watershed.spinup_years");
+    if (!request.watershed_rock_islands) request.watershed_rock_islands.emplace();
+    return request;
+}
+
+WatershedReplayOptions watershed_moment(const Config& config, int day, double seconds) {
+    WatershedReplayOptions replay;
+    replay.day = day;
+    replay.seconds = seconds;
+    replay.max_step_seconds = config.get("local.max_water_step_s");
+    replay.specific_yield = config.get("local.specific_yield");
+    replay.ground_speed_m_s = config.get("local.ground_speed_m_s");
+    replay.seep_m_day = config.list("local.seep_m_day");
+    return replay;
+}
+
+GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& request) {
+    const GenerationOptions options = resolve_group_watershed(c, request);
     const int steps = options.steps;
     if (!options.lod_resolutions_m.empty() && steps < 2) throw std::invalid_argument("LOD requires the hydro stage");
     if (options.watershed_refinement != 0 && (options.watershed_refinement < 1 || options.watershed_refinement > 64 || steps < 2)) {

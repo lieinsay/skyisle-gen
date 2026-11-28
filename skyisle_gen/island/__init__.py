@@ -106,6 +106,19 @@ def island_config(ctx, sets: list[str] | None = None) -> dict:
     return settings.island
 
 
+def with_island_profile(ctx, path: Path):
+    """在已有行星产物上应用一份岛群配置，保留行星、天气输入和原上下文。"""
+    import tomllib
+    with Path(path).open("rb") as file:
+        profile = tomllib.load(file)
+    if set(profile) != {"island"} or not isinstance(profile["island"], dict):
+        raise ValueError(f"{path} 必须只含 [island] 配置")
+    result = copy(ctx)
+    result.cfg = {**ctx.cfg, "island": _deep_merge(ctx.cfg.get("island", {}), profile["island"])}
+    result.island_stamp = None
+    return result
+
+
 def _node_inputs(ctx, node: int) -> dict:
     isl = ctx.load_npz(3, "islands")
     cli = ctx.load_npz(4, "climate_islands")

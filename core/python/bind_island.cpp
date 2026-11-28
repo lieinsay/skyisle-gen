@@ -1170,13 +1170,16 @@ void bind_island(nb::module_& m) {
             WatershedReplayOptions replay;
             replay.day = nb::cast<int>(request["day"]);
             replay.seconds = num(request, "seconds");
-            replay.max_step_seconds = num(request, "max_step_seconds");
-            replay.specific_yield = num(request, "specific_yield");
-            replay.ground_speed_m_s = num(request, "ground_speed_m_s");
-            replay.seep_m_day = nb::cast<std::vector<double>>(request["seep_m_day"]);
+            const bool configured = c.has("local.max_water_step_s");
+            if (configured) replay = watershed_moment(c, replay.day, replay.seconds);
+            if (!configured || request.contains("max_step_seconds")) replay.max_step_seconds = num(request, "max_step_seconds");
+            if (!configured || request.contains("specific_yield")) replay.specific_yield = num(request, "specific_yield");
+            if (!configured || request.contains("ground_speed_m_s")) replay.ground_speed_m_s = num(request, "ground_speed_m_s");
+            if (!configured || request.contains("seep_m_day")) replay.seep_m_day = nb::cast<std::vector<double>>(request["seep_m_day"]);
             if (request.contains("refinement")) replay.refinement = nb::cast<int>(request["refinement"]);
             options.watershed_replay = std::move(replay);
         }
+        options = resolve_group_watershed(c, std::move(options));
         GeneratedGroup result;
         {
             nb::gil_scoped_release rel;
@@ -1204,8 +1207,8 @@ void bind_island(nb::module_& m) {
             d["settle_pop"] = g.settle_pop;
         }
         if (g.has_rnet) d["rivernet"] = rivernet_dict(g.rnet);
-        if (watershed_refinement > 0) d["watershed_initial"] = nb::cast(std::move(result.watershed_initial));
-        if (watershed_rock_islands) {
+        if (options.watershed_refinement > 0) d["watershed_initial"] = nb::cast(std::move(result.watershed_initial));
+        if (options.watershed_rock_islands) {
             nb::list observations;
             for (auto& island : result.watershed_rock) {
                 nb::list surveys;
@@ -1233,7 +1236,7 @@ void bind_island(nb::module_& m) {
             weather["temp_c"] = nb::cast(forcing.temp_c);
             d["watershed_weather"] = std::move(weather);
         }
-        if (watershed_formation_spinup) {
+        if (options.watershed_formation_spinup) {
             const auto rock_ledger = [](const RockDetailLedger& measured) {
                 nb::dict row;
                 row["redistributed_m3"] = measured.redistributed_m3;

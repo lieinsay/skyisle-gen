@@ -1,0 +1,31 @@
+# 岛群精细地貌与水文。合入 [island] 后，所有具备陆地四边形的岛沿用同一份调查及天气。
+[island.watershed]
+group_refinement = 2
+detail_refinement = 4
+weather_years = 6
+spinup_years = 3
+regional_folds = true
+fold_coupled = true
+fold_inherited_phase = true
+fold_growth_years = 100000
+
+[island.surface]
+karst = 1
+window_yr = 200000
+dt_yr = 250
+
+[island.local]
+loose_repose = 1
+submerged_bedload = 1
+survey_wetted_width = 1
+lateral_mode = 2
+lateral_ratio = 1
+lateral_support_m = 100
+passage_side_m = 1.21
+passage_manning_n = 0.035
+covered_flux_m_s = 0.0000065
+specific_yield = 0.2
+ground_speed_m_s = 0.06388888888888888  # 230 m/h
+max_water_step_s = 10800
+# 裸露岩性的渗漏（m/日）沿用水文调查顺序。前两个正值取渗透区间的几何均值后换算至日。
+seep_m_day = [0.0, 0.006692515222246416, 0.00011460952672443944, 0.03, 0.03, 0.0]
