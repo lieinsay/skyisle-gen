@@ -781,7 +781,18 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         if(!w.initial_volumes.empty())h=w.initial_head_hi.empty()?storage.level(int(r),stock,h):Head(w.initial_head_hi[r],w.initial_head_lo[r]);
         else if(initial_depth>0 || std::isfinite(w.initial_level_z))h=std::isfinite(w.initial_level_z)?Head(std::max(bottom[r],w.initial_level_z)):Head(bottom[r])+initial_depth;
         if(!std::isfinite(h.hi+h.lo) || h<bottom[r])throw std::invalid_argument("local water: invalid initial control head");
-        for(int k:members[r]){const double geometric=curve(k).at(h)[0];if(!w.initial_volumes.empty() && std::fabs(geometric-volume[k])>std::max(1e-6,volume[k]*1e-8))throw std::invalid_argument("local water: restart head/surface-volume mismatch");if(w.initial_volumes.empty())volume[k]=geometric;level[k]=h;}
+        const bool dry_checkpoint=stock==0. && !w.initial_head_hi.empty();
+        for(int k:members[r]){
+            Head member=h;
+            // 排空后入口的干床可以高于地下通道。按保存的各地表水头及通道干底恢复，和 scatter 的接受态相同。
+            if(dry_checkpoint) member=size_t(k)<nc ? Head(w.initial_head_hi[k],w.initial_head_lo[k]) : Head(curve(k).z.front());
+            if(!std::isfinite(member.hi+member.lo) || member<bottom[r]) throw std::invalid_argument("local water: invalid restart member head");
+            const double geometric=curve(k).at(member)[0];
+            if(!w.initial_volumes.empty() && std::fabs(geometric-volume[k])>std::max(1e-6,volume[k]*1e-8))
+                throw std::invalid_argument("local water: restart head/surface-volume mismatch at control "+std::to_string(r)+", member "+std::to_string(k));
+            if(w.initial_volumes.empty()) volume[k]=geometric;
+            level[k]=member;
+        }
     }
     auto covered_stock=[&](){double sum=0;for(const auto&s:covered)sum+=s.stock;return sum;};
     result.initial=std::accumulate(volume.begin(),volume.end(),0.0)+covered_stock();
