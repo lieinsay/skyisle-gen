@@ -74,6 +74,7 @@ struct LocalRoute {
 };
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 LocalRoute local_facet_routes(const LocalMesh& mesh,const std::vector<double>& ground);
+std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
 // Read-only exact minimax escape height on the PL terrain graph. No artificial
 // drainage gradient is added; a flat or directly draining point has no basin.

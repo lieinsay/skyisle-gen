@@ -1,5 +1,7 @@
 #pragma once
 #include "skyisle/island/channel_shape.hpp"
+#include <limits>
+#include <memory>
 #include <unordered_map>
 namespace skyisle::island {
 struct WaterBedVertex {double x=0,z=0,bed=0,stage=0;};
@@ -17,6 +19,11 @@ struct RetainedLake {
     int id=-1, island=-1, cells=0;
     double x=0,z=0,level=0,spill=0,bottom=0,area=0,volume=0;
     double min_x=0,max_x=0,min_z=0,max_z=0;
+};
+struct DrainagePoint { double x=0,z=0,area_km2=0; };
+struct WettedChannel {
+    DrainagePoint site;
+    double dir_x=0,dir_z=0,width=0;
 };
 // Split an exported section loft at every source PL face. The resulting bed
 // is exactly source background + PL section residual inside each face.
@@ -39,6 +46,7 @@ public:
     double x0=0,z0=0,res=100;
     std::vector<WaterBedFace> faces;
     std::vector<RetainedLake> retained_lakes;
+    std::shared_ptr<const std::vector<DrainagePoint>> drainage;
     void index();
     // A positive scale selects soil and transported thicknesses (m); legacy
     // fields already contain exposed-rock and fluvial fractions.
@@ -47,5 +55,7 @@ public:
     std::vector<size_t> query_faces(double xmin,double zmin,double xmax,double zmax) const;
     double ground(double x,double z,int island,std::array<float,5>* appearance=nullptr) const;
     double stage(double x,double z,int island,int* surface_kind=nullptr,const WaterBedFace** selected=nullptr) const;
+    double channel_width(double x,double z,int island,double flow_x,double flow_z) const;
+    bool nearest_wet_channel(double x,double z,int island,double radius,double min_area_km2,WettedChannel& result) const;
 };
 }
