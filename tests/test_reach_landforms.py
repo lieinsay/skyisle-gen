@@ -153,6 +153,32 @@ def test_lake_rock_survey_preserves_each_native_columns_budget_and_buried_ground
     np.testing.assert_array_equal(dry.state()['nodes'][:,2],n[:,2])
 
 
+def test_exposed_source_rock_on_a_dry_slope_uses_only_its_own_column():
+    state = fixture(2).state()
+    state['hydraulic'] = False
+    n = state['nodes']
+    n[:, 2] = 120. + .02 * n[:, 0]
+    n[:, 3] = np.where(n[:, 0] < 250., 10., 0.)
+    rock = n[:, 2]
+    proposal = np.where(np.arange(len(n)) % 2, -2., 2.)
+    unpaired = n[:, 11] == n[len(n)//2, 11]
+    proposal[unpaired] = 2.
+    first, second = rock + proposal, rock + .5 * proposal
+    disagree = np.arange(len(n)) % 7 == 0
+    second[disagree] = rock[disagree] - proposal[disagree]
+
+    mesh = _core.local_mesh_restore(state)
+    report = mesh.condition_exposed_source_rock(first, second, .1)
+    after = mesh.state()['nodes']
+    change = after[:, 2] - rock
+    assert report['changed_nodes'] and np.max(abs(change)) > .9
+    assert np.all(abs(change) <= 1. + 1e-9)
+    np.testing.assert_array_equal(change[disagree | unpaired | (n[:, 12] != 0)], 0.)
+    np.testing.assert_allclose(change[n[:, 3] > 0], 0., atol=1e-9)
+    np.testing.assert_allclose(np.bincount(n[:, 11].astype(int), weights=change*n[:, 6]), 0., atol=1e-6)
+    np.testing.assert_array_equal(after[:, 3:], n[:, 3:])
+
+
 def test_accepted_sediment_is_passive_for_water_and_respects_finite_stock():
     m = fixture(1); s = m.state(); n = s['nodes']; nc = len(s['cell_metrics'])
     w = dict(forcing(1), duration_seconds=50., moment_day=0, moment_seconds=50.)

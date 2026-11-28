@@ -21,6 +21,10 @@ RockDetailLedger condition_early_rock(LocalMesh&,const GridD& height,const GridD
     const Grid<int16_t>& land,double fine_x,double fine_z,double fine_spacing,
     double source_x,double source_z,bool differential_erosion,bool include_native_band=false);
 RockDetailLedger common_early_rock(LocalMesh&,const std::vector<double>& first,const std::vector<double>& second);
+// Both surveys describe the early bed. Register exposed rock while conserving its
+// native column before evolving either drainage or cover.
+RockDetailLedger condition_exposed_source_rock(LocalMesh&,const std::vector<double>& first,
+                                             const std::vector<double>& second,double cover_scale_m);
 RockDetailLedger condition_exposed_basin_rock(LocalMesh&,const std::vector<double>& first,const std::vector<double>& second,
                                              const LocalMesh& pilot,double cover_scale_m);
 }

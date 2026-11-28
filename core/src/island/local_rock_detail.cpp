@@ -172,40 +172,23 @@ RockDetailLedger common_early_rock(LocalMesh& m,const std::vector<double>& first
     return balance(m,dz,{},area);
 }
 
-RockDetailLedger condition_exposed_basin_rock(LocalMesh& m,const std::vector<double>& first,const std::vector<double>& second,
-                                              const LocalMesh& pilot,double cover_scale) {
+namespace {
+RockDetailLedger register_exposed_columns(LocalMesh& m,const std::vector<double>& first,
+                                          const std::vector<double>& second,const std::vector<double>& exposure) {
     const size_t n=m.nodes.size();
-    if(m.hydraulic || pilot.hydraulic || m.source_res!=pilot.source_res || pilot.nodes.size()!=n ||
-       first.size()!=n || second.size()!=n || !(cover_scale>0 && std::isfinite(cover_scale)))
-        throw std::invalid_argument("exposed basin rock: incompatible reference or observations");
-    std::vector<double> ground(n),wet_area(n),delta(n);
-    for(size_t k=0;k<n;++k) {
-        const auto& before=m.nodes[k];const auto& after=pilot.nodes[k];
-        if(before.x!=after.x || before.z!=after.z || before.source_cell!=after.source_cell || before.area!=after.area ||
-           !std::isfinite(first[k]+second[k]) || first[k]<before.floor-1e-8 || second[k]<before.floor-1e-8)
-            throw std::invalid_argument("exposed basin rock: source columns differ");
-        ground[k]=after.rock+after.soil;
-    }
-    const auto escape=local_escape_levels(pilot,ground);
-    for(const auto& t:pilot.triangles) {
-        const int ids[]={t.a,t.b,t.c};double sill=std::numeric_limits<double>::infinity();
-        for(int v:ids)if(escape[v]>ground[v])sill=std::min(sill,escape[v]);
-        if(!std::isfinite(sill))continue;
-        const auto area=local_wet_vertex_areas(t,{ground[t.a],ground[t.b],ground[t.c]},sill);
-        for(int j=0;j<3;++j)wet_area[ids[j]]+=area[j];
-    }
-    // Use the pilot only to locate rock that can be exposed in a basin. Two
-    // independent early surveys supply the proposed relief; neither weather
-    // nor water depth is fed back as a prescribed elevation.
+    if(m.hydraulic || first.size()!=n || second.size()!=n)
+        throw std::invalid_argument("exposed rock: incompatible observations");
+    std::vector<double> delta(n);
     std::unordered_map<int,std::array<double,2>> budget;
     double support=0.;
     for(size_t k=0;k<n;++k) {
-        const auto& c=m.nodes[k];if(c.boundary || wet_area[k]<=0 || !(c.area>0))continue;
+        const auto& c=m.nodes[k];
+        if(!std::isfinite(first[k]+second[k]) || first[k]<c.floor-1e-8 || second[k]<c.floor-1e-8)
+            throw std::invalid_argument("exposed rock: invalid observed column");
+        if(c.boundary || exposure[k]<=0 || !(c.area>0))continue;
         const double a=first[k]-c.rock,b=second[k]-c.rock;
         if(a*b<=0)continue;
-        const double exposed=std::exp(-pilot.nodes[k].soil/cover_scale);
-        delta[k]=std::max(c.floor-c.rock,std::copysign(std::min(std::abs(a),std::abs(b)),a)*
-                                std::min(1.,wet_area[k]/c.area)*exposed);
+        delta[k]=std::max(c.floor-c.rock,std::copysign(std::min(std::abs(a),std::abs(b)),a)*exposure[k]);
         budget[c.source_cell][delta[k]>0?0:1]+=std::abs(delta[k])*c.area;
         support+=c.area;
     }
@@ -221,5 +204,44 @@ RockDetailLedger condition_exposed_basin_rock(LocalMesh& m,const std::vector<dou
     auto result=balance(m,delta,{},support);
     result.unused_positive_m3+=unused_positive;result.unused_negative_m3+=unused_negative;
     return result;
+}
+}
+
+RockDetailLedger condition_exposed_source_rock(LocalMesh& mesh,const std::vector<double>& first,
+                                               const std::vector<double>& second,double cover_scale) {
+    if(!(cover_scale>0 && std::isfinite(cover_scale)))
+        throw std::invalid_argument("exposed source rock: invalid cover scale");
+    std::vector<double> exposure;
+    exposure.reserve(mesh.nodes.size());
+    for(const auto& node:mesh.nodes) exposure.push_back(std::exp(-node.soil/cover_scale));
+    return register_exposed_columns(mesh,first,second,exposure);
+}
+
+RockDetailLedger condition_exposed_basin_rock(LocalMesh& m,const std::vector<double>& first,const std::vector<double>& second,
+                                              const LocalMesh& pilot,double cover_scale) {
+    const size_t n=m.nodes.size();
+    if(pilot.hydraulic || m.source_res!=pilot.source_res || pilot.nodes.size()!=n ||
+       !(cover_scale>0 && std::isfinite(cover_scale)))
+        throw std::invalid_argument("exposed basin rock: incompatible reference or observations");
+    std::vector<double> ground(n),wet_area(n);
+    for(size_t k=0;k<n;++k) {
+        const auto& before=m.nodes[k];const auto& after=pilot.nodes[k];
+        if(before.x!=after.x || before.z!=after.z || before.source_cell!=after.source_cell || before.area!=after.area)
+            throw std::invalid_argument("exposed basin rock: source columns differ");
+        ground[k]=after.rock+after.soil;
+    }
+    const auto escape=local_escape_levels(pilot,ground);
+    for(const auto& t:pilot.triangles) {
+        const int ids[]={t.a,t.b,t.c};double sill=std::numeric_limits<double>::infinity();
+        for(int v:ids)if(escape[v]>ground[v])sill=std::min(sill,escape[v]);
+        if(!std::isfinite(sill))continue;
+        const auto area=local_wet_vertex_areas(t,{ground[t.a],ground[t.b],ground[t.c]},sill);
+        for(int j=0;j<3;++j)wet_area[ids[j]]+=area[j];
+    }
+    for(size_t k=0;k<n;++k) {
+        const auto& after=pilot.nodes[k];
+        wet_area[k]=after.area>0 ? std::min(1.,wet_area[k]/after.area)*std::exp(-after.soil/cover_scale) : 0.;
+    }
+    return register_exposed_columns(m,first,second,wet_area);
 }
 }

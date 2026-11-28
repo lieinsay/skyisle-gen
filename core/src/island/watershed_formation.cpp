@@ -17,21 +17,14 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
     }
     WatershedBed bed;
     bed.subgrid_rock = common_early_rock(early, observations[0].subgrid, observations[1].subgrid);
-    bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
-
-    // 先导只登记潜在露岩湖盆。第二遍用纠正后的早期岩土重起，保留相同的天气和构造规则。
-    bed.terrain = early;
-    bed.solid = local_evolve(bed.terrain, bed.forming_config, seed);
-    bed.exposed_rock = condition_exposed_basin_rock(early, observations[0].native_band,
-        observations[1].native_band, bed.terrain, config.get("surface.h_star_m"));
+    bed.exposed_rock = condition_exposed_source_rock(early, observations[0].native_band,
+        observations[1].native_band, config.get("surface.h_star_m"));
     if (registered_rock) {
         for (size_t i = 0; i < early.nodes.size(); ++i) (*registered_rock)[i] = early.nodes[i].rock - (*registered_rock)[i];
     }
-    if (bed.exposed_rock.changed_nodes > 0) {
-        bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
-        bed.terrain = std::move(early);
-        bed.solid = local_evolve(bed.terrain, bed.forming_config, seed);
-    }
+    bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
+    bed.terrain = std::move(early);
+    bed.solid = local_evolve(bed.terrain, bed.forming_config, seed);
     return bed;
 }
 

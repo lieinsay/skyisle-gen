@@ -16,6 +16,14 @@
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
 namespace {
+nb::dict exposed_rock_ledger(const RockDetailLedger& r) {
+    nb::dict out;
+    out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;
+    out["maximum_cut_m"]=r.maximum_cut_m;out["maximum_rise_m"]=r.maximum_rise_m;
+    out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;
+    out["unused_positive_m3"]=r.unused_positive_m3;out["unused_negative_m3"]=r.unused_negative_m3;
+    return out;
+}
 LocalWaterForcing climate_forcing(const nb::dict&weather){
     LocalWaterForcing w;w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);
     w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);
@@ -195,13 +203,15 @@ void bind_local_watershed(nb::module_& module) {
             nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;out["maximum_cut_m"]=r.maximum_cut_m;
             out["maximum_rise_m"]=r.maximum_rise_m;out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;return out;
         })
+        .def("condition_exposed_source_rock",[](LocalMesh& m,nb::handle first,nb::handle second,double scale){
+            const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
+            {nb::gil_scoped_release release;r=condition_exposed_source_rock(m,a,b,scale);}
+            return exposed_rock_ledger(r);
+        },nb::arg("first_rock_m"),nb::arg("second_rock_m"),nb::arg("cover_scale_m"))
         .def("condition_exposed_basin_rock",[](LocalMesh& m,nb::handle first,nb::handle second,const LocalMesh& pilot,double scale){
             const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
             {nb::gil_scoped_release release;r=condition_exposed_basin_rock(m,a,b,pilot,scale);}
-            nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;
-            out["maximum_cut_m"]=r.maximum_cut_m;out["maximum_rise_m"]=r.maximum_rise_m;
-            out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;
-            out["unused_positive_m3"]=r.unused_positive_m3;out["unused_negative_m3"]=r.unused_negative_m3;return out;
+            return exposed_rock_ledger(r);
         },nb::arg("first_rock_m"),nb::arg("second_rock_m"),nb::arg("pilot"),nb::arg("cover_scale_m"))
         .def("colluvial_storm",[](const LocalMesh&m,nb::handle config,const nb::dict& weather,const nb::dict& material){
             Config tmp;const auto& c=cfg_of(config,tmp);const auto w=climate_forcing(weather);ColluvialMaterial p;

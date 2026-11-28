@@ -27,7 +27,7 @@ struct WatershedReplay {
     LocalWaterResult water;
 };
 
-// 先从两档岩面保留共同支持的细起伏，再用先导演化后的自然洼地选择露岩校正位置。
+// 用两档同源岩面和原始覆土登记露岩，再用真实天气从这份岩土起算。
 WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObservation,2>& observations,
         const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed,
         std::vector<double>* registered_rock = nullptr);
