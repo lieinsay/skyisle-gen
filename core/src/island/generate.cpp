@@ -22,6 +22,46 @@ double now_s() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
+
+std::vector<LocalMesh> prepare_watershed_initial(const NodeInputs& inp, const PlanetView& pv,
+        const Config& config, const GenerationOptions& options) {
+    Config reference = config;
+    reference.num["surface.enabled"] = 1;
+    reference.num["watershed.enabled"] = 1;
+    reference.num["hydro.capture_topographic_v1"] = 0;
+    reference.num["hydro.reach_geometry_v1"] = 0;
+    Group initial = build_terrain(inp, pv, reference, options.res_m, options.threads);
+    finalize_islands(initial);
+
+    // 参考河网只引导网格加密。供水采用同一早期地形的原生气候账，
+    // 河槽切深、洼地处理和台面校正后的高程不进入地貌初态。
+    reference.num["surface.enabled"] = 0;
+    reference.num["watershed.enabled"] = 0;
+    Group survey = initial;
+    build_hydro(survey, pv, reference, options.threads);
+    initial.runoff = std::move(survey.runoff);
+    initial.rain = std::move(survey.rain);
+    initial.pet = std::move(survey.pet);
+    initial.bfi = std::move(survey.bfi);
+
+    std::vector<uint8_t> supported(initial.islands.size());
+    for (int row = 0; row + 1 < initial.H; ++row) {
+        for (int col = 0; col + 1 < initial.W; ++col) {
+            const int island = initial.island_id(row, col);
+            if (island >= 0 && initial.island_id(row, col + 1) == island &&
+                    initial.island_id(row + 1, col) == island && initial.island_id(row + 1, col + 1) == island) {
+                supported[island] = 1;
+            }
+        }
+    }
+    std::vector<LocalMesh> meshes;
+    for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
+        if (supported[island]) {
+            meshes.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
+        }
+    }
+    return meshes;
+}
 }  // namespace
 
 std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double>& resolutions_m) {
@@ -37,11 +77,14 @@ std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double
 GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options) {
     const int steps = options.steps;
     if (!options.lod_resolutions_m.empty() && steps < 2) throw std::invalid_argument("LOD requires the hydro stage");
+    if (options.watershed_refinement != 0 && (options.watershed_refinement < 1 || options.watershed_refinement > 64 || steps < 2)) {
+        throw std::invalid_argument("watershed initial terrain requires the hydro stage and a refinement from 1 to 64");
+    }
     for (double res : options.lod_resolutions_m) {
         if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
     }
 
-    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}};
+    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}, {}};
     Group& g = result.group;
     finalize_islands(g);
     if (steps >= 2) {
@@ -52,6 +95,9 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         }
         build_resources(g, c);
         detect_landforms(g, c);
+    }
+    if (options.watershed_refinement > 0) {
+        result.watershed_initial = prepare_watershed_initial(inp, pv, c, options);
     }
     if (steps >= 3) {
         const double t0 = now_s();

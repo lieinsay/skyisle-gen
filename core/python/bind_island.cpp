@@ -1151,13 +1151,14 @@ void bind_island(nb::module_& m) {
         out["invalid_lake"]=invalid_lake;out["cycles_cut"]=cycles;out["maximum_relative_water_residual"]=worst_balance;
         return out;
     },"inp"_a,"planet"_a,"cfg"_a,"threads"_a=1);
-    m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads, const std::vector<double>& lod_resolutions) {
+    m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads,
+                        const std::vector<double>& lod_resolutions, int watershed_refinement) {
         const NodeInputs ni = inp_from(inp);
         PlanetView pv_tmp;
         Config c_tmp;
         const PlanetView& pv = pv_of(planet, pv_tmp);
         const Config& c = cfg_of(cfg, c_tmp);
-        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions};
+        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement};
         GeneratedGroup result;
         {
             nb::gil_scoped_release rel;
@@ -1185,6 +1186,7 @@ void bind_island(nb::module_& m) {
             d["settle_pop"] = g.settle_pop;
         }
         if (g.has_rnet) d["rivernet"] = rivernet_dict(g.rnet);
+        if (watershed_refinement > 0) d["watershed_initial"] = nb::cast(std::move(result.watershed_initial));
         if (!lod_resolutions.empty()) {
             nb::list entries;
             for (LodBlock& b : result.lods) {
@@ -1198,7 +1200,7 @@ void bind_island(nb::module_& m) {
         d["seconds"] = nb::make_tuple(g.sec_total, g.sec_hydro, g.sec_resources, g.sec_climate, g.sec_settle);
         return d;
     }, "inp"_a, "planet"_a, "cfg"_a, "year"_a = 0, "steps"_a = 5, "res_m"_a = 0.0, "threads"_a = 1,
-       "lod_resolutions"_a = std::vector<double>{});
+       "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0);
 
     // 粗版的块降采样（lod._block_reduce）：输入群栅格的 island_id / height / landcover / river / lake
     m.def("block_reduce", [](ArrS2 island_id, ArrD2 height, ArrU2 landcover, ArrU2 river, ArrB2 lake, int f) {

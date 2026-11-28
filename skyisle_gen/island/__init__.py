@@ -141,9 +141,10 @@ def build_terrain(ctx, node: int, c: dict, inp: dict, res_m: float | None = None
 
 def generate(ctx, node: int, year: int = 0, res_m: float | None = None, export: str | None = None,
              sets: list[str] | None = None, steps: int = 9, log=print, return_state: bool = False, out_root: Path | None = None,
-             write: bool = True, lod_resolutions: list[float] | None = None):
+             write: bool = True, lod_resolutions: list[float] | None = None, watershed_refinement: int = 0):
     """生成一个岛群的全部产物，写到 out/<run>/islands/<node>/（out_root 给了就写到 out_root/<node>/，对照工具用）。返回目录。
-    g["timing"] 记生成用时，g["island_config"] 记本次有效岛群配置。write=False 时返回 g；return_state=True 时返回目录与 g。"""
+    g["timing"] 记生成用时，g["island_config"] 记本次有效岛群配置。write=False 时返回 g；return_state=True 时返回目录与 g。
+    watershed_refinement 请求原生流域初态网格，随内存结果返回。"""
     from .output import write_preview, write_preview_main, write_terrain
     settings = resolve_island_settings(ctx, sets)
     c = settings.island
@@ -154,7 +155,8 @@ def generate(ctx, node: int, year: int = 0, res_m: float | None = None, export: 
     log(f"[island {node}] 陆地 {inp['area_km2']:.0f} km²（主岛 {inp['main_area_km2']:.0f}）台面 {inp['height_m']:.0f} m 可耕 {inp['arable_frac']:.3f} "
         f"河 {'有' if inp['has_river'] else '无'} 岛龄 {inp['age']:.2f} 降水 {inp['precip']:.2f} 温差 {inp['season_range']:.1f} °C")
     from .engine import generate_cpp            # 行星计划 P6b：整群在 C++ 里算，g 拼回同形；写产物在下面
-    g = generate_cpp(ctx, node, c, inp, year=year, res_m=res_m, steps=steps, log=log, lod_resolutions=lod_resolutions)
+    g = generate_cpp(ctx, node, c, inp, year=year, res_m=res_m, steps=steps, log=log,
+                     lod_resolutions=lod_resolutions, watershed_refinement=watershed_refinement)
     g["island_config"] = c
     g["json"]["meta"]["capture_model"] = ("topographic-v1" if c["hydro"].get("capture_topographic_v1", False) else "legacy")
     g["json"]["meta"]["channel_model"] = "reach-gravel-v1" if c["hydro"].get("reach_geometry_v1", False) else "mean-flow-v1"
