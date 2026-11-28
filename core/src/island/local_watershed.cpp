@@ -79,14 +79,7 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
         if (sampled_column_shift) sampled_column_shift->push_back(dz);
         const int id=int(m.nodes.size());m.nodes.push_back(n);nodes.emplace(key,id);return id;
     };
-    auto triangle=[&](int a,int b,int c,int cell) {
-        const auto&A=m.nodes[a];const auto&B=m.nodes[b];const auto&C=m.nodes[c];
-        const double area=std::fabs(cross(B.x-A.x,B.z-A.z,C.x-A.x,C.z-A.z))*.5;
-        if(area<=0)throw std::runtime_error("local mesh: degenerate source triangle");
-        const int id=int(m.triangles.size());m.triangles.push_back({a,b,c,cell,area});m.cells[cell].triangles.push_back(id);
-        for(int k:{a,b,c})m.nodes[k].area+=area/3;
-        m.cells[cell].area+=area;
-    };
+    std::vector<int> centers;
     for(int r=0;r+1<H;++r)for(int c=0;c+1<W;++c)if(valid[at(r,c)]) {
         const int subdivisions=fine[at(r,c)],step=unit/subdivisions;
         for(int sr=0;sr<subdivisions;++sr)for(int sc=0;sc<subdivisions;++sc) {
@@ -100,11 +93,33 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
             for(int k=0;k<right;++k)perimeter.push_back({r0+k*step/right,c0+step});
             for(int k=0;k<bottom;++k)perimeter.push_back({r0+step,c0+step-k*step/bottom});
             for(int k=0;k<left;++k)perimeter.push_back({r0+step-k*step/left,c0});
-            const int id=int(m.cells.size());LocalCell cell;cell.source_cell=r*W+c;
-            const int center=node(r0+step/2,c0+step/2);cell.x=m.nodes[center].x;cell.z=m.nodes[center].z;
+            LocalCell cell;cell.source_cell=r*W+c;
+            centers.push_back(node(r0+step/2,c0+step/2));
             for(auto p:perimeter)cell.vertices.push_back(node(p.first,p.second));m.cells.push_back(std::move(cell));
-            const auto vertices=m.cells[id].vertices;
-            for(size_t k=0;k<vertices.size();++k)triangle(center,vertices[k],vertices[(k+1)%vertices.size()],id);
+        }
+    }
+    assemble_local_fans(m,centers);
+    return m;
+}
+void assemble_local_fans(LocalMesh& m,const std::vector<int>& centers) {
+    if(m.hydraulic || centers.size()!=m.cells.size() || !m.triangles.empty() || !m.edges.empty() || !m.faces.empty())
+        throw std::invalid_argument("local mesh: expected unassembled solid cells");
+    for(auto& node:m.nodes){node.area=0;node.boundary=false;}
+    for(size_t i=0;i<m.cells.size();++i) {
+        auto& cell=m.cells[i];
+        const int center=centers[i];
+        const auto& a=m.nodes.at(center);
+        cell.x=a.x;cell.z=a.z;cell.area=0;cell.triangles.clear();
+        if(cell.vertices.size()<3)throw std::invalid_argument("local mesh: missing cell perimeter");
+        for(size_t j=0;j<cell.vertices.size();++j) {
+            const int b=cell.vertices[j],c=cell.vertices[(j+1)%cell.vertices.size()];
+            const auto& p=m.nodes.at(b);const auto& q=m.nodes.at(c);
+            const double area=std::fabs(cross(p.x-a.x,p.z-a.z,q.x-a.x,q.z-a.z))*.5;
+            if(!(area>0 && std::isfinite(area)))throw std::runtime_error("local mesh: degenerate source triangle");
+            cell.triangles.push_back(int(m.triangles.size()));
+            m.triangles.push_back({center,b,c,int(i),area});
+            for(int k:{center,b,c})m.nodes[k].area+=area/3;
+            cell.area+=area;
         }
     }
     struct EdgeBuild {int a,b,count=0;double area=0;};std::map<std::pair<int,int>,EdgeBuild> edge_map;
@@ -113,6 +128,7 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
     }
     m.offsets.assign(m.nodes.size()+1,0);
     for(const auto&entry:edge_map) {
+        if(entry.second.count>2)throw std::invalid_argument("local mesh: non-manifold terrain edge");
         const auto&e=entry.second;const double length=std::hypot(m.nodes[e.a].x-m.nodes[e.b].x,m.nodes[e.a].z-m.nodes[e.b].z);
         m.edges.push_back({e.a,e.b,length,2*e.area/(3*length)});++m.offsets[e.a+1];++m.offsets[e.b+1];
         if(e.count==1)m.nodes[e.a].boundary=m.nodes[e.b].boundary=true;
@@ -131,7 +147,6 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
         const auto&a=m.cells[f.a];f.distance=f.b>=0?std::hypot(a.x-m.cells[f.b].x,a.z-m.cells[f.b].z):std::hypot(a.x-(u.x+v.x)*.5,a.z-(u.z+v.z)*.5);
         m.faces.push_back(f);
     }
-    return m;
 }
 LocalMesh local_hydraulic_mesh(const LocalMesh&source,const std::vector<int>&portal_nodes) {
     LocalMesh out=source;out.cells.clear();out.faces.clear();out.hydraulic=true;

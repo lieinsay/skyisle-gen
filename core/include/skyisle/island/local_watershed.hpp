@@ -39,6 +39,8 @@ struct LocalMesh {
 LocalMesh local_mesh(const Group& initial,const Group& pilot,int island,int refinement,
     const std::vector<uint8_t>& quad_levels={},const GridD* common_column_shift=nullptr,
     std::vector<double>* sampled_column_shift=nullptr);
+// 按原顺序从各单元的中心和周界重建固体网格。生成和读取成熟床面共用这套三角面、面积及相邻关系。
+void assemble_local_fans(LocalMesh& terrain,const std::vector<int>& centers);
 LocalMesh local_hydraulic_mesh(const LocalMesh& terrain,const std::vector<int>& portal_nodes={});
 LocalMesh local_coarsen_water(const LocalMesh& hydraulic,double span_m,const std::vector<int>& preserved_quads,
                              const std::vector<int>& portal_nodes);
