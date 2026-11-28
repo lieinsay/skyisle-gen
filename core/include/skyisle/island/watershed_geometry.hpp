@@ -9,6 +9,8 @@ struct WaterBedFace {
     int island=0,kind=1;
     double flow_x=0,flow_z=0;
     bool current_known=false;
+    // 跨越湖口的源面，在此床面等高线两侧分别量作湖与河。
+    double retained_spill=-std::numeric_limits<double>::infinity();
 };
 // 同一洼地中经实际湿边相连的一片水，面积与水量只计至地形溢口。
 struct RetainedLake {
@@ -24,6 +26,7 @@ std::vector<WaterBedFace> watershed_strip_faces(const GridD& background,const Gr
 std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces);
 // Clip the footprint at a depth while retaining the original bed and stage.
 void append_wet_faces(const WaterBedFace& face,double minimum_depth,std::vector<WaterBedFace>& out);
+void append_water_kind(const WaterBedFace& face,double minimum_depth,bool lake,std::vector<WaterBedFace>& out);
 std::vector<WaterBedFace> protect_lake_geometry(const std::vector<WaterBedFace>& faces);
 class WatershedGeometry {
     std::unordered_map<int64_t,std::vector<size_t>> buckets;

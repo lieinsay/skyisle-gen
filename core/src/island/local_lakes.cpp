@@ -123,7 +123,10 @@ std::vector<RetainedLake> measure_local_lakes(const LocalMesh &mesh, const Local
             }
             // 溢出时，只有整张床面都在溢口下，才将该面标作湖面，越过湖口的河水沿用实测流速。
             const double rim=std::max({source.v[0].bed,source.v[1].bed,source.v[2].bed});
-            if (source.kind==1 && (water.moment_stage[p.cell]<=p.spill || rim<=p.spill)) source.kind=2;
+            if (source.kind==1) {
+                if (water.moment_stage[p.cell]<=p.spill || rim<=p.spill) source.kind=2;
+                else source.retained_spill=p.spill;
+            }
         }
     }
     return bodies;

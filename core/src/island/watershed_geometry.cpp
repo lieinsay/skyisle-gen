@@ -68,15 +68,38 @@ std::vector<WaterBedFace> watershed_strip_faces(const GridD& h,const Grid<int16_
     }
     return out;
 }
-void append_wet_faces(const WaterBedFace& f,double minimum_depth,std::vector<WaterBedFace>& out) {
+namespace {
+template<class Distance,class Emit>
+void clip_triangle(const WaterBedFace& f,Distance distance,Emit emit) {
     std::array<WaterBedVertex,4> polygon;size_t count=0;
     for(int k=0;k<3;++k) {
         const auto& a=f.v[k];const auto& b=f.v[(k+1)%3];
-        const double da=a.stage-a.bed-minimum_depth,db=b.stage-b.bed-minimum_depth;
+        const double da=distance(a),db=distance(b);
         if(da>0)polygon[count++]=a;
         if((da>0)!=(db>0))polygon[count++]=mix(a,b,da/(da-db));
     }
-    for(size_t j=1;j+1<count;++j){out.push_back(f);out.back().v={polygon[0],polygon[j],polygon[j+1]};}
+    for(size_t j=1;j+1<count;++j) {
+        WaterBedFace part=f;
+        part.v={polygon[0],polygon[j],polygon[j+1]};
+        emit(part);
+    }
+}
+}
+void append_wet_faces(const WaterBedFace& f,double minimum_depth,std::vector<WaterBedFace>& out) {
+    clip_triangle(f,[&](const WaterBedVertex& v){return v.stage-v.bed-minimum_depth;},
+        [&](const WaterBedFace& part){out.push_back(part);});
+}
+void append_water_kind(const WaterBedFace& f,double minimum_depth,bool lake,std::vector<WaterBedFace>& out) {
+    if (!std::isfinite(f.retained_spill)) {
+        if ((f.kind==2)==lake) append_wet_faces(f,minimum_depth,out);
+        return;
+    }
+    clip_triangle(f,[&](const WaterBedVertex& v){return lake ? f.retained_spill-v.bed : v.bed-f.retained_spill;},
+        [&](WaterBedFace part){
+            part.kind=lake ? 2 : 1;
+            part.retained_spill=-std::numeric_limits<double>::infinity();
+            append_wet_faces(part,minimum_depth,out);
+        });
 }
 std::vector<WaterBedFace> wet_faces(const std::vector<WaterBedFace>& faces) {
     std::vector<WaterBedFace> out;
@@ -201,7 +224,18 @@ double WatershedGeometry::stage(double x,double z,int island,int* surface_kind,c
         if(weights(f,x,z,w)) {
             double value=0;
             for(int k=0;k<3;++k)value+=w[k]*f.v[k].stage;
-            if(value>y) {y=value;if(surface_kind)*surface_kind=f.kind;if(selected)*selected=&f;}
+            if(value>y) {
+                y=value;
+                if(surface_kind) {
+                    *surface_kind=f.kind;
+                    if(std::isfinite(f.retained_spill)) {
+                        double bed=0;
+                        for(int k=0;k<3;++k)bed+=w[k]*f.v[k].bed;
+                        if(bed<f.retained_spill)*surface_kind=2;
+                    }
+                }
+                if(selected)*selected=&f;
+            }
         }
     }
     return y;
