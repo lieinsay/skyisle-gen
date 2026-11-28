@@ -399,6 +399,33 @@ def forcing(days=8):
         climate_rain_mm=1000.,reference_height_m=100.,lapse_c_km=6.5,day_seconds=86400.,evaluation_start_day=0,seep_m_day=[0.]*6)
 
 
+def test_formed_watershed_seeks_with_the_same_surface_and_underground_inventory():
+    from skyisle_gen.config import CONFIG_DIR, load_config
+    settings = load_config([CONFIG_DIR / 'watershed_group.toml'])['island']
+    flat = flat_config(settings)
+    flat['num'].update({'hydro.stream_min_km2': 0., 'local.seconds_per_year': 336*86400.})
+    flat['vec'].update({'local.forming_flow_factors': [1.], 'local.forming_flow_weights': [1.]})
+    cfg = _core.make_config(flat)
+    state = fixture(2).state()
+    nodes = state['nodes']
+    nodes[:, 2] = 200. + .05*nodes[:, 0] + .01*abs(nodes[:, 1]-350.)
+    nodes[:, 3] = .8
+    nodes[:, 4] = nodes[:, 2] + np.where((nodes[:, 0]>=250.) & (nodes[:, 0]<=450.), 5., 15.)
+    state['strat'].update(t_sed=1000., bed_lime=10., bed_marl=10.)
+    terrain = _core.local_mesh_restore(state)
+    weather = forcing(4)
+    start, end = (1, 0.), (2, 27000.)
+    first, following, repeat, rewind = terrain.replay_moments(cfg, weather, [start, end, end, start])
+    direct, = terrain.replay_moments(cfg, weather, [end])
+    assert first['pipe_count'] > 0 and first['final_m3'] > np.sum(first['moment_volume'])
+    assert following['initial_m3'] == pytest.approx(first['final_m3'], abs=1e-8)
+    assert following['input_m3'] + first['input_m3'] == pytest.approx(direct['input_m3'], abs=1e-7)
+    for name in ('moment_stage', 'moment_volume', 'moment_flow', 'moment_low'):
+        np.testing.assert_allclose(following[name], direct[name], atol=1e-8, rtol=1e-12)
+        np.testing.assert_array_equal(rewind[name], first[name])
+        np.testing.assert_array_equal(repeat[name], following[name])
+
+
 def test_region_ledger_is_passive_and_complements_close_the_whole_surface_budget():
     m=fixture(1);s=m.state();s['nodes'][:,9]=0.;m=_core.local_mesh_restore(s);nc=len(s['cell_metrics'])
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']

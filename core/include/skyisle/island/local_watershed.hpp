@@ -228,6 +228,8 @@ struct LocalWaterResult {
     int moment_day=-1;
     double moment_seconds=0;
     std::vector<double> moment_stage,moment_low,moment_volume,moment_flow;
+    std::vector<int> moment_active;
+    double moment_next_step_seconds=0;
     double smoothing_seconds=0,linear_seconds=0,line_search_seconds=0;
     double setup_seconds=0,simulated_seconds=0;
     int scc_linear_solves=0,scc_linear_fallbacks=0;

@@ -1,5 +1,6 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include "skyisle/island/reach_landform.hpp"
 #include "skyisle/island/colluvial_storm.hpp"
 #include "skyisle/island/local_rock_detail.hpp"
+#include "skyisle/island/generate.hpp"
 #include "skyisle/island/contact_solution.hpp"
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
@@ -97,6 +99,23 @@ LocalMesh restore(const nb::dict&d) {
     return m;
 }
 }
+nb::dict watershed_water_dict(const LocalWaterResult& water) {
+    nb::dict row;
+    row["day"] = water.moment_day;
+    row["seconds"] = water.moment_seconds;
+    row["pipe_count"] = water.finite_pipes.size();
+    row["initial_m3"] = water.initial;
+    row["input_m3"] = water.input;
+    row["outlet_m3"] = water.outlet;
+    row["final_m3"] = water.final;
+    row["residual_m3"] = water.residual;
+    row["moment_stage"] = arr(water.moment_stage);
+    row["moment_low"] = arr(water.moment_low);
+    row["moment_volume"] = arr(water.moment_volume);
+    row["moment_flow"] = arr(water.moment_flow);
+    return row;
+}
+
 void bind_local_watershed(nb::module_& module) {
     module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
@@ -176,6 +195,24 @@ void bind_local_watershed(nb::module_& module) {
     nb::class_<LocalMesh>(module,"LocalWatershed")
         .def("state",[](const LocalMesh&m){return state(m);})
         .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
+        .def("replay_moments", [](const LocalMesh& bed, nb::handle config, const nb::dict& climate,
+                const std::vector<std::pair<int,double>>& times) {
+            Config temporary;
+            const auto& cfg = cfg_of(config, temporary);
+            const auto weather = climate_forcing(climate);
+            WatershedReplay source;
+            nb::list moments;
+            for (const auto& [day, seconds] : times) {
+                auto options = watershed_moment(cfg, day, seconds);
+                {
+                    nb::gil_scoped_release release;
+                    if (source.water.moment_day < 0) source = replay_watershed(bed, cfg, weather, options);
+                    else seek_watershed(source, cfg, weather, options);
+                }
+                moments.append(watershed_water_dict(source.water));
+            }
+            return moments;
+        }, nb::arg("forming_config"), nb::arg("weather"), nb::arg("times"))
         .def("coarsen_water",[](const LocalMesh&m,double span,const std::vector<int>&preserve,const std::vector<int>&portals){nb::gil_scoped_release release;return local_coarsen_water(m,span,preserve,portals);},nb::arg("span_m"),nb::arg("preserved_source_quads"),nb::arg("portal_nodes"))
         .def("project_terrain",[](LocalMesh& target,const LocalMesh& source){LocalTerrainProjection p;{nb::gil_scoped_release release;p=local_project_terrain(source,target);}
             std::vector<int32_t> ids;std::vector<double> w;ids.reserve(p.vertices.size()*3);w.reserve(p.weights.size()*3);

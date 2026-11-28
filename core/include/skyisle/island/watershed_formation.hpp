@@ -25,6 +25,7 @@ struct WatershedReplayOptions {
 struct WatershedReplay {
     LocalMesh terrain;  // 水力控制域使用同一物理床面
     LocalWaterResult water;
+    std::vector<LocalPipeSpec> passages;
 };
 
 // 用两档同源岩面和原始覆土登记露岩，再用真实天气从这份岩土起算。
@@ -39,5 +40,9 @@ std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const Water
 // 从该生成请求的第一天起连续回放至指定实时时刻，地下水路从实际床面读取。
 WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_config,
         const LocalWaterForcing& weather, const WatershedReplayOptions& options, LocalMesh* finer_terrain = nullptr);
+
+// 同一床面、天气和通道。后续时刻从上次接受的地表及地下库存起算，较早时刻从原始天气首日回放。
+void seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
+        const WatershedReplayOptions& options);
 
 }

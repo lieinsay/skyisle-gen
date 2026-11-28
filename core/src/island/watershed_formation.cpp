@@ -35,12 +35,6 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
 
 WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_config,
         const LocalWaterForcing& weather, const WatershedReplayOptions& options, LocalMesh* finer_terrain) {
-    if (options.day < 0 || static_cast<size_t>(options.day) >= weather.rain_mm.size() ||
-            !(options.seconds >= 0 && options.seconds < weather.day_seconds) ||
-            (options.day == 0 && options.seconds == 0) ||
-            !(options.max_step_seconds > 0 && std::isfinite(options.max_step_seconds))) {
-        throw std::invalid_argument("watershed replay needs a valid positive elapsed moment and maximum step");
-    }
     auto passages = local_map_passages(bed, forming_config, options.specific_yield, options.ground_speed_m_s);
     if (finer_terrain) {
         const auto projection = local_project_terrain(bed, *finer_terrain);
@@ -48,6 +42,21 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
     }
     WatershedReplay result;
     result.terrain = local_hydraulic_mesh(finer_terrain ? *finer_terrain : bed, passages.portal_nodes);
+    result.passages = std::move(passages.pipes);
+    seek_watershed(result, forming_config, weather, options);
+    return result;
+}
+
+void seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
+        const WatershedReplayOptions& options) {
+    if (options.day < 0 || static_cast<size_t>(options.day) >= weather.rain_mm.size() ||
+            !(options.seconds >= 0 && options.seconds < weather.day_seconds) ||
+            (options.day == 0 && options.seconds == 0) ||
+            !(options.max_step_seconds > 0 && std::isfinite(options.max_step_seconds))) {
+        throw std::invalid_argument("watershed replay needs a valid positive elapsed moment and maximum step");
+    }
+    const auto& previous = replay.water;
+    if (previous.moment_day == options.day && previous.moment_seconds == options.seconds) return;
     LocalWaterForcing forcing;
     forcing.rain_mm = weather.rain_mm;
     forcing.temp_c = weather.temp_c;
@@ -62,9 +71,35 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
     forcing.seep_m_day = options.seep_m_day;
     forcing.source_passages = true;
     forcing.resolve_surface = false;
-    forcing.finite_pipes = std::move(passages.pipes);
-    result.water = local_water(result.terrain, forcing, forming_config, {}, 0, options.max_step_seconds);
-    return result;
+    forcing.finite_pipes = replay.passages;
+    const double previous_time = previous.moment_day * forcing.day_seconds + previous.moment_seconds;
+    if (previous.moment_day >= 0 && previous_time < forcing.duration_seconds) {
+        if (previous.finite_pipes.size() != forcing.finite_pipes.size() || !(previous.moment_next_step_seconds > 0)) {
+            throw std::invalid_argument("watershed replay cannot resume an incomplete hydraulic state");
+        }
+        forcing.start_day = previous.moment_day;
+        forcing.start_seconds = previous.moment_seconds;
+        forcing.duration_seconds -= previous_time;
+        forcing.initial_volumes = previous.moment_volume;
+        forcing.initial_head_hi = previous.moment_stage;
+        forcing.initial_head_lo = previous.moment_low;
+        forcing.initial_active = previous.moment_active;
+        forcing.initial_step_seconds = previous.moment_next_step_seconds;
+        for (size_t i = 0; i < forcing.finite_pipes.size(); ++i) {
+            const auto& stock = previous.finite_pipes[i];
+            auto& pipe = forcing.finite_pipes[i];
+            if (stock.order_index != static_cast<int>(i) || stock.inlet_node != pipe.inlet_node || stock.spring_node != pipe.spring_node) {
+                throw std::invalid_argument("watershed replay checkpoint has different mapped passages");
+            }
+            pipe.initial_m3 = stock.final_m3;
+            pipe.initial_patch_m3 = stock.final_patch_m3;
+        }
+    }
+    auto next = local_water(replay.terrain, forcing, forming_config, {}, 0, options.max_step_seconds);
+    if (next.moment_day != options.day || next.moment_seconds != options.seconds) {
+        throw std::runtime_error("watershed replay did not reach the requested time");
+    }
+    replay.water = std::move(next);
 }
 
 }

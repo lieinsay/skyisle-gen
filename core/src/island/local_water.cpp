@@ -824,6 +824,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     double step=w.initial_step_seconds>0?std::min(max_step,w.initial_step_seconds):std::min(max_step,w.day_seconds);
     auto capture_moment=[&](int day){
         result.moment_day=day;result.moment_seconds=w.moment_seconds;
+        result.moment_active=ids;result.moment_next_step_seconds=step;
         result.moment_volume.assign(volume.begin(),volume.begin()+nc);
         result.moment_stage.resize(nc);result.moment_low.resize(nc);
         for(size_t k=0;k<nc;++k){result.moment_stage[k]=level[k].hi;result.moment_low[k]=level[k].lo;}

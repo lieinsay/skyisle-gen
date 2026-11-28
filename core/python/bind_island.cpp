@@ -1265,20 +1265,8 @@ void bind_island(nb::module_& m) {
         if (watershed_replay) {
             nb::list replays;
             for (auto& replay : result.watershed_replays) {
-                auto& water = replay.water;
-                nb::dict row;
+                nb::dict row = watershed_water_dict(replay.water);
                 row["terrain"] = nb::cast(std::move(replay.terrain));
-                row["day"] = water.moment_day;
-                row["seconds"] = water.moment_seconds;
-                row["pipe_count"] = water.finite_pipes.size();
-                row["input_m3"] = water.input;
-                row["outlet_m3"] = water.outlet;
-                row["final_m3"] = water.final;
-                row["residual_m3"] = water.residual;
-                row["moment_stage"] = arr(water.moment_stage);
-                row["moment_low"] = arr(water.moment_low);
-                row["moment_volume"] = arr(water.moment_volume);
-                row["moment_flow"] = arr(water.moment_flow);
                 replays.append(row);
             }
             d["watershed_replays"] = std::move(replays);
