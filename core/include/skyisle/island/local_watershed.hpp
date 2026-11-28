@@ -172,6 +172,7 @@ struct LocalWaterForcing {
     std::vector<int> extra_basins;
     int moment_day=-1;
     double moment_seconds=0;
+    bool end_at_moment=false; // Stop at this absolute source time, including the initial midnight.
     std::vector<double> seep_m_day;
     // Passive physical-surface control region. It never changes the solve.
     std::vector<int> audit_cells;

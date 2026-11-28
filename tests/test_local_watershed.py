@@ -415,8 +415,12 @@ def test_formed_watershed_seeks_with_the_same_surface_and_underground_inventory(
     terrain = _core.local_mesh_restore(state)
     weather = forcing(4)
     start, end = (1, 0.), (2, 27000.)
-    first, following, repeat, rewind = terrain.replay_moments(cfg, weather, [start, end, end, start])
+    origin = (0, 0.)
+    empty, first, following, repeat, rewind, reset = terrain.replay_moments(cfg, weather, [origin, start, end, end, start, origin])
     direct, = terrain.replay_moments(cfg, weather, [end])
+    assert empty['day'] == 0 and empty['seconds'] == 0 and empty['pipe_count'] > 0
+    assert empty['input_m3'] == empty['final_m3'] == 0
+    np.testing.assert_array_equal(empty['moment_volume'], 0.)
     assert first['pipe_count'] > 0 and first['final_m3'] > np.sum(first['moment_volume'])
     assert following['initial_m3'] == pytest.approx(first['final_m3'], abs=1e-8)
     assert following['input_m3'] + first['input_m3'] == pytest.approx(direct['input_m3'], abs=1e-7)
@@ -424,6 +428,7 @@ def test_formed_watershed_seeks_with_the_same_surface_and_underground_inventory(
         np.testing.assert_allclose(following[name], direct[name], atol=1e-8, rtol=1e-12)
         np.testing.assert_array_equal(rewind[name], first[name])
         np.testing.assert_array_equal(repeat[name], following[name])
+        np.testing.assert_array_equal(reset[name], empty[name])
 
 
 def test_region_ledger_is_passive_and_complements_close_the_whole_surface_budget():

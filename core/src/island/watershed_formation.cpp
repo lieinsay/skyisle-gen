@@ -51,9 +51,8 @@ void seek_watershed(WatershedReplay& replay, const Config& forming_config, const
         const WatershedReplayOptions& options) {
     if (options.day < 0 || static_cast<size_t>(options.day) >= weather.rain_mm.size() ||
             !(options.seconds >= 0 && options.seconds < weather.day_seconds) ||
-            (options.day == 0 && options.seconds == 0) ||
             !(options.max_step_seconds > 0 && std::isfinite(options.max_step_seconds))) {
-        throw std::invalid_argument("watershed replay needs a valid positive elapsed moment and maximum step");
+        throw std::invalid_argument("watershed replay needs a valid source time and positive maximum step");
     }
     const auto& previous = replay.water;
     if (previous.moment_day == options.day && previous.moment_seconds == options.seconds) return;
@@ -65,21 +64,20 @@ void seek_watershed(WatershedReplay& replay, const Config& forming_config, const
     forcing.reference_height_m = weather.reference_height_m;
     forcing.lapse_c_km = weather.lapse_c_km;
     forcing.day_seconds = weather.day_seconds;
-    forcing.duration_seconds = options.day * forcing.day_seconds + options.seconds;
     forcing.moment_day = options.day;
     forcing.moment_seconds = options.seconds;
+    forcing.end_at_moment = true;
     forcing.seep_m_day = options.seep_m_day;
     forcing.source_passages = true;
     forcing.resolve_surface = false;
     forcing.finite_pipes = replay.passages;
-    const double previous_time = previous.moment_day * forcing.day_seconds + previous.moment_seconds;
-    if (previous.moment_day >= 0 && previous_time < forcing.duration_seconds) {
+    if (previous.moment_day >= 0 && (previous.moment_day < options.day ||
+            (previous.moment_day == options.day && previous.moment_seconds < options.seconds))) {
         if (previous.finite_pipes.size() != forcing.finite_pipes.size() || !(previous.moment_next_step_seconds > 0)) {
             throw std::invalid_argument("watershed replay cannot resume an incomplete hydraulic state");
         }
         forcing.start_day = previous.moment_day;
         forcing.start_seconds = previous.moment_seconds;
-        forcing.duration_seconds -= previous_time;
         forcing.initial_volumes = previous.moment_volume;
         forcing.initial_head_hi = previous.moment_stage;
         forcing.initial_head_lo = previous.moment_low;

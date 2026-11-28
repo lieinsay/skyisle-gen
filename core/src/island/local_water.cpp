@@ -444,6 +444,15 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     for(double v:w.rain_mm)if(!(v>=0) || !std::isfinite(v))throw std::invalid_argument("local water: invalid rainfall");
     for(int day:snapshots)if(day<0 || day>=int(nd))throw std::invalid_argument("local water: snapshot day outside forcing");
     if(!(w.duration_seconds>=0) || !std::isfinite(w.duration_seconds) || (w.duration_seconds>0 && !snapshots.empty()))throw std::invalid_argument("local water: bounded interval requires finite duration and no end-of-day snapshots");
+    const double solve_start=w.start_day*w.day_seconds+w.start_seconds;
+    double solve_stop=w.duration_seconds>0?std::min(nd*w.day_seconds,solve_start+w.duration_seconds):nd*w.day_seconds;
+    if (w.end_at_moment) {
+        solve_stop=w.moment_day*w.day_seconds+w.moment_seconds;
+        if (w.moment_day<0 || size_t(w.moment_day)>=nd || !(w.moment_seconds>=0 && w.moment_seconds<w.day_seconds) ||
+                solve_stop<solve_start || w.duration_seconds!=0 || !snapshots.empty()) {
+            throw std::invalid_argument("local water: invalid absolute replay endpoint");
+        }
+    }
     const bool scc_linear=c.get("local.water_scc_linear",LOCAL_WATER_SCC_LINEAR_DEFAULT)!=0;
     const bool exact_cache=c.get("local.water_exact_evaluation_cache",LOCAL_WATER_EXACT_CACHE_DEFAULT)!=0;
     const int evaluation_threads=std::clamp(int(c.get("local.water_threads",1)),1,32);
@@ -851,8 +860,6 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         else for(size_t k=0;k<nc;++k){result.minimum_volume[k]=std::min(result.minimum_volume[k],volume[k]);if(level[k]<Head(result.minimum_stage[k],result.minimum_low[k])){result.minimum_stage[k]=level[k].hi;result.minimum_low[k]=level[k].lo;}}
         ++result.minimum_sampled_states;
     };
-    const double solve_start=w.start_day*w.day_seconds+w.start_seconds;
-    const double solve_stop=w.duration_seconds>0?std::min(nd*w.day_seconds,solve_start+w.duration_seconds):nd*w.day_seconds;
     auto emit_frame=[&](int day,const std::vector<double>&high,const std::vector<int>&controls,double next_step,const std::vector<double>&low,double elapsed){
         if(pipes.empty())day_frame(day,high,volume,controls,next_step,low,elapsed);
         else day_frame(day,high,std::vector<double>(volume.begin(),volume.begin()+nc),controls,next_step,low,elapsed);
