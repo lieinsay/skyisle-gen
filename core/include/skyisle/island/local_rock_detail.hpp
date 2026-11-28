@@ -6,6 +6,13 @@ struct RockDetailLedger {
     double maximum_cut_m=0,maximum_rise_m=0,area_weighted_rms_m=0;
     int changed_nodes=0,missing_overlap_nodes=0;
 };
+
+struct EarlyRockObservation {
+    std::vector<double> subgrid;
+    std::vector<double> native_band;
+};
+// 同源独立细格岩面相对母网格的两种观测。两者都从地表扣去实际松散层。
+EarlyRockObservation observe_early_rock(const LocalMesh& mesh, const Group& original, const Group& fine);
 // A finer early terrain is a second generated observation. Retain only its
 // unresolved relief before long-term erosion, sediment routing or water replay.
 // include_native_band also tests the native samples against a registered local

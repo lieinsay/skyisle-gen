@@ -24,7 +24,7 @@ double now_s() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-std::vector<LocalMesh> prepare_watershed_initial(const NodeInputs& inp, const PlanetView& pv,
+void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, const PlanetView& pv,
         const Config& config, const GenerationOptions& options) {
     Config reference = config;
     reference.num["surface.enabled"] = 1;
@@ -36,15 +36,6 @@ std::vector<LocalMesh> prepare_watershed_initial(const NodeInputs& inp, const Pl
 
     // 参考河网只引导网格加密。供水采用同一早期地形的原生气候账，
     // 河槽切深、洼地处理和台面校正后的高程不进入地貌初态。
-    reference.num["surface.enabled"] = 0;
-    reference.num["watershed.enabled"] = 0;
-    Group survey = initial;
-    build_hydro(survey, pv, reference, options.threads);
-    initial.runoff = std::move(survey.runoff);
-    initial.rain = std::move(survey.rain);
-    initial.pet = std::move(survey.pet);
-    initial.bfi = std::move(survey.bfi);
-
     std::vector<uint8_t> supported(initial.islands.size());
     for (int row = 0; row + 1 < initial.H; ++row) {
         for (int col = 0; col + 1 < initial.W; ++col) {
@@ -55,13 +46,51 @@ std::vector<LocalMesh> prepare_watershed_initial(const NodeInputs& inp, const Pl
             }
         }
     }
-    std::vector<LocalMesh> meshes;
-    for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
-        if (supported[island]) {
-            meshes.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
+    if (options.watershed_rock_islands && !options.watershed_rock_islands->empty()) {
+        std::vector<uint8_t> requested(supported.size());
+        for (int island : *options.watershed_rock_islands) {
+            if (island < 0 || static_cast<size_t>(island) >= supported.size() || !supported[island] || requested[island]) {
+                throw std::invalid_argument("rock detail: requested islands must be distinct and have native land quads");
+            }
+            requested[island] = 1;
+        }
+        supported = std::move(requested);
+    }
+    {
+        Config hydro = reference;
+        hydro.num["surface.enabled"] = 0;
+        hydro.num["watershed.enabled"] = 0;
+        Group survey = initial;
+        build_hydro(survey, pv, hydro, options.threads);
+        initial.runoff = std::move(survey.runoff);
+        initial.rain = std::move(survey.rain);
+        initial.pet = std::move(survey.pet);
+        initial.bfi = std::move(survey.bfi);
+        for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
+            if (supported[island]) output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
         }
     }
-    return meshes;
+    if (!options.watershed_rock_islands || output.watershed_initial.empty()) return;
+
+    // 两份独立调查分别以母格距的一半、四分之一重建同岛早期岩土。
+    // 数值格数上限按比例扩大，使两档调查覆盖同一尺度；缺失细格时拒绝拿粗格代替。
+    const double native_spacing = initial.res_km * 1000.;
+    const double source_limit = std::max({reference.get("grid_max"), double(initial.H), double(initial.W)});
+    output.watershed_rock.resize(output.watershed_initial.size());
+    for (size_t scale = 0; scale < 2; ++scale) {
+        const double ratio = scale == 0 ? 2. : 4.;
+        const double spacing = native_spacing / ratio;
+        Config fine_config = reference;
+        fine_config.num["grid_max"] = std::ceil(source_limit * ratio);
+        fine_config.num["terrain.erosion_max_cells"] = fine_config.get("grid_max");
+        const Group fine = build_terrain(inp, pv, fine_config, spacing, options.threads);
+        if (std::abs(fine.res_km * 1000. - spacing) > 1e-9) {
+            throw std::runtime_error("rock detail: independent survey was downsampled");
+        }
+        for (size_t i = 0; i < output.watershed_initial.size(); ++i) {
+            output.watershed_rock[i][scale] = observe_early_rock(output.watershed_initial[i], initial, fine);
+        }
+    }
 }
 
 WeatherYear build_weather_year(const Group& group, const Config& config, int year) {
@@ -109,11 +138,14 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
              options.year > std::numeric_limits<int>::max() - (options.watershed_years - 1)))) {
         throw std::invalid_argument("watershed weather requires initial terrain, the weather stage and a valid year range");
     }
+    if (options.watershed_rock_islands && options.watershed_refinement == 0) {
+        throw std::invalid_argument("rock detail requires a watershed initial mesh");
+    }
     for (double res : options.lod_resolutions_m) {
         if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
     }
 
-    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}, {}, std::nullopt};
+    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}, {}, std::nullopt, {}};
     Group& g = result.group;
     finalize_islands(g);
     if (steps >= 2) {
@@ -126,7 +158,7 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         detect_landforms(g, c);
     }
     if (options.watershed_refinement > 0) {
-        result.watershed_initial = prepare_watershed_initial(inp, pv, c, options);
+        prepare_watershed_initial(result, inp, pv, c, options);
     }
     if (steps >= 3) {
         const double t0 = now_s();

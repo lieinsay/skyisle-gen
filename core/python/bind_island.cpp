@@ -5,6 +5,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -1152,13 +1153,15 @@ void bind_island(nb::module_& m) {
         return out;
     },"inp"_a,"planet"_a,"cfg"_a,"threads"_a=1);
     m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads,
-                        const std::vector<double>& lod_resolutions, int watershed_refinement, int watershed_years) {
+                        const std::vector<double>& lod_resolutions, int watershed_refinement, int watershed_years,
+                        const std::optional<std::vector<int>>& watershed_rock_islands) {
         const NodeInputs ni = inp_from(inp);
         PlanetView pv_tmp;
         Config c_tmp;
         const PlanetView& pv = pv_of(planet, pv_tmp);
         const Config& c = cfg_of(cfg, c_tmp);
-        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement, watershed_years};
+        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement,
+                                        watershed_years, watershed_rock_islands};
         GeneratedGroup result;
         {
             nb::gil_scoped_release rel;
@@ -1187,6 +1190,21 @@ void bind_island(nb::module_& m) {
         }
         if (g.has_rnet) d["rivernet"] = rivernet_dict(g.rnet);
         if (watershed_refinement > 0) d["watershed_initial"] = nb::cast(std::move(result.watershed_initial));
+        if (watershed_rock_islands) {
+            nb::list observations;
+            for (auto& island : result.watershed_rock) {
+                nb::list surveys;
+                for (auto& observed : island) {
+                    const size_t points = observed.subgrid.size();
+                    nb::dict survey;
+                    survey["subgrid"] = to_np(std::move(observed.subgrid), {points});
+                    survey["native_band"] = to_np(std::move(observed.native_band), {points});
+                    surveys.append(survey);
+                }
+                observations.append(surveys);
+            }
+            d["watershed_rock"] = std::move(observations);
+        }
         if (result.watershed_weather) {
             const auto& forcing = *result.watershed_weather;
             nb::dict weather;
@@ -1212,7 +1230,8 @@ void bind_island(nb::module_& m) {
         d["seconds"] = nb::make_tuple(g.sec_total, g.sec_hydro, g.sec_resources, g.sec_climate, g.sec_settle);
         return d;
     }, "inp"_a, "planet"_a, "cfg"_a, "year"_a = 0, "steps"_a = 5, "res_m"_a = 0.0, "threads"_a = 1,
-       "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0, "watershed_years"_a = 0);
+       "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0, "watershed_years"_a = 0,
+       "watershed_rock_islands"_a = nb::none());
 
     // 粗版的块降采样（lod._block_reduce）：输入群栅格的 island_id / height / landcover / river / lake
     m.def("block_reduce", [](ArrS2 island_id, ArrD2 height, ArrU2 landcover, ArrU2 river, ArrB2 lake, int f) {

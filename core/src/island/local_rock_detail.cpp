@@ -29,6 +29,60 @@ RockDetailLedger balance(LocalMesh& m,const std::vector<double>& dz,RockDetailLe
     out.area_weighted_rms_m=std::sqrt(out.area_weighted_rms_m/std::max(1.,area));return out;
 }
 }
+EarlyRockObservation observe_early_rock(const LocalMesh& mesh, const Group& original, const Group& fine) {
+    const int island = mesh.island;
+    const double spacing = fine.res_km * 1000.;
+    if (island < 0 || static_cast<size_t>(island) >= original.islands.size() ||
+            static_cast<size_t>(island) >= fine.islands.size() ||
+            fine.height.size() != fine.island_id.size() || fine.height.size() != fine.loose0.size() ||
+            fine.height.size() != fine.strat_top.size() || mesh.source_res != original.res_km * 1000. ||
+            original.inp.seed != fine.inp.seed || original.inp.node != fine.inp.node ||
+            !(spacing > 0. && spacing < mesh.source_res)) {
+        throw std::invalid_argument("rock detail: incompatible independent island terrain");
+    }
+    int y0 = fine.H, y1 = -1, x0 = fine.W, x1 = -1;
+    for (int row = 0; row < fine.H; ++row) {
+        for (int col = 0; col < fine.W; ++col) {
+            if (fine.island_id(row, col) != island) continue;
+            y0 = std::min(y0, row); y1 = std::max(y1, row);
+            x0 = std::min(x0, col); x1 = std::max(x1, col);
+        }
+    }
+    if (y1 < y0) throw std::invalid_argument("rock detail: independent terrain lacks the source island");
+
+    const int rows = y1 - y0 + 1, cols = x1 - x0 + 1;
+    GridD rock(rows, cols), top(rows, cols);
+    Grid<int16_t> land(rows, cols, 0);
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            if (fine.island_id(y0 + row, x0 + col) != island) continue;
+            rock(row, col) = fine.height(y0 + row, x0 + col) - fine.loose0(y0 + row, x0 + col);
+            top(row, col) = fine.strat_top(y0 + row, x0 + col);
+            land(row, col) = 1;
+        }
+    }
+    const auto& base = original.islands[island];
+    const auto& other = fine.islands[island];
+    // 独立细格允许岛心移动。先登记同一岛心，再去掉共同母格内的区域高差。
+    const double dx = (pyround(other.cx, 3) - pyround(base.cx, 3)) * 1000.;
+    const double dz = (pyround(base.cy, 3) - pyround(other.cy, 3)) * 1000.;
+    const double fx = fine.x0 * 1000. + (x0 + .5) * spacing - dx;
+    const double fz = -fine.y0 * 1000. + (y0 + .5) * spacing - dz;
+    const double cx = original.x0 * 1000. + .5 * mesh.source_res;
+    const double cz = -original.y0 * 1000. + .5 * mesh.source_res;
+
+    LocalMesh sample = mesh;
+    EarlyRockObservation observed;
+    observed.subgrid.reserve(mesh.nodes.size());
+    observed.native_band.reserve(mesh.nodes.size());
+    condition_early_rock(sample, rock, top, land, fx, fz, spacing, cx, cz, true);
+    for (const auto& node : sample.nodes) observed.subgrid.push_back(node.rock);
+    for (size_t k = 0; k < mesh.nodes.size(); ++k) sample.nodes[k].rock = mesh.nodes[k].rock;
+    condition_early_rock(sample, rock, top, land, fx, fz, spacing, cx, cz, true, true);
+    for (const auto& node : sample.nodes) observed.native_band.push_back(node.rock);
+    return observed;
+}
+
 RockDetailLedger condition_early_rock(LocalMesh&m,const GridD& h,const GridD& t,const Grid<int16_t>& land,
     double fx,double fz,double step,double cx,double cz,bool erosion,bool include_native_band) {
     if(m.hydraulic || !(step>0 && step<m.source_res) || h.H!=t.H || h.W!=t.W || h.H!=land.H || h.W!=land.W ||
