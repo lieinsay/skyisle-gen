@@ -229,7 +229,14 @@ struct CompositeStorage {
         for(int k:cells){heads[k]=h;volumes[k]=geometry[k]->at(h)[0];if(volumes[k]>volumes[largest])largest=k;const double y=volumes[k]-compensation,t=sum+y;compensation=(t-sum)-y;sum=t;}
         const double difference=stock-sum;maximum_error=std::max(maximum_error,std::fabs(difference));
         if(std::fabs(difference)>std::max(1e-6,1e-9*stock))return false;
-        if(stock==0){for(int k:cells)volumes[k]=0;return true;}
+        if (stock == 0) {
+            // 守恒校正排空了整个控制体。各物理单元应从自己的干床水头续算。
+            for (int k : cells) {
+                volumes[k] = 0.;
+                heads[k] = Head(geometry[k]->z.front());
+            }
+            return true;
+        }
         if(volumes[largest]+difference<0){const double ratio=sum>0?stock/sum:0;sum=0;for(int k:cells){volumes[k]*=ratio;sum+=volumes[k];}volumes[largest]+=stock-sum;}
         else volumes[largest]+=difference;
         return volumes[largest]>=0;
@@ -405,6 +412,22 @@ std::array<double,3> local_water_block_linear_probe(){
 }
 
 std::array<double,3> local_water_precision_probe(double datum){return EdgeCurve{datum-1,datum-1,100,100,50,.035}.flux(Head(datum,1e-12),Head(datum));}
+std::array<double,3> local_water_empty_storage_probe() {
+    std::vector<std::unique_ptr<VolumeCurve>> geometry;
+    geometry.push_back(std::make_unique<VolumeCurve>(std::vector<VolumeCurve::Tri>{{100., 101., 102., 1.}}));
+    geometry.push_back(std::make_unique<VolumeCurve>(std::vector<VolumeCurve::Tri>{{100.001, 101., 102., 1.}}));
+    const std::vector<std::vector<int>> members{{0, 1}, {}};
+    const std::vector<std::vector<double>> minima(2);
+    const std::vector<double> bottom{100., 100.001};
+    const CompositeStorage storage{geometry, members, bottom, minima};
+    std::vector<Head> heads(2);
+    std::vector<double> volumes(2);
+    double error = 0;
+    if (!storage.scatter(0, Head(100.002), 0., volumes, heads, error)) {
+        throw std::runtime_error("test dry scatter below the accepted volume tolerance");
+    }
+    return {heads[0] - Head(bottom[0]), heads[1] - Head(bottom[1]), volumes[0] + volumes[1]};
+}
 std::array<double,3> local_face_flux(const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){
     if(face<0 || face>=int(m.faces.size()) || !(n>0) || !std::isfinite(ah+al+bh+bl))throw std::invalid_argument("local face flux: invalid physical face or heads");
     const auto&f=m.faces[face];const double a=m.nodes[f.u].rock+m.nodes[f.u].soil,b=m.nodes[f.v].rock+m.nodes[f.v].soil;

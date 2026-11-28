@@ -557,6 +557,7 @@ void bind_local_watershed(nb::module_& module) {
     module.def("local_karst_sender_cap_model_id",[]{return std::string("coupled-post-erosion-sender-ceiling-v1");});
     module.def("local_solid_model_id",[]{return std::string("layer-bounded-source-sediment-and-karst-ceiling-v1");});
     module.def("local_water_precision_probe",[](double datum){const auto q=local_water_precision_probe(datum);return arr(std::vector<double>(q.begin(),q.end()));});
+    module.def("local_water_empty_storage_probe",&local_water_empty_storage_probe);
     module.def("local_mesh_create",[](nb::dict initial,nb::dict pilot,nb::dict layer,int island,int refinement,nb::dict origin){
         Group g,p;const ArrAnyC shape=nb::cast<ArrAnyC>(initial["height"]);g.H=p.H=int(shape.shape(0));g.W=p.W=int(shape.shape(1));
         auto field=[&](const char*name){GridD out(g.H,g.W);out.v=dv(initial,name);return out;};

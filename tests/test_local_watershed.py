@@ -889,6 +889,10 @@ def test_dry_front_and_shared_inventory_are_invariant_to_elevation_datum():
     assert results[0]['outlet']==pytest.approx(results[1]['outlet'],rel=2e-7,abs=1e-5)
 
 
+def test_empty_composite_storage_uses_each_cells_dry_bed():
+    assert _core.local_water_empty_storage_probe() == [0., 0., 0.]
+
+
 def test_restart_preserves_inventory_and_forcing_history():
     m=fixture(1);w=forcing(6)
     saved={}

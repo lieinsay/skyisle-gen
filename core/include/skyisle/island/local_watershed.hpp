@@ -3,7 +3,7 @@
 #include "skyisle/island/watershed_geometry.hpp"
 #include <functional>
 namespace skyisle::island {
-inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v5-geometry-anchored-catchment-input";
+inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v6-dry-storage-head";
 inline constexpr const char* LOCAL_RUNOFF_SOURCE_MODEL_ID="fixed-geometry-source-inlets-v1";
 inline constexpr const char* LOCAL_HYDRAULIC_GEOMETRY_MODEL_ID="connected-pl-sublevel-storage-v1";
 inline constexpr const char* LOCAL_WATER_REGION_AUDIT_MODEL_ID="accepted-physical-surface-region-ledger-v1";
@@ -242,6 +242,7 @@ LocalWaterResult local_water(const LocalMesh& mesh,const LocalWaterForcing& forc
     const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>& day_frame={});
 std::array<double,3> local_water_precision_probe(double datum);
 std::array<double,3> local_water_block_linear_probe();
+std::array<double,3> local_water_empty_storage_probe();
 std::array<double,3> local_face_flux(const LocalMesh& mesh,int face,double head_a_hi,double head_a_lo,double head_b_hi,double head_b_lo,double manning_n);
 std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
 // Reconstruct moving water on a resolved slope from one accepted hydraulic state.
