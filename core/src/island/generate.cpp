@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -62,6 +63,29 @@ std::vector<LocalMesh> prepare_watershed_initial(const NodeInputs& inp, const Pl
     }
     return meshes;
 }
+
+WeatherYear build_weather_year(const Group& group, const Config& config, int year) {
+    Rng rng = part_rng(group.inp, "weather:" + std::to_string(year));
+    return simulate_year(rng, group.clim, group.daily, group.wparams, group.inp.height_m, config,
+                         group.islands[0].rim_j, group.inp.lapse_c_per_km);
+}
+
+LocalWaterForcing collect_watershed_weather(const Group& group, const Config& config, int years) {
+    LocalWaterForcing forcing;
+    forcing.climate_rain_mm = group.inp.precip * group.inp.precip_mm_ref;
+    forcing.reference_height_m = group.inp.height_m;
+    forcing.lapse_c_km = group.inp.lapse_c_per_km;
+    forcing.reference_temp_c = group.daily.temp_c;
+    auto append = [&](const WeatherYear& weather) {
+        forcing.rain_mm.insert(forcing.rain_mm.end(), weather.precip_mm.begin(), weather.precip_mm.end());
+        forcing.temp_c.insert(forcing.temp_c.end(), weather.temp_c.begin(), weather.temp_c.end());
+    };
+    append(group.weather);
+    for (int offset = 1; offset < years; ++offset) {
+        append(build_weather_year(group, config, group.year + offset));
+    }
+    return forcing;
+}
 }  // namespace
 
 std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double>& resolutions_m) {
@@ -80,11 +104,16 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     if (options.watershed_refinement != 0 && (options.watershed_refinement < 1 || options.watershed_refinement > 64 || steps < 2)) {
         throw std::invalid_argument("watershed initial terrain requires the hydro stage and a refinement from 1 to 64");
     }
+    if (options.watershed_years < 0 || (options.watershed_years > 0 &&
+            (options.watershed_refinement == 0 || steps < 4 ||
+             options.year > std::numeric_limits<int>::max() - (options.watershed_years - 1)))) {
+        throw std::invalid_argument("watershed weather requires initial terrain, the weather stage and a valid year range");
+    }
     for (double res : options.lod_resolutions_m) {
         if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
     }
 
-    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}, {}};
+    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}, {}, std::nullopt};
     Group& g = result.group;
     finalize_islands(g);
     if (steps >= 2) {
@@ -109,11 +138,13 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     if (steps >= 4) {
         const double t0 = now_s();
         g.wparams = season_params(g.clim, c);
-        Rng r = part_rng(g.inp, "weather:" + std::to_string(options.year));
-        g.weather = simulate_year(r, g.clim, g.daily, g.wparams, g.inp.height_m, c, g.islands[0].rim_j, g.inp.lapse_c_per_km);
+        g.weather = build_weather_year(g, c, options.year);
         g.year = options.year;
         g.has_weather = true;
         g.sec_climate += now_s() - t0;
+    }
+    if (options.watershed_years > 0) {
+        result.watershed_weather = collect_watershed_weather(g, c, options.watershed_years);
     }
     if (steps >= 5) build_settlements(g, pv, c);
     if (g.has_weather) build_rivernet(g, c);   // C3：河的数据（逐日径流指数读天气；有聚落时悬沙读已垦）

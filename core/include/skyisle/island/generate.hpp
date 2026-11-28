@@ -1,6 +1,8 @@
 // 整群生成（island.generate 的算法部分）与粗版降采样（lod._block_reduce）。写产物（npz / json / png / 预览图）在前端。
 #pragma once
 
+#include <optional>
+
 #include "skyisle/island/local_watershed.hpp"
 #include "skyisle/island/types.hpp"
 
@@ -25,12 +27,14 @@ struct GenerationOptions {
     int threads = 1;
     std::vector<double> lod_resolutions_m;
     int watershed_refinement = 0;  // 0 为普通生成。正数额外生成待演化的流域初态。
+    int watershed_years = 0;  // 从 year 起为流域提供逐年的原生天气。0 为只生成初态。
 };
 
 struct GeneratedGroup {
     Group group;
     std::vector<LodBlock> lods;  // 原生水系完成时采样，早于资源与聚落对地表的改动
     std::vector<LocalMesh> watershed_initial;  // 各个有原生陆地四边形的岛按岛号排列
+    std::optional<LocalWaterForcing> watershed_weather;
 };
 
 [[nodiscard]] GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options);

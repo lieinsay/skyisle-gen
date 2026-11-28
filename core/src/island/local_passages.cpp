@@ -78,6 +78,35 @@ std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const 
     return factors;
 }
 
+Config local_forming_weather(const LocalMesh& mesh, const Config& cfg, const LocalWaterForcing& weather,
+                             int spinup_days) {
+    if (spinup_days < 0 || static_cast<size_t>(spinup_days) >= weather.rain_mm.size() ||
+            !(weather.day_seconds > 0) || !std::isfinite(weather.day_seconds)) {
+        throw std::invalid_argument("forming flow: invalid weather evaluation interval");
+    }
+    const auto daily = local_runoff_factors(mesh, cfg, weather);
+    std::vector<double> ordered(daily.begin() + spinup_days, daily.end());
+    std::sort(ordered.begin(), ordered.end());
+
+    // 既有成谷试验分档：洪水尾端用更细的分位，保留每档实测来水均值。
+    constexpr std::array<double,9> edges{0, .25, .5, .75, .9, .97, .99, .997, 1};
+    Config result = cfg;
+    result.num["local.seconds_per_year"] = weather.reference_temp_c.size() * weather.day_seconds;
+    auto& means = result.vec["local.forming_flow_factors"];
+    auto& weights = result.vec["local.forming_flow_weights"];
+    means.clear();
+    weights.clear();
+    for (size_t bin = 1; bin < edges.size(); ++bin) {
+        const auto first = ordered.begin() + static_cast<std::ptrdiff_t>(ordered.size() * edges[bin - 1]);
+        const auto last = ordered.begin() + static_cast<std::ptrdiff_t>(ordered.size() * edges[bin]);
+        if (first == last) continue;
+        const double count = static_cast<double>(last - first);
+        means.push_back(std::accumulate(first, last, 0.) / count);
+        weights.push_back(count / ordered.size());
+    }
+    return result;
+}
+
 LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
         const std::vector<uint8_t>&lith,const std::vector<double>&z,const Config&c,double rbar,const LocalBankSurvey*banks){
     const size_t n=m.nodes.size();
@@ -215,6 +244,65 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
         o.max_budget_difference_m3yr=std::max(o.max_budget_difference_m3yr,std::fabs(export_q-own*factors[b]));
     }
     return o;
+}
+
+LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cfg) {
+    if (mesh.nodes.empty()) throw std::invalid_argument("forming flow: missing source terrain");
+    std::vector<double> ground;
+    std::vector<uint8_t> lithology;
+    ground.reserve(mesh.nodes.size());
+    lithology.reserve(mesh.nodes.size());
+    double water = 0, area = 0;
+    for (const auto& node : mesh.nodes) {
+        ground.push_back(node.rock + node.soil);
+        lithology.push_back(lith_at(node.rock, node.top, node.floor, mesh.strat));
+        water += node.runoff_mm * .001 * node.area;
+        area += node.area;
+    }
+    const auto route = cfg.get("local.facet_flow", 0) != 0 ? local_facet_routes(mesh, ground) : local_routes(mesh, ground);
+    const double runoff = std::max(1e-6, water / area);
+    if (cfg.get("local.survey_wetted_width", 0) != 0) {
+        const LocalBankSurvey banks(mesh);
+        return local_route_passages(mesh, route, lithology, ground, cfg, runoff, &banks);
+    }
+    return local_route_passages(mesh, route, lithology, ground, cfg, runoff);
+}
+
+LocalMappedPassages local_map_passages(const LocalMesh& mesh, const Config& cfg,
+                                      double specific_yield, double ground_speed_m_s) {
+    if (!(specific_yield > 0 && specific_yield <= 1 && ground_speed_m_s > 0) || !std::isfinite(ground_speed_m_s)) {
+        throw std::invalid_argument("local water: invalid covered passage properties");
+    }
+    const auto route = local_route_passages(mesh, cfg);
+    LocalMappedPassages result;
+    std::vector<int> pipe_index(route.destination.size(), -1);
+    for (size_t inlet = 0; inlet < route.destination.size(); ++inlet) {
+        if (route.destination[inlet] < 0) continue;
+        LocalPipeSpec pipe;
+        pipe.inlet_node = static_cast<int>(inlet);
+        pipe.spring_node = route.destination[inlet];
+        pipe.mapped_length_m = route.length_m[inlet];
+        pipe.side_m = cfg.get("local.passage_side_m");
+        pipe.manning_n = cfg.get("local.passage_manning_n");
+        if (route.covered_inlet[inlet]) {
+            pipe.covered_flux_m_s = cfg.get("local.covered_flux_m_s");
+            pipe.specific_yield = specific_yield;
+            pipe.ground_speed_m_s = ground_speed_m_s;
+        }
+        pipe_index[inlet] = static_cast<int>(result.pipes.size());
+        result.portal_nodes.push_back(pipe.inlet_node);
+        result.portal_nodes.push_back(pipe.spring_node);
+        result.pipes.push_back(std::move(pipe));
+    }
+    for (size_t node = 0; node < route.cover_owner.size(); ++node) {
+        const int owner = route.cover_owner[node];
+        if (owner >= 0) {
+            result.pipes.at(pipe_index[owner]).covered_nodes.push_back(static_cast<int>(node));
+        }
+    }
+    std::sort(result.portal_nodes.begin(), result.portal_nodes.end());
+    result.portal_nodes.erase(std::unique(result.portal_nodes.begin(), result.portal_nodes.end()), result.portal_nodes.end());
+    return result;
 }
 
 LocalSupplySeries local_fast_supply(const LocalMesh&m,const Config&c,const LocalWaterForcing&w,const std::vector<int>&gauges,

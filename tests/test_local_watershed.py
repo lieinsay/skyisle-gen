@@ -520,6 +520,21 @@ def test_forming_floods_overtop_a_finite_contact_and_conserve_source_water():
     assert np.max(np.abs(result['area_power']-mean['area_power'])) > .01
 
 
+def test_forming_weather_preserves_the_mean_after_spinup():
+    mesh = fixture(2)
+    weather = forcing(336)
+    weather['rain_mm'] = np.linspace(0., 32., 336).tolist()
+    cfg = config()
+    spinup = 44
+    expected = mesh.forming_daily_factors(weather, cfg)[spinup:]
+
+    formed = mesh.forming_weather(weather, cfg, spinup)
+    assert formed['seconds_per_year'] == len(weather['reference_temp_c']) * weather['day_seconds']
+    assert sum(formed['weights']) == pytest.approx(1.)
+    assert np.dot(formed['factors'], formed['weights']) == pytest.approx(expected.mean())
+    assert formed['factors'] == sorted(formed['factors'])
+
+
 def test_lake_supply_removes_shore_runoff_and_intercepts_each_external_parcel_once():
     mesh=fixture(1);s=mesh.state();r=mesh.routing()['receiver'];mouths=np.flatnonzero(r<0)
     with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:c=tomllib.load(stream)['island']
@@ -563,10 +578,15 @@ def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_m
     flat['vec'].update({'local.forming_flow_factors':[1.],'local.forming_flow_weights':[1.]})
     cfg=_core.make_config(flat);r=solid.passage_routing(cfg)
     ins=np.flatnonzero(r['destination']>=0)
-    specs=[dict(inlet_node=int(k),spring_node=int(r['destination'][k]),mapped_length_m=float(r['length_m'][k]),
-                side_m=.5,manning_n=.035) for k in ins]
+    mapped = solid.map_passages(cfg, .2, 230 / 3600.)
+    specs = mapped['pipes']
+    assert [pipe['inlet_node'] for pipe in specs] == ins.tolist()
+    for pipe in specs:
+        k = pipe['inlet_node']
+        assert pipe['spring_node'] == r['destination'][k]
+        assert pipe['mapped_length_m'] == r['length_m'][k]
     assert len(specs)>1
-    water=solid.hydraulic_mesh(np.unique(np.r_[ins,r['destination'][ins]]).tolist())
+    water=solid.hydraulic_mesh(mapped['portal_nodes'])
     result=water.water(dict(forcing(1),source_passages=True,finite_pipes=specs),cfg,[0],max_step_seconds=3600.)
     assert np.all(result['conduit_return']==-2)
     assert len(result['finite_pipes'])==len(specs)

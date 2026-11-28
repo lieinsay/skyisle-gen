@@ -9,6 +9,9 @@ std::vector<double> local_runoff_factors(const LocalMesh& mesh,const Config& cfg
                                         const LocalWaterForcing& weather,
                                         std::vector<int>* node_bands=nullptr,
                                         std::vector<std::vector<double>>* daily_band_response=nullptr);
+// 将实际逐日来水按流量分档，保留各档真实均值与频率，供长期地貌演化使用。
+Config local_forming_weather(const LocalMesh& mesh, const Config& cfg, const LocalWaterForcing& weather,
+                             int spinup_days);
 struct LocalSupplySeries {
     std::vector<std::vector<double>> flow_m3s;
     std::vector<double> geometric_pond_m3,topographic_area_m2;
@@ -44,5 +47,14 @@ private:
 LocalPassageRouting local_route_passages(const LocalMesh& mesh,const LocalRoute& route,
     const std::vector<uint8_t>& lith,const std::vector<double>& ground,const Config& cfg,
     double reference_runoff_m_yr,const LocalBankSurvey* banks=nullptr);
+LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cfg);
+
+struct LocalMappedPassages {
+    std::vector<LocalPipeSpec> pipes;
+    std::vector<int> portal_nodes;
+};
+// 从已演化床面登记落水点、回泉、实际路径长度和覆土控制面积。
+LocalMappedPassages local_map_passages(const LocalMesh& mesh, const Config& cfg,
+                                      double specific_yield, double ground_speed_m_s);
 
 }

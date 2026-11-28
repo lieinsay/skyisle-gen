@@ -1152,13 +1152,13 @@ void bind_island(nb::module_& m) {
         return out;
     },"inp"_a,"planet"_a,"cfg"_a,"threads"_a=1);
     m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads,
-                        const std::vector<double>& lod_resolutions, int watershed_refinement) {
+                        const std::vector<double>& lod_resolutions, int watershed_refinement, int watershed_years) {
         const NodeInputs ni = inp_from(inp);
         PlanetView pv_tmp;
         Config c_tmp;
         const PlanetView& pv = pv_of(planet, pv_tmp);
         const Config& c = cfg_of(cfg, c_tmp);
-        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement};
+        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement, watershed_years};
         GeneratedGroup result;
         {
             nb::gil_scoped_release rel;
@@ -1187,6 +1187,18 @@ void bind_island(nb::module_& m) {
         }
         if (g.has_rnet) d["rivernet"] = rivernet_dict(g.rnet);
         if (watershed_refinement > 0) d["watershed_initial"] = nb::cast(std::move(result.watershed_initial));
+        if (result.watershed_weather) {
+            const auto& forcing = *result.watershed_weather;
+            nb::dict weather;
+            weather["climate_rain_mm"] = forcing.climate_rain_mm;
+            weather["reference_height_m"] = forcing.reference_height_m;
+            weather["lapse_c_km"] = forcing.lapse_c_km;
+            weather["day_seconds"] = forcing.day_seconds;
+            weather["reference_temp_c"] = nb::cast(forcing.reference_temp_c);
+            weather["rain_mm"] = nb::cast(forcing.rain_mm);
+            weather["temp_c"] = nb::cast(forcing.temp_c);
+            d["watershed_weather"] = std::move(weather);
+        }
         if (!lod_resolutions.empty()) {
             nb::list entries;
             for (LodBlock& b : result.lods) {
@@ -1200,7 +1212,7 @@ void bind_island(nb::module_& m) {
         d["seconds"] = nb::make_tuple(g.sec_total, g.sec_hydro, g.sec_resources, g.sec_climate, g.sec_settle);
         return d;
     }, "inp"_a, "planet"_a, "cfg"_a, "year"_a = 0, "steps"_a = 5, "res_m"_a = 0.0, "threads"_a = 1,
-       "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0);
+       "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0, "watershed_years"_a = 0);
 
     // 粗版的块降采样（lod._block_reduce）：输入群栅格的 island_id / height / landcover / river / lake
     m.def("block_reduce", [](ArrS2 island_id, ArrD2 height, ArrU2 landcover, ArrU2 river, ArrB2 lake, int f) {

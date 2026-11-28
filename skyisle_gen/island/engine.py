@@ -393,7 +393,7 @@ def _hydro_from(c: dict, g: dict, R: dict, log=print) -> None:
 
 # ---------------------------------------------------------------- P6b：整群 generate（地形 → 水系 → 资源 → 四季 → 天气 → 聚落）
 def generate_cpp(ctx, node: int, c: dict, inp: dict, year: int = 0, res_m: float | None = None, steps: int = 9, log=print,
-                 lod_resolutions: list[float] | None = None, watershed_refinement: int = 0) -> dict:
+                 lod_resolutions: list[float] | None = None, watershed_refinement: int = 0, watershed_years: int = 0) -> dict:
     """整群在 C++ 里算完，拼回前端要的 g（与删掉的 Python 参考版同形；写产物由 island.generate 做）。"""
     from . import decode
     from .climate import set_climate
@@ -404,6 +404,8 @@ def generate_cpp(ctx, node: int, c: dict, inp: dict, year: int = 0, res_m: float
     generation_args = {"lod_resolutions": list(lod_resolutions)} if lod_resolutions else {}
     if watershed_refinement:
         generation_args["watershed_refinement"] = watershed_refinement
+    if watershed_years:
+        generation_args["watershed_years"] = watershed_years
     R = core().generate(inputs(ctx, node, inp, full=steps >= 5), planet_obj(ctx), flat_config(c), int(year), int(steps),
                         float(res_m or 0.0), threads(ctx), **generation_args)
     t_core = time.perf_counter() - t0
@@ -471,6 +473,8 @@ def generate_cpp(ctx, node: int, c: dict, inp: dict, year: int = 0, res_m: float
         g["lods"] = {float(entry["res_m"]): {k: v for k, v in entry.items() if k != "res_m"} for entry in R["lods"]}
     if "watershed_initial" in R:
         g["watershed_initial"] = R["watershed_initial"]
+    if "watershed_weather" in R:
+        g["watershed_weather"] = R["watershed_weather"]
     return g
 
 

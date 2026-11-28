@@ -232,6 +232,20 @@ void bind_local_watershed(nb::module_& module) {
             {nb::gil_scoped_release release;factors=local_runoff_factors(m,c,w);}
             return arr(factors);
         })
+        .def("forming_weather", [](const LocalMesh& mesh, nb::dict weather, nb::handle config, int spinup_days) {
+            Config tmp, formed;
+            const auto& cfg = cfg_of(config, tmp);
+            const auto forcing = climate_forcing(weather);
+            {
+                nb::gil_scoped_release release;
+                formed = local_forming_weather(mesh, cfg, forcing, spinup_days);
+            }
+            nb::dict result;
+            result["seconds_per_year"] = formed.get("local.seconds_per_year");
+            result["factors"] = nb::cast(formed.list("local.forming_flow_factors"));
+            result["weights"] = nb::cast(formed.list("local.forming_flow_weights"));
+            return result;
+        })
         .def("fast_supply",[](const LocalMesh&m,nb::dict weather,nb::handle config,const std::vector<int>&gauges){
             Config tmp;const auto&c=cfg_of(config,tmp);const auto w=climate_forcing(weather);LocalSupplySeries r;
             {nb::gil_scoped_release release;r=local_fast_supply(m,c,w,gauges);}
@@ -251,15 +265,7 @@ void bind_local_watershed(nb::module_& module) {
             LocalPassageRouting route;
             {
                 nb::gil_scoped_release release;
-                std::vector<double> ground;std::vector<uint8_t> lith;double water=0,area=0;
-                for(const auto&v:m.nodes){
-                    ground.push_back(v.rock+v.soil);lith.push_back(lith_at(v.rock,v.top,v.floor,m.strat));
-                    water+=v.runoff_mm*.001*v.area;area+=v.area;
-                }
-                const auto topology=c.get("local.facet_flow",0)!=0?local_facet_routes(m,ground):local_routes(m,ground);
-                std::unique_ptr<LocalBankSurvey> banks;
-                if(c.get("local.survey_wetted_width",0)!=0)banks=std::make_unique<LocalBankSurvey>(m);
-                route=local_route_passages(m,topology,lith,ground,c,std::max(1e-6,water/area),banks.get());
+                route=local_route_passages(m,c);
             }
             nb::dict d;
             d["destination"]=arr(route.destination);d["capacity_m3s"]=arr(route.capacity_m3s);d["length_m"]=arr(route.length_m);
@@ -270,6 +276,35 @@ void bind_local_watershed(nb::module_& module) {
             d["bounded_bank_sections"]=route.bounded_bank_sections;d["unconfined_bank_sections"]=route.unconfined_bank_sections;
             d["unresolved_open_candidates"]=route.unresolved_open_candidates;
             return d;
+        })
+        .def("map_passages", [](const LocalMesh& mesh, nb::handle config, double specific_yield, double ground_speed_m_s) {
+            Config tmp;
+            const auto& cfg = cfg_of(config, tmp);
+            LocalMappedPassages mapped;
+            {
+                nb::gil_scoped_release release;
+                mapped = local_map_passages(mesh, cfg, specific_yield, ground_speed_m_s);
+            }
+            nb::list pipes;
+            for (const auto& pipe : mapped.pipes) {
+                nb::dict item;
+                item["inlet_node"] = pipe.inlet_node;
+                item["spring_node"] = pipe.spring_node;
+                item["mapped_length_m"] = pipe.mapped_length_m;
+                item["side_m"] = pipe.side_m;
+                item["manning_n"] = pipe.manning_n;
+                if (pipe.covered_flux_m_s > 0) {
+                    item["covered_flux_m_s"] = pipe.covered_flux_m_s;
+                    item["specific_yield"] = pipe.specific_yield;
+                    item["ground_speed_m_s"] = pipe.ground_speed_m_s;
+                    item["covered_nodes"] = nb::cast(pipe.covered_nodes);
+                }
+                pipes.append(item);
+            }
+            nb::dict result;
+            result["pipes"] = std::move(pipes);
+            result["portal_nodes"] = nb::cast(mapped.portal_nodes);
+            return result;
         })
         .def("face_flux",[](const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){const auto q=local_face_flux(m,face,ah,al,bh,bl,n);return arr(std::vector<double>(q.begin(),q.end()));})
         .def("face_discharges",[](const LocalMesh&m,nb::handle faces,nb::handle a_high,nb::handle a_low,nb::handle b_high,nb::handle b_low,double roughness){
