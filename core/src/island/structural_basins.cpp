@@ -1,9 +1,42 @@
 #include "skyisle/island/structural_basins.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <Eigen/QR>
 namespace skyisle::island {
+namespace {
+using FoldRow = Eigen::Matrix<double,5,1>;
+using FoldGram = Eigen::Matrix<double,5,5>;
+
+struct MarkerSection {
+    FoldGram gram = FoldGram::Zero();
+    FoldRow marker = FoldRow::Zero();
+    double low = INFINITY, high = -INFINITY;
+    Eigen::Vector2d wave = Eigen::Vector2d::Zero();
+
+    bool fit() {
+        if (high - low < 1.) return false;
+        const auto qr = gram.colPivHouseholderQr();
+        if (qr.rank() != 5) return false;
+        const FoldRow coefficients = qr.solve(marker);
+        wave = coefficients.tail<2>();
+        return wave.norm() > 1e-8;
+    }
+
+    // Compare the other section's harmonic against a local plane, fitting the
+    // same nuisance plane in both models. Gain is the decrease in mean squared
+    // marker error (m²). A regional phase must predict both directions.
+    double transferred_gain(const Eigen::Vector2d& other) const {
+        const Eigen::Matrix3d plane = gram.topLeftCorner<3,3>();
+        const Eigen::Matrix<double,3,2> cross = gram.topRightCorner<3,2>();
+        const Eigen::Matrix2d harmonic = gram.bottomRightCorner<2,2>() -
+            cross.transpose() * plane.colPivHouseholderQr().solve(cross);
+        return other.dot(harmonic * (2. * wave - other)) / gram(0,0);
+    }
+};
+}
+
 LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const Shape& shape,
     double strike,double phase,double amplitude,double wavelength,bool match_relief,bool inherited_phase,GridD* displacement) {
     if(!(wavelength>0 && amplitude>=0) || !std::isfinite(wavelength+amplitude+strike+phase)
@@ -11,31 +44,46 @@ LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const S
         throw std::invalid_argument("regional fold: invalid cover or wave");
     const double nx=-std::sin(strike),ny=std::cos(strike);
     double marker_amplitude=0,surface_projection=0;
+    std::array<double,2> transfer_gain{};
+    bool tested_sections=false;
     const double amplitude_budget=amplitude;
     if(inherited_phase) {
         // Fit the subsurface marker over the entire island, removing a regional
         // plane. No river, drainage area, water level or player location enters.
-        using Five=Eigen::Matrix<double,5,1>;
-        Eigen::Matrix<double,5,5> gram=Eigen::Matrix<double,5,5>::Zero();
-        Eigen::Matrix<double,5,2> rhs=Eigen::Matrix<double,5,2>::Zero();
-        double min_across=INFINITY,max_across=-INFINITY;
+        std::array<MarkerSection,2> sections;
+        double along_sum=0., samples=0.;
+        for(size_t k=0;k<ground.size();++k) if(shape.mask.v[k]) {
+            const int i=int(k/ground.W),j=int(k%ground.W);
+            along_sum+=ny*shape.X(i,j)-nx*shape.Y(i,j);
+            ++samples;
+        }
+        const double split=samples ? along_sum/samples : 0.;
+        FoldRow surface=FoldRow::Zero();
         for(size_t k=0;k<ground.size();++k) if(shape.mask.v[k]) {
             const int i=int(k/ground.W),j=int(k%ground.W);
             const double x=shape.X(i,j)/wavelength,y=shape.Y(i,j)/wavelength,across=nx*x+ny*y;
-            min_across=std::min(min_across,across);max_across=std::max(max_across,across);
-            Five row;row<<1.,x,y,std::cos(2*PI*across),std::sin(2*PI*across);
-            gram.noalias()+=row*row.transpose();
-            rhs.col(0).noalias()+=row*top.v[k];rhs.col(1).noalias()+=row*ground.v[k];
+            auto& section=sections[ny*shape.X(i,j)-nx*shape.Y(i,j) < split ? 0 : 1];
+            section.low=std::min(section.low,across);section.high=std::max(section.high,across);
+            FoldRow row;row<<1.,x,y,std::cos(2*PI*across),std::sin(2*PI*across);
+            section.gram.noalias()+=row*row.transpose();
+            section.marker.noalias()+=row*top.v[k];
+            surface.noalias()+=row*ground.v[k];
         }
-        const auto fit=gram.colPivHouseholderQr();
         amplitude=0;
-        if(max_across-min_across>=1 && fit.rank()==5) {
-            const Eigen::Matrix<double,5,2> c=fit.solve(rhs);
-            marker_amplitude=std::hypot(c(3,0),c(4,0));
+        if(sections[0].fit() && sections[1].fit()) {
+            tested_sections=true;
+            transfer_gain={sections[0].transferred_gain(sections[1].wave),
+                           sections[1].transferred_gain(sections[0].wave)};
+            const FoldGram gram=sections[0].gram+sections[1].gram;
+            const auto fit=gram.colPivHouseholderQr();
+            const FoldRow marker=fit.solve(sections[0].marker+sections[1].marker);
+            marker_amplitude=std::hypot(marker[3],marker[4]);
             if(marker_amplitude>1e-8) {
-                phase=std::atan2(-c(4,0),c(3,0));
-                surface_projection=c(3,1)*std::cos(phase)-c(4,1)*std::sin(phase);
-                amplitude=std::max(0.,amplitude_budget-std::max(0.,surface_projection));
+                phase=std::atan2(-marker[4],marker[3]);
+                const FoldRow relief=fit.solve(surface);
+                surface_projection=relief[3]*std::cos(phase)-relief[4]*std::sin(phase);
+                if(transfer_gain[0]>0. && transfer_gain[1]>0.)
+                    amplitude=std::max(0.,amplitude_budget-std::max(0.,surface_projection));
             }
         }
     }
@@ -72,6 +120,11 @@ LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const S
         rec.attr.set("input_amplitude_budget_m",amplitude_budget);
         rec.attr.set("fitted_marker_amplitude_m",marker_amplitude);
         rec.attr.set("existing_ground_projection_m",surface_projection);
+        rec.attr.set("marker_sections_tested",tested_sections);
+        if(tested_sections) {
+            rec.attr.set("marker_first_holdout_gain_m2",transfer_gain[0]);
+            rec.attr.set("marker_second_holdout_gain_m2",transfer_gain[1]);
+        }
     }
     return rec;
 }

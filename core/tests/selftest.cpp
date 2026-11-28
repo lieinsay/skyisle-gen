@@ -990,6 +990,27 @@ int main() try {
         const auto original=marked;
         island::fold_regional_cover(marked,marker,base,shape,0,2.,50,3.,true,true);
         for(size_t k=0;k<marked.size();++k)CHECK(std::fabs(marked.v[k]-original.v[k])<1e-8);
+
+        // An island-wide harmonic fit can be nonzero even when its two along-strike
+        // regions record opposite phases. Only a transferable marker can drive a fold.
+        for(bool coherent : {false, true}) {
+            for(int i=0;i<21;++i)for(int j=0;j<21;++j) {
+                const double wave=std::cos(2*PI*shape.Y(i,j)/3.+.7);
+                marked(i,j)=200.+2.*i+j;
+                marker(i,j)=500.+2.*i+(coherent || j<10 ? 80. : -60.)*wave;
+                base(i,j)=20.+i;
+            }
+            const auto start=marked,contact=marker,basement=base;
+            island::fold_regional_cover(marked,marker,base,shape,0,2.,50,3.,false,true);
+            double peak_change=0;
+            for(size_t k=0;k<marked.size();++k) {
+                const double dz=marked.v[k]-start.v[k];
+                CHECK(std::abs(marker.v[k]-contact.v[k]-dz)<1e-8);
+                CHECK(std::abs(base.v[k]-basement.v[k]-dz)<1e-8);
+                peak_change=std::max(peak_change,std::abs(dz));
+            }
+            CHECK(coherent ? peak_change>40. : peak_change<1e-8);
+        }
     }
     {
         island::Group source;

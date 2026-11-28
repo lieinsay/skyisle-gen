@@ -385,6 +385,7 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
     const bool strat_on = c.get("strat.enabled", 0.0) != 0.0;
     const bool regional_fold=strat_on && btype==0 && kernel>0 && c.get("watershed.enabled",0.)!=0
         && c.get("watershed.regional_folds",0.)!=0;
+    const bool inherited_fold=regional_fold && c.get("watershed.fold_inherited_phase",0.)!=0;
     std::vector<GridD> island_displacements;
     if (regional_displacement && regional_fold) island_displacements.resize(n);
     parallel_for(n, threads, [&](int k) {
@@ -392,7 +393,9 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
         SculptEnv env(part_rng(inp, "strat:" + std::to_string(k)));
         env.keel = keels[k];
         env.strat_on = strat_on;
-        env.regional_fold=regional_fold;
+        // A regional inference starts from all mapped contacts, including local
+        // seams. Their surface projection is already counted in the shortening budget.
+        env.regional_fold=regional_fold && !inherited_fold;
         sc[k] = sculpt_island(rt, ss.shapes[k], ages[k], sizes[k], res_km, surfs[k], reliefs[k], keels[k] + cmin, k == 0, c,
                               specs[k].on ? &specs[k] : nullptr, &env);
     });
@@ -436,7 +439,7 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
                 const double amplitude=std::min(c.get("landform.fold_topo_m"),c.get("landform.fold_amp_m"))*kernel*ratio;
                 sc[k].lf.push_back(fold_regional_cover(sc[k].h,sc[k].top,sc[k].skel,ss.shapes[k],
                     axis,regional.uniform(0,2*PI),amplitude,c.get("landform.fold_wave_km")*ratio,true,
-                    c.get("watershed.fold_inherited_phase",0.)!=0,
+                    inherited_fold,
                     island_displacements.empty() ? nullptr : &island_displacements[k]));
             }
         });
