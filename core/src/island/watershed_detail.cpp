@@ -15,8 +15,7 @@ std::vector<double> ground_elevation(const LocalMesh& mesh) {
     return ground;
 }
 
-std::vector<uint8_t> pool_support(const LocalMesh& mesh, double relief_tolerance) {
-    const auto ground = ground_elevation(mesh);
+std::vector<uint8_t> pool_support(const LocalMesh& mesh, const std::vector<double>& ground, double relief_tolerance) {
     const auto sill = local_escape_levels(mesh, ground);
     const double minimum_pool = 4. * mesh.source_res * mesh.source_res;
 
@@ -53,24 +52,33 @@ std::vector<uint8_t> pool_support(const LocalMesh& mesh, double relief_tolerance
 }
 }
 
-std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const WatershedBed& bed,
-        int rows, int cols, int refinement) {
+std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::vector<double>& registered_rock,
+        const WatershedBed& bed, int rows, int cols, int refinement) {
     const auto& mesh = bed.terrain;
     const auto& config = bed.forming_config;
-    if (early.nodes.size() != mesh.nodes.size() || early.island != mesh.island || mesh.hydraulic || early.hydraulic) {
+    if (early.nodes.size() != mesh.nodes.size() || registered_rock.size() != early.nodes.size() ||
+            early.island != mesh.island || mesh.hydraulic || early.hydraulic) {
         throw std::invalid_argument("watershed detail needs the aligned early and pilot meshes");
     }
     const double relief_tolerance = config.get("surface.lake_tol_m");
-    const auto final_pools = pool_support(mesh, relief_tolerance);
-    const auto early_pools = pool_support(early, relief_tolerance);
+    auto early_ground = ground_elevation(early);
+    for (size_t i = 0; i < early_ground.size(); ++i) early_ground[i] += registered_rock[i];
+    // 岩面登记在已褶皱的调查坐标上。演化从褶皱生长前开始，与 local_evolve 的初态相同。
+    if (config.has_list("local.fold_displacement_m")) {
+        const auto& shift = config.list("local.fold_displacement_m");
+        if (shift.size() != early_ground.size()) throw std::invalid_argument("watershed detail needs the pilot fold displacement");
+        for (size_t i = 0; i < early_ground.size(); ++i) early_ground[i] -= shift[i];
+    }
+    const auto final_ground = ground_elevation(mesh);
+    const auto final_pools = pool_support(mesh, final_ground, relief_tolerance);
+    const auto early_pools = pool_support(early, early_ground, relief_tolerance);
     const double minimum_runoff = config.get("hydro.river_min_q_m3s") * config.get("local.seconds_per_year");
     std::vector<double> annual;
     if (config.has("local.passage_side_m")) {
         annual = local_route_passages(mesh, config).surface_m3yr;
     } else {
-        const auto ground = ground_elevation(mesh);
         const bool use_facets = config.get("local.facet_flow", 0) != 0;
-        annual = (use_facets ? local_facet_routes(mesh, ground) : local_routes(mesh, ground)).water;
+        annual = (use_facets ? local_facet_routes(mesh, final_ground) : local_routes(mesh, final_ground)).water;
     }
 
     const int stride = cols - 1;

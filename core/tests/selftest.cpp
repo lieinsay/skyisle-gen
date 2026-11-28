@@ -1031,8 +1031,16 @@ int main() try {
         for (auto& node : bed.terrain.nodes) node.rock = 100. + node.x * .02;
         bed.forming_config.num = {{"surface.lake_tol_m", .1}, {"hydro.river_min_q_m3s", .01},
                                   {"local.seconds_per_year", 336. * 86400.}};
-        const auto flat = island::watershed_detail_levels(bed.terrain, bed, 9, 9, 8);
-        const auto inherited = island::watershed_detail_levels(early, bed, 9, 9, 8);
+        const std::vector<double> unchanged(early.nodes.size(), 0.);
+        const auto flat = island::watershed_detail_levels(bed.terrain, unchanged, bed, 9, 9, 8);
+        const auto inherited = island::watershed_detail_levels(early, unchanged, bed, 9, 9, 8);
+        std::vector<double> registration(early.nodes.size());
+        for (size_t i = 0; i < registration.size(); ++i) registration[i] = early.nodes[i].rock - bed.terrain.nodes[i].rock;
+        CHECK(island::watershed_detail_levels(bed.terrain, registration, bed, 9, 9, 8) == inherited);
+        for (double& shift : registration) shift = -shift;
+        CHECK(island::watershed_detail_levels(early, registration, bed, 9, 9, 8) == flat);
+        bed.forming_config.vec["local.fold_displacement_m"] = registration;
+        CHECK(island::watershed_detail_levels(bed.terrain, unchanged, bed, 9, 9, 8) == inherited);
         CHECK(std::all_of(flat.begin(), flat.end(), [](int level) { return level == 1; }));
         CHECK(inherited[4 * 8 + 4] == 8);
         CHECK(inherited.front() < inherited[4 * 8 + 4]);

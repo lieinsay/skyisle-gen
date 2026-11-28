@@ -296,7 +296,7 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
             if (detail_source) {
                 const Group& source = *detail_source;
                 const int detail = options.watershed_detail_refinement;
-                auto levels = watershed_detail_levels(early, bed, source.H, source.W, detail);
+                auto levels = watershed_detail_levels(early, registered_rock, bed, source.H, source.W, detail);
                 if (*std::max_element(levels.begin(), levels.end()) > options.watershed_refinement) {
                     std::vector<double> detailed_shift;
                     auto refined = local_mesh(source, source, early.island, detail, levels, column_shift,
