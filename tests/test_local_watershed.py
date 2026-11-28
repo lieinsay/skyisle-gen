@@ -595,6 +595,41 @@ def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_m
     assert abs(result['residual']) < 1e-6 and result['max_surface_balance_error'] < 1e-6
 
 
+def test_refined_watershed_keeps_native_spring_endpoints_and_pore_capacity():
+    source_state = fixture(1).state()
+    source_state['hydraulic'] = False
+    nodes = source_state['nodes']
+    nodes[:, 2] = 200. + .05 * nodes[:, 0] + .01 * abs(nodes[:, 1] - 350.)
+    nodes[:, 3] = .3 + nodes[:, 1] * .0005
+    nodes[:, 4] = nodes[:, 2] + np.where((nodes[:, 0] >= 250.) & (nodes[:, 0] <= 450.), 5., 15.)
+    source_state['strat'].update(t_sed=1000., bed_lime=10., bed_marl=10.)
+    source = _core.local_mesh_restore(source_state)
+    target_state = fixture(4, levels=np.full((6, 6), 4, np.uint8)).state()
+    target_state['hydraulic'] = False
+    target = _core.local_mesh_restore(target_state)
+    with (Path(__file__).resolve().parents[1] / 'config/default.toml').open('rb') as stream:
+        cfg = flat_config(tomllib.load(stream)['island'])
+    cfg['num'].update({'local.passage_side_m': .5, 'local.passage_manning_n': .035,
+                       'local.seconds_per_year': 336 * 86400., 'hydro.stream_min_km2': 0.,
+                       'local.covered_flux_m_s': 6.5e-6})
+    cfg['vec'].update({'local.forming_flow_factors': [1.], 'local.forming_flow_weights': [1.]})
+    cfg = _core.make_config(cfg)
+    original = source.map_passages(cfg, .2, 230 / 3600.)
+    fine = target.project_watershed(source, cfg, .2, 230 / 3600.)
+    np.testing.assert_array_equal(target.state()['nodes'], target_state['nodes'])
+    assert len(original['pipes']) == len(fine['pipes'])
+    assert any(pipe.get('covered_nodes') for pipe in fine['pipes'])
+    refined = fine['terrain'].state()['nodes']
+    for before, after in zip(original['pipes'], fine['pipes']):
+        for endpoint in ('inlet_node', 'spring_node'):
+            np.testing.assert_array_equal(nodes[before[endpoint], :2], refined[after[endpoint], :2])
+        old_ids = before['covered_nodes']
+        new_ids = after['covered_nodes']
+        new_areas = refined[new_ids, 6]
+        assert np.dot(new_areas, after['covered_weights']) == pytest.approx(nodes[old_ids, 6].sum(), rel=1e-11)
+        assert np.dot(new_areas, after['covered_soil_per_area']) == pytest.approx(np.dot(nodes[old_ids, 6], nodes[old_ids, 3]), rel=1e-11)
+
+
 def test_rock_slope_runout_transfers_actual_scar_material_beyond_a_fine_face():
     rr,cc=np.indices((7,7))
     height=100.+np.where(cc>=4,280.,np.where(cc==3,70.,0.))+.05*(rr-3)**2

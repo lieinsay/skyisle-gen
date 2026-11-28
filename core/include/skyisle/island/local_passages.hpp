@@ -56,5 +56,8 @@ struct LocalMappedPassages {
 // 从已演化床面登记落水点、回泉、实际路径长度和覆土控制面积。
 LocalMappedPassages local_map_passages(const LocalMesh& mesh, const Config& cfg,
                                       double specific_yield, double ground_speed_m_s);
+// 将原生通路登记投影到同源细网格，逐条核对覆土面积与体积。
+LocalMappedPassages local_project_passages(const LocalMesh& source, const LocalMesh& target,
+        const LocalTerrainProjection& projection, const LocalMappedPassages& native_passages);
 
 }

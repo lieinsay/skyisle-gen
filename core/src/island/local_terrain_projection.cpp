@@ -1,4 +1,5 @@
 #include "skyisle/island/local_watershed.hpp"
+#include "skyisle/island/local_passages.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -53,6 +54,86 @@ LocalTerrainProjection local_project_terrain(const LocalMesh& parent,LocalMesh& 
     for(size_t k=0;k<target.nodes.size();++k){target.nodes[k].rock=field[k][0];target.nodes[k].soil=field[k][1];}
     target.porosity=parent.porosity;
     return out;
+}
+
+LocalMappedPassages local_project_passages(const LocalMesh& source, const LocalMesh& target,
+        const LocalTerrainProjection& projection, const LocalMappedPassages& native_passages) {
+    if (target.nodes.size() != projection.vertices.size() || target.nodes.size() != projection.weights.size()) {
+        throw std::invalid_argument("passage projection: target does not match the terrain projection");
+    }
+    struct CoveredBudget {
+        double area = 0;
+        double soil = 0;
+    };
+    LocalMappedPassages projected = native_passages;
+    std::vector<int> owner(source.nodes.size(), -1), exact(source.nodes.size(), -1);
+    std::vector<CoveredBudget> expected(projected.pipes.size()), actual(projected.pipes.size());
+    for (size_t index = 0; index < projected.pipes.size(); ++index) {
+        auto& pipe = projected.pipes[index];
+        if (!pipe.covered_weights.empty() || !pipe.covered_soil_per_area.empty()) {
+            throw std::invalid_argument("passage projection: expected native cover");
+        }
+        for (int node : pipe.covered_nodes) {
+            if (owner.at(node) >= 0) throw std::invalid_argument("passage projection: duplicate native cover");
+            owner[node] = static_cast<int>(index);
+            expected[index].area += source.nodes[node].area;
+            expected[index].soil += source.nodes[node].area * source.nodes[node].soil;
+        }
+        pipe.covered_nodes.clear();
+    }
+
+    for (size_t node = 0; node < target.nodes.size(); ++node) {
+        const auto& vertices = projection.vertices[node];
+        const auto& weights = projection.weights[node];
+        std::array<int,3> owners;
+        for (size_t corner = 0; corner < vertices.size(); ++corner) {
+            const int vertex = vertices[corner];
+            owners[corner] = owner.at(vertex);
+            if (weights[corner] >= 1. - 1e-10 &&
+                    std::hypot(source.nodes[vertex].x - target.nodes[node].x,
+                               source.nodes[vertex].z - target.nodes[node].z) <= 1e-7) {
+                exact[vertex] = static_cast<int>(node);
+            }
+        }
+        for (size_t corner = 0; corner < owners.size(); ++corner) {
+            const int index = owners[corner];
+            if (index < 0 || weights[corner] <= 0) continue;
+            double fraction = 0, soil = 0;
+            for (size_t j = corner; j < owners.size(); ++j) {
+                if (owners[j] == index) {
+                    fraction += weights[j];
+                    soil += weights[j] * source.nodes[vertices[j]].soil;
+                    owners[j] = -1;
+                }
+            }
+            auto& pipe = projected.pipes[index];
+            pipe.covered_nodes.push_back(static_cast<int>(node));
+            pipe.covered_weights.push_back(fraction);
+            pipe.covered_soil_per_area.push_back(soil);
+            actual[index].area += fraction * target.nodes[node].area;
+            actual[index].soil += soil * target.nodes[node].area;
+        }
+    }
+
+    auto remap = [&](int vertex) {
+        const int mapped = exact.at(vertex);
+        if (mapped < 0) throw std::invalid_argument("passage projection: target dropped a native portal");
+        return mapped;
+    };
+    auto agrees = [](double observed, double initial) {
+        return std::abs(observed - initial) <= 1e-6 + 1e-11 * initial;
+    };
+    for (size_t index = 0; index < projected.pipes.size(); ++index) {
+        auto& pipe = projected.pipes[index];
+        pipe.inlet_node = remap(pipe.inlet_node);
+        pipe.spring_node = remap(pipe.spring_node);
+        if (!agrees(actual[index].area, expected[index].area) || !agrees(actual[index].soil, expected[index].soil)) {
+            throw std::invalid_argument("passage projection: recharge footprint or soil stock changed");
+        }
+    }
+    for (int& portal : projected.portal_nodes) portal = remap(portal);
+    std::sort(projected.portal_nodes.begin(), projected.portal_nodes.end());
+    return projected;
 }
 
 RegisteredRockProjection apply_registered_rock(const LocalMesh& survey,const std::vector<double>& correction,LocalMesh& target) {

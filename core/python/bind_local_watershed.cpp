@@ -23,6 +23,32 @@ LocalWaterForcing climate_forcing(const nb::dict&weather){
     if(weather.contains("day_seconds"))w.day_seconds=num(weather,"day_seconds");
     return w;
 }
+nb::dict mapped_passages_dict(const LocalMappedPassages& mapped) {
+    nb::list pipes;
+    for (const auto& pipe : mapped.pipes) {
+        nb::dict item;
+        item["inlet_node"] = pipe.inlet_node;
+        item["spring_node"] = pipe.spring_node;
+        item["mapped_length_m"] = pipe.mapped_length_m;
+        item["side_m"] = pipe.side_m;
+        item["manning_n"] = pipe.manning_n;
+        if (pipe.covered_flux_m_s > 0) {
+            item["covered_flux_m_s"] = pipe.covered_flux_m_s;
+            item["specific_yield"] = pipe.specific_yield;
+            item["ground_speed_m_s"] = pipe.ground_speed_m_s;
+            item["covered_nodes"] = nb::cast(pipe.covered_nodes);
+            if (!pipe.covered_weights.empty()) {
+                item["covered_weights"] = nb::cast(pipe.covered_weights);
+                item["covered_soil_per_area"] = nb::cast(pipe.covered_soil_per_area);
+            }
+        }
+        pipes.append(item);
+    }
+    nb::dict result;
+    result["pipes"] = std::move(pipes);
+    result["portal_nodes"] = nb::cast(mapped.portal_nodes);
+    return result;
+}
 StratRec strat(const nb::dict&d) {
     StratRec s;s.on=true;
     s.t_cap=num(d,"t_cap");s.t_sed=num(d,"t_sed");s.t_gab=num(d,"t_gab");
@@ -285,25 +311,23 @@ void bind_local_watershed(nb::module_& module) {
                 nb::gil_scoped_release release;
                 mapped = local_map_passages(mesh, cfg, specific_yield, ground_speed_m_s);
             }
-            nb::list pipes;
-            for (const auto& pipe : mapped.pipes) {
-                nb::dict item;
-                item["inlet_node"] = pipe.inlet_node;
-                item["spring_node"] = pipe.spring_node;
-                item["mapped_length_m"] = pipe.mapped_length_m;
-                item["side_m"] = pipe.side_m;
-                item["manning_n"] = pipe.manning_n;
-                if (pipe.covered_flux_m_s > 0) {
-                    item["covered_flux_m_s"] = pipe.covered_flux_m_s;
-                    item["specific_yield"] = pipe.specific_yield;
-                    item["ground_speed_m_s"] = pipe.ground_speed_m_s;
-                    item["covered_nodes"] = nb::cast(pipe.covered_nodes);
-                }
-                pipes.append(item);
+            return mapped_passages_dict(mapped);
+        })
+        .def("project_watershed", [](const LocalMesh& target, const LocalMesh& source, nb::handle config,
+                                     double specific_yield, double ground_speed_m_s) {
+            Config tmp;
+            const auto& cfg = cfg_of(config, tmp);
+            LocalMesh finer;
+            LocalMappedPassages mapped;
+            {
+                nb::gil_scoped_release release;
+                finer = target;
+                const auto projection = local_project_terrain(source, finer);
+                mapped = local_project_passages(source, finer, projection,
+                    local_map_passages(source, cfg, specific_yield, ground_speed_m_s));
             }
-            nb::dict result;
-            result["pipes"] = std::move(pipes);
-            result["portal_nodes"] = nb::cast(mapped.portal_nodes);
+            auto result = mapped_passages_dict(mapped);
+            result["terrain"] = nb::cast(std::move(finer));
             return result;
         })
         .def("face_flux",[](const LocalMesh&m,int face,double ah,double al,double bh,double bl,double n){const auto q=local_face_flux(m,face,ah,al,bh,bl,n);return arr(std::vector<double>(q.begin(),q.end()));})
