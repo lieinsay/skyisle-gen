@@ -1,6 +1,7 @@
 // 整群生成（island.generate 的算法部分）与粗版降采样（lod._block_reduce）。写产物（npz / json / png / 预览图）在前端。
 #pragma once
 
+#include <functional>
 #include <optional>
 
 #include "skyisle/island/types.hpp"
@@ -32,6 +33,8 @@ struct GenerationOptions {
     std::optional<int> watershed_formation_spinup;  // 生成演化床面，丢弃供水统计开始前的整年数。
     std::optional<WatershedReplayOptions> watershed_replay;
     int watershed_detail_refinement = 0;  // 0 保留先导网格。正数在形成的河道和洼地细网重演地貌。
+    // 打包时逐岛接收成熟地貌，释放已使用的调查网。无接收者时仍保留全部诊断结果。
+    std::function<void(const Group&, const WatershedBed&, const LocalWaterForcing&)> receive_watershed_bed;
 };
 
 struct GeneratedGroup {
@@ -47,6 +50,8 @@ struct GeneratedGroup {
 // 有整群精细地貌配置时，从配置取样本尺度与天气窗口。显式初态请求仍可单独核对早期地貌。
 GenerationOptions resolve_group_watershed(const Config& config, GenerationOptions request);
 WatershedReplayOptions watershed_moment(const Config& config, int day, double seconds);
+// 从同一群的四季曲线和按年随机流追加整年天气，已有历史逐值保留。
+void extend_watershed_weather(LocalWaterForcing& weather, const Group& group, const Config& config, size_t days);
 
 [[nodiscard]] GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options);
 

@@ -45,6 +45,6 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
 
 // 同一床面、天气和通道。后续时刻从上次接受的地表及地下库存起算，较早时刻从原始天气首日回放。
 void seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
-        const WatershedReplayOptions& options);
+        const WatershedReplayOptions& options, const std::function<void(int,double,double)>& progress = {});
 
 }

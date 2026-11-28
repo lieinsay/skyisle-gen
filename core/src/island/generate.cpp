@@ -129,14 +129,9 @@ LocalWaterForcing collect_watershed_weather(const Group& group, const Config& co
     forcing.reference_height_m = group.inp.height_m;
     forcing.lapse_c_km = group.inp.lapse_c_per_km;
     forcing.reference_temp_c = group.daily.temp_c;
-    auto append = [&](const WeatherYear& weather) {
-        forcing.rain_mm.insert(forcing.rain_mm.end(), weather.precip_mm.begin(), weather.precip_mm.end());
-        forcing.temp_c.insert(forcing.temp_c.end(), weather.temp_c.begin(), weather.temp_c.end());
-    };
-    append(group.weather);
-    for (int offset = 1; offset < years; ++offset) {
-        append(build_weather_year(group, config, group.year + offset));
-    }
+    forcing.rain_mm = group.weather.precip_mm;
+    forcing.temp_c = group.weather.temp_c;
+    extend_watershed_weather(forcing, group, config, size_t(years)*forcing.reference_temp_c.size());
     return forcing;
 }
 
@@ -160,6 +155,19 @@ Config growing_fold_config(const Config& config, const LocalMesh& mesh, std::vec
     return result;
 }
 }  // namespace
+
+void extend_watershed_weather(LocalWaterForcing& forcing, const Group& group, const Config& config, size_t days) {
+    const size_t year_days = forcing.reference_temp_c.size();
+    if (!year_days || group.daily.temp_c != forcing.reference_temp_c || forcing.rain_mm.size() != forcing.temp_c.size() ||
+            forcing.rain_mm.size() % year_days || days > size_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("watershed weather needs complete years from the same climate");
+    while (forcing.rain_mm.size() < days) {
+        const auto year = build_weather_year(group, config, group.year + int(forcing.rain_mm.size()/year_days));
+        if (year.precip_mm.size()!=year_days || year.temp_c.size()!=year_days) throw std::logic_error("incomplete weather year");
+        forcing.rain_mm.insert(forcing.rain_mm.end(), year.precip_mm.begin(), year.precip_mm.end());
+        forcing.temp_c.insert(forcing.temp_c.end(), year.temp_c.begin(), year.temp_c.end());
+    }
+}
 
 std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double>& resolutions_m) {
     std::vector<int> factors;
@@ -313,19 +321,20 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
                     water_targets.push_back(local_mesh(source, source, early.island, water_refinement, levels, column_shift));
                 }
             }
-            result.watershed_beds.push_back(std::move(bed));
-        }
-        detail_source.reset();
-        if (options.watershed_replay) {
-            result.watershed_replays.reserve(result.watershed_beds.size());
-            for (size_t i = 0; i < result.watershed_beds.size(); ++i) {
-                const auto& bed = result.watershed_beds[i];
+            if (options.watershed_replay) {
                 auto* target = water_targets.empty() ? nullptr : &water_targets[i];
                 result.watershed_replays.push_back(replay_watershed(bed.terrain, bed.forming_config, weather,
                     *options.watershed_replay, target));
                 if (target) *target = LocalMesh{};
             }
+            if (options.receive_watershed_bed) {
+                result.watershed_initial[i] = {};
+                result.watershed_rock[i] = {};
+                options.receive_watershed_bed(g,bed,weather);
+            } else result.watershed_beds.push_back(std::move(bed));
         }
+        detail_source.reset();
+        if (options.receive_watershed_bed) { result.watershed_initial.clear(); result.watershed_rock.clear(); }
     }
     if (steps >= 5) build_settlements(g, pv, c);
     if (g.has_weather) build_rivernet(g, c);   // C3：河的数据（逐日径流指数读天气；有聚落时悬沙读已垦）

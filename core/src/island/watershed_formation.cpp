@@ -54,7 +54,7 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
 }
 
 void seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
-        const WatershedReplayOptions& options) {
+        const WatershedReplayOptions& options, const std::function<void(int,double,double)>& progress) {
     if (options.day < 0 || static_cast<size_t>(options.day) >= weather.rain_mm.size() ||
             !(options.seconds >= 0 && options.seconds < weather.day_seconds) ||
             !(options.max_step_seconds > 0 && std::isfinite(options.max_step_seconds))) {
@@ -99,7 +99,7 @@ void seek_watershed(WatershedReplay& replay, const Config& forming_config, const
             pipe.initial_patch_m3 = stock.final_patch_m3;
         }
     }
-    auto next = local_water(replay.terrain, forcing, forming_config, {}, 0, options.max_step_seconds);
+    auto next = local_water(replay.terrain, forcing, forming_config, {}, 0, options.max_step_seconds, progress);
     if (next.moment_day != options.day || next.moment_seconds != options.seconds) {
         throw std::runtime_error("watershed replay did not reach the requested time");
     }
