@@ -27,14 +27,17 @@ double now_s() {
 
 void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, const PlanetView& pv,
         const Config& config, const GenerationOptions& options, std::vector<LocalMesh>& water_targets,
-        std::optional<Group>& detail_source) {
+        std::optional<Group>& detail_source, GridD& regional_shift, std::vector<std::vector<double>>& mesh_shifts) {
     Config reference = config;
     reference.num["surface.enabled"] = 1;
     reference.num["watershed.enabled"] = 1;
     reference.num["hydro.capture_topographic_v1"] = 0;
     reference.num["hydro.reach_geometry_v1"] = 0;
-    Group initial = build_terrain(inp, pv, reference, options.res_m, options.threads);
+    const bool growing_fold = options.watershed_formation_spinup && config.get("watershed.fold_growth_years", 0) > 0;
+    Group initial = build_terrain(inp, pv, reference, options.res_m, options.threads, false, nullptr,
+        growing_fold ? &regional_shift : nullptr);
     finalize_islands(initial);
+    const auto* column_shift = regional_shift.size() ? &regional_shift : nullptr;
 
     // 参考河网只引导网格加密。供水采用同一早期地形的原生气候账，
     // 河槽切深、洼地处理和台面校正后的高程不进入地貌初态。
@@ -68,11 +71,25 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
         initial.rain = std::move(survey.rain);
         initial.pet = std::move(survey.pet);
         initial.bfi = std::move(survey.bfi);
+        // 原生水系调查使用最终褶皱的原地形。插值前拆开地面和层面共有的位移，避免各层三角化不同而改变岩厚。
+        if (column_shift) {
+            if (regional_shift.H != initial.H || regional_shift.W != initial.W) {
+                throw std::logic_error("watershed fold displacement does not match the source raster");
+            }
+            for (size_t k = 0; k < regional_shift.size(); ++k) {
+                if (initial.island_id.v[k] < 0) continue;
+                const double dz = regional_shift.v[k];
+                initial.height.v[k] -= dz;
+                initial.strat_top.v[k] -= dz;
+                initial.skel_top.v[k] -= dz;
+            }
+        }
         for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
             if (!supported[island]) continue;
-            output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
+            std::vector<double>* sampled = column_shift ? &mesh_shifts.emplace_back() : nullptr;
+            output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement, {}, column_shift, sampled));
             if (!options.watershed_detail_refinement && options.watershed_replay && options.watershed_replay->refinement != 0) {
-                water_targets.push_back(local_mesh(initial, survey, island, options.watershed_replay->refinement));
+                water_targets.push_back(local_mesh(initial, survey, island, options.watershed_replay->refinement, {}, column_shift));
             }
         }
     }
@@ -127,6 +144,21 @@ bool is_nested_refinement(int parent, int detail) {
     const int ratio = detail / parent;
     return ratio >= 2 && detail <= 64 && detail % parent == 0 && (ratio & (ratio - 1)) == 0;
 }
+
+Config growing_fold_config(const Config& config, const LocalMesh& mesh, std::vector<double> displacement) {
+    Config result = config;
+    if (!std::any_of(displacement.begin(), displacement.end(), [](double value) { return value != 0; })) return result;
+    double volume = 0, area = 0;
+    for (size_t k = 0; k < displacement.size(); ++k) {
+        volume += displacement[k] * mesh.nodes[k].area;
+        area += mesh.nodes[k].area;
+    }
+    // 相同抬升不改变岛内排水。去掉网格上的整体平移，只让实际层形随时间运动。
+    for (double& value : displacement) value -= volume / area;
+    result.vec["local.fold_displacement_m"] = std::move(displacement);
+    result.num["local.fold_growth_years"] = config.get("watershed.fold_growth_years");
+    return result;
+}
 }  // namespace
 
 std::vector<LodBlock> block_reduce_lods(const Group& g, const std::vector<double>& resolutions_m) {
@@ -156,6 +188,11 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     if (options.watershed_formation_spinup && (!options.watershed_rock_islands ||
             *options.watershed_formation_spinup < 0 || *options.watershed_formation_spinup >= options.watershed_years)) {
         throw std::invalid_argument("watershed formation requires independent rock surveys and weather beyond spinup");
+    }
+    const double growth_years = c.get("watershed.fold_growth_years", 0);
+    if (options.watershed_formation_spinup && growth_years != 0 &&
+            !(growth_years > 0 && growth_years < c.get("surface.window_yr"))) {
+        throw std::invalid_argument("watershed fold growth requires a positive duration and time to erode the folded terrain");
     }
     if (options.watershed_replay && !options.watershed_formation_spinup) {
         throw std::invalid_argument("watershed replay requires a formed bed");
@@ -189,7 +226,11 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     }
     std::vector<LocalMesh> water_targets;
     std::optional<Group> detail_source;
-    if (options.watershed_refinement > 0) prepare_watershed_initial(result, inp, pv, c, options, water_targets, detail_source);
+    GridD regional_shift;
+    std::vector<std::vector<double>> mesh_shifts;
+    if (options.watershed_refinement > 0) {
+        prepare_watershed_initial(result, inp, pv, c, options, water_targets, detail_source, regional_shift, mesh_shifts);
+    }
     if (steps >= 3) {
         const double t0 = now_s();
         g.clim = build_climate(g.inp, pv, c);
@@ -217,24 +258,29 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         result.watershed_beds.reserve(result.watershed_initial.size());
         for (size_t i = 0; i < result.watershed_initial.size(); ++i) {
             const auto& early = result.watershed_initial[i];
+            const auto* column_shift = regional_shift.size() ? &regional_shift : nullptr;
+            const Config config = column_shift ? growing_fold_config(c, early, std::move(mesh_shifts[i])) : c;
             std::vector<double> registered_rock;
-            auto bed = form_watershed_bed(early, result.watershed_rock[i], c, weather, static_cast<int>(spinup_days),
+            auto bed = form_watershed_bed(early, result.watershed_rock[i], config, weather, static_cast<int>(spinup_days),
                 inp.seed, detail_source ? &registered_rock : nullptr);
             if (detail_source) {
                 const Group& source = *detail_source;
                 const int detail = options.watershed_detail_refinement;
                 auto levels = watershed_detail_levels(bed, source.H, source.W, detail);
                 if (*std::max_element(levels.begin(), levels.end()) > options.watershed_refinement) {
-                    auto refined = local_mesh(source, source, early.island, detail, levels);
+                    std::vector<double> detailed_shift;
+                    auto refined = local_mesh(source, source, early.island, detail, levels, column_shift,
+                        column_shift ? &detailed_shift : nullptr);
                     apply_registered_rock(early, registered_rock, refined);
-                    bed.forming_config = local_forming_weather(refined, c, weather, static_cast<int>(spinup_days));
+                    const Config refined_config = column_shift ? growing_fold_config(c, refined, std::move(detailed_shift)) : c;
+                    bed.forming_config = local_forming_weather(refined, refined_config, weather, static_cast<int>(spinup_days));
                     bed.terrain = std::move(refined);
                     bed.solid = local_evolve(bed.terrain, bed.forming_config, inp.seed);
                 }
                 if (options.watershed_replay && options.watershed_replay->refinement > 0) {
                     const int water_refinement = options.watershed_replay->refinement;
                     for (auto& level : levels) level *= water_refinement / detail;
-                    water_targets.push_back(local_mesh(source, source, early.island, water_refinement, levels));
+                    water_targets.push_back(local_mesh(source, source, early.island, water_refinement, levels, column_shift));
                 }
             }
             result.watershed_beds.push_back(std::move(bed));

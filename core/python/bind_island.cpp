@@ -1251,6 +1251,8 @@ void bind_island(nb::module_& m) {
                 row["years"] = bed.solid.years;
                 row["steps"] = bed.solid.steps;
                 row["residual_m3"] = bed.solid.residual;
+                row["structural_fraction"] = bed.solid.structural_fraction;
+                row["structural_shift_integral_m3"] = bed.solid.structural_shift_integral_m3;
                 row["forming_config"] = nb::cast(std::move(bed.forming_config));
                 beds.append(row);
             }

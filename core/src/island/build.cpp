@@ -229,9 +229,11 @@ void fit_territory(const NodeInputs& inp, const PlanetView& pv, const Config& c,
 
 }  // namespace
 
-Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c, double res_m, int threads,bool layout_only,LayoutCertification* certification) {
+Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c, double res_m, int threads,
+        bool layout_only, LayoutCertification* certification, GridD* regional_displacement) {
     const double t_start = now_s();
     Group g;
+    if (regional_displacement) *regional_displacement = {};
     g.inp = inp;
     boundary_axis(pv, inp.lat, inp.lon, g.axis, g.kernel, g.btype);
     const double axis = g.axis, kernel = g.kernel;
@@ -383,6 +385,8 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
     const bool strat_on = c.get("strat.enabled", 0.0) != 0.0;
     const bool regional_fold=strat_on && btype==0 && kernel>0 && c.get("watershed.enabled",0.)!=0
         && c.get("watershed.regional_folds",0.)!=0;
+    std::vector<GridD> island_displacements;
+    if (regional_displacement && regional_fold) island_displacements.resize(n);
     parallel_for(n, threads, [&](int k) {
         Rng rt = part_rng(inp, "terrain:" + std::to_string(k));
         SculptEnv env(part_rng(inp, "strat:" + std::to_string(k)));
@@ -432,7 +436,8 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
                 const double amplitude=std::min(c.get("landform.fold_topo_m"),c.get("landform.fold_amp_m"))*kernel*ratio;
                 sc[k].lf.push_back(fold_regional_cover(sc[k].h,sc[k].top,sc[k].skel,ss.shapes[k],
                     axis,regional.uniform(0,2*PI),amplitude,c.get("landform.fold_wave_km")*ratio,true,
-                    c.get("watershed.fold_inherited_phase",0.)!=0));
+                    c.get("watershed.fold_inherited_phase",0.)!=0,
+                    island_displacements.empty() ? nullptr : &island_displacements[k]));
             }
         });
     }
@@ -565,6 +570,7 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
     g.skel_top = GridD(g.H, g.W, NaN);
     g.loose0 = surf_on ? GridD(g.H, g.W, NaN) : GridD();
     GridD phi_c(g.H, g.W, -1.0);
+    if (!island_displacements.empty()) *regional_displacement = GridD(g.H, g.W, 0.);
     for (int i = 0; i < g.H; ++i)
         for (int j = 0; j < g.W; ++j) {
             g.height(i, j) = height(i + r_lo, j + c_lo);
@@ -572,6 +578,11 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
             g.strat_top(i, j) = top_g(i + r_lo, j + c_lo);
             g.skel_top(i, j) = skel_g(i + r_lo, j + c_lo);
             if (surf_on) g.loose0(i, j) = loose_g(i + r_lo, j + c_lo);
+            const int island = g.island_id(i, j);
+            if (!island_displacements.empty() && island >= 0) {
+                const auto& source = g.masks_pos[island];
+                (*regional_displacement)(i, j) = island_displacements[island](i + r_lo - source.r0, j + c_lo - source.c0);
+            }
             const double p = phi_g(i + r_lo, j + c_lo);
             if (!std::isnan(p)) phi_c(i, j) = p;
         }

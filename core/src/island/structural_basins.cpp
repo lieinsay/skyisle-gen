@@ -5,7 +5,7 @@
 #include <Eigen/QR>
 namespace skyisle::island {
 LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const Shape& shape,
-    double strike,double phase,double amplitude,double wavelength,bool match_relief,bool inherited_phase) {
+    double strike,double phase,double amplitude,double wavelength,bool match_relief,bool inherited_phase,GridD* displacement) {
     if(!(wavelength>0 && amplitude>=0) || !std::isfinite(wavelength+amplitude+strike+phase)
         || shape.mask.size()!=ground.size() || top.size()!=ground.size() || skeleton.size()!=ground.size())
         throw std::invalid_argument("regional fold: invalid cover or wave");
@@ -55,11 +55,13 @@ LandformRec fold_regional_cover(GridD& ground,GridD& top,GridD& skeleton,const S
     const double average=count>0 ? ground_sum/count : 0.;
     const double scale=match_relief && fold_high>fold_low ? (high-low)/(fold_high-fold_low) : 1.;
     double residual=0;
+    if (displacement) *displacement = GridD(ground.H, ground.W, 0.);
     for(size_t k=0;k<ground.size();++k) if(shape.mask.v[k]) {
         // Keep both the original island relief and its mean elevation when
         // comparing source terrains; translate each solid column without thinning it.
         const double change=(scale-1.)*(ground.v[k]-average)+scale*(lift[k]-mean);
         ground.v[k]+=change;top.v[k]+=change;skeleton.v[k]+=change;residual+=change;
+        if (displacement) displacement->v[k] = change;
     }
     LandformRec rec;rec.kind="regional_fold_prior";rec.r=shape.mask.H*.5;rec.c=shape.mask.W*.5;
     rec.attr.set("axis_rad",strike);rec.attr.set("phase_rad",phase);rec.attr.set("initial_amplitude_m",amplitude);

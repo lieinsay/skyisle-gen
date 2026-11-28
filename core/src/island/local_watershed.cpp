@@ -20,7 +20,8 @@ namespace {
 int64_t grid_key(int r,int c) {return int64_t((uint64_t(uint32_t(r))<<32)|uint32_t(c));}
 double cross(double ax,double az,double bx,double bz){return ax*bz-az*bx;}
 }
-LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement,const std::vector<uint8_t>&quad_levels,const GridD* common_column_shift) {
+LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement,const std::vector<uint8_t>&quad_levels,
+        const GridD* common_column_shift,std::vector<double>* sampled_column_shift) {
     if(refinement<1 || refinement>64 || g.H!=pilot.H || g.W!=pilot.W || g.strat_top.size()!=g.height.size()
        || g.skel_top.size()!=g.height.size() || g.runoff.size()!=g.height.size())
         throw std::invalid_argument("local mesh: incomplete initial source or invalid refinement");
@@ -33,6 +34,7 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
             if(g.island_id.v[k]==island && !std::isfinite(common_column_shift->v[k]))
                 throw std::invalid_argument("local mesh: nonfinite shift on island");
     }
+    if (sampled_column_shift) sampled_column_shift->clear();
     m.strat=g.islands[island].strat;
     const int H=g.H,W=g.W,unit=2*refinement;
     std::vector<uint8_t> valid(size_t(H-1)*(W-1)),fine(valid.size());
@@ -64,15 +66,17 @@ LocalMesh local_mesh(const Group& g,const Group& pilot,int island,int refinement
         auto sample=[&](const GridD&field,double fallback) {return field.size() ? sample_source_grid(field,g.island_id,r,c,island,true,false):fallback;};
         const double ground=sample(g.height,0);n.soil=sample(g.loose0,0);n.rock=ground-n.soil;
         n.top=sample(g.strat_top,0);n.floor=sample(g.skel_top,-1e6);
+        double dz = 0;
         if(common_column_shift) {
             // Raster fields can choose different triangulation diagonals. Interpolate
             // the structural displacement once so it cannot create or thin rock.
-            const double dz=sample(*common_column_shift,0);
+            dz=sample(*common_column_shift,0);
             n.rock+=dz;n.top+=dz;n.floor+=dz;
         }
         if(!std::isfinite(n.rock+n.soil+n.top+n.floor) || n.soil<0 || n.rock<n.floor-1e-6)
             throw std::invalid_argument("local mesh: invalid initial rock/soil/layer geometry");
         n.runoff_mm=sample(g.runoff,0);n.rain_mm=sample(g.rain,0);n.pet_mm=sample(g.pet,0);n.bfi=sample(g.bfi,0);
+        if (sampled_column_shift) sampled_column_shift->push_back(dz);
         const int id=int(m.nodes.size());m.nodes.push_back(n);nodes.emplace(key,id);return id;
     };
     auto triangle=[&](int a,int b,int c,int cell) {
