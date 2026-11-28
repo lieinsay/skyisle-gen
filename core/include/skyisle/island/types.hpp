@@ -383,6 +383,7 @@ struct Group {
     GridD filled, route_h;
     GridD acc_km2;
     Grid<uint8_t> river, stream, lake, floodplain, landcover, arable;   // arable：行星层额度内的上等地（P5 起不是已垦，资源层避开它）
+    Grid<uint8_t> landcover_before_water; // 整群源面接管水域时，旧水类下实际计算的陆表分类。
     // P5（farmland.cpp）：宜垦（0 / 1 / 2 要修梯田）、上等地画进地表之前原本的地表、适宜度（聚落层排先后）
     Grid<uint8_t> cultivable, cover_natural;
     std::vector<double> suit;

@@ -894,9 +894,12 @@ void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads) {
     }
     // P5：上面按行星层额度取的是「上等地」（资源层照旧避开它）；宜垦另记，已垦在聚落层定（farmland.cpp）
     cultivable_land(g, c, suit, T, soil, wet, near_water);
+    const bool keep_dry_cover = c.get("watershed.group_refinement", 0) > 0;
+    g.landcover_before_water = keep_dry_cover ? Grid<uint8_t>(H, W, LC_VOID) : Grid<uint8_t>{};
     for (size_t k = 0; k < N; ++k) {
         if (g.arable.v[k] == 1) g.landcover.v[k] = LC_ARABLE;
         if (g.arable.v[k] == 2) g.landcover.v[k] = LC_TERRACE;
+        if (keep_dry_cover) g.landcover_before_water.v[k] = g.landcover.v[k];
         if (g.river_water.v[k]) g.landcover.v[k] = LC_RIVER;
         if (g.lake.v[k]) g.landcover.v[k] = LC_LAKE;
     }
