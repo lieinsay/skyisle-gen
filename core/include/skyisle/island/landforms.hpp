@@ -19,7 +19,8 @@ struct LandformEnv {
 LandformEnv landform_env(const NodeInputs& inp, const PlanetView& pv, const Config& c);
 
 // 一座岛：就地改 s.mask / s.phi（崩掉的那片）与 sc.h / top / skel，地貌记进 sc.lf（局部栅格行列）
-void landform_pass(Rng& rng, const LandformEnv& e, const Config& c, double area_km2, double res_km, Shape& s, Sculpt& sc);
+CoastCollapse landform_pass(Rng& rng, const LandformEnv& e, const Config& c, double area_km2, double res_km,
+                            Shape& s, Sculpt& sc, const CoastCollapse* native_coast = nullptr);
 
 // 水系之后按最终高程出 lith（hydro 调）
 void compute_lith(Group& g);

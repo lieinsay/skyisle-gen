@@ -9,6 +9,7 @@
 #include "skyisle/grid.hpp"
 #include "skyisle/island/coast.hpp"
 #include "skyisle/island/lakes.hpp"
+#include "skyisle/island/landforms.hpp"
 #include "skyisle/island/channel_evolution.hpp"
 #include "skyisle/island/lake_storage.hpp"
 #include "skyisle/island/structural_basins.hpp"
@@ -1102,6 +1103,37 @@ int main() try {
         const auto uniform=island::channel_shape_flow(sections,.035,initial,10000,1e-7,sections.back().bed[0]+1);
         CHECK(uniform.status=="steady" && std::fabs(uniform.residual_m3)<1e-6);
         for(double depth:uniform.depth) CHECK(std::fabs(depth-1)<.01);
+    }
+    {
+        // 两份岩面把最大岸坡高差放在对岸。同一原生岛只采用第一次调查圈定的缺口。
+        Config cfg;
+        cfg.num = {{"landform.enabled",1}, {"landform.cirque_min_above_m",0},
+                   {"landform.collapse_min_km2",1}, {"landform.collapse_max_loss",.25},
+                   {"landform.collapse_radius_min_km",1}, {"landform.collapse_radius_max_km",1.5},
+                   {"landform.collapse_p",1}};
+        cfg.vec["landform.collapse_relief_m"] = {1,2};
+        island::Shape base_shape;
+        base_shape.mask=Mask(11,11,0);
+        base_shape.phi=GridD(11,11,-1.);
+        for(int r=2;r<=8;++r) for(int c=2;c<=8;++c) {
+            base_shape.mask(r,c)=1;
+            base_shape.phi(r,c)=1.;
+        }
+        auto measure=[&](int peak_col, const island::CoastCollapse* coast) {
+            auto shape=base_shape;
+            island::Sculpt rock;
+            rock.h=GridD(11,11,10.);
+            rock.h(5,peak_col)=90.;
+            auto rng=entity_rng(42,21,"coastal-cliff");
+            const auto site=island::landform_pass(rng,{},cfg,49.,1.,shape,rock,coast);
+            return std::make_pair(site,std::move(shape));
+        };
+        const auto left=measure(3,nullptr), right=measure(7,nullptr);
+        CHECK(left.first.row>=0 && right.first.row>=0 && left.second.mask.v!=right.second.mask.v);
+        const auto inherited=measure(7,&left.first);
+        CHECK(inherited.second.mask.v==left.second.mask.v && inherited.second.phi.v==left.second.phi.v);
+        const island::CoastCollapse intact;
+        CHECK(measure(7,&intact).second.mask.v==base_shape.mask.v);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

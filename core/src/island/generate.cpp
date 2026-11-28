@@ -35,7 +35,11 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
     reference.num["hydro.reach_geometry_v1"] = 0;
     const bool growing_fold = options.watershed_formation_spinup && config.get("watershed.fold_growth_years", 0) > 0;
     Group initial = build_terrain(inp, pv, reference, options.res_m, options.threads, false, nullptr,
-        growing_fold ? &regional_shift : nullptr);
+        growing_fold ? &regional_shift : nullptr, &output.group);
+    if (initial.x0 != output.group.x0 || initial.y0 != output.group.y0 || initial.W != output.group.W ||
+            initial.H != output.group.H || initial.island_id.v != output.group.island_id.v) {
+        throw std::logic_error("watershed initial terrain must use the group's native shoreline");
+    }
     finalize_islands(initial);
     const auto* column_shift = regional_shift.size() ? &regional_shift : nullptr;
 

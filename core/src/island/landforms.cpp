@@ -227,13 +227,12 @@ void glaciers(const LandformEnv& e, const Config& c, double res_km, double pole_
 // 岛的边缘像伸出去的悬臂，太厚太重就崩（第二节第 9 条）：岸边格离它 collapse_radius 内的最高点高出它越多越容易崩，
 // 概率 = collapse_p × clip((高差 − collapse_relief_m[0]) / (… [1] − … [0]))，一岛至多一处；崩掉以岸边格为心、半径 r 的半圆（r 让丢掉的面积 ≤ collapse_max_loss），
 // 留下围椅形的断壁直落云海（新岸缘就是断壁）
-void collapse(Rng& rng, const Config& c, double area_km2, double res_km, Shape& s, Sculpt& sc) {
+CoastCollapse survey_collapse(Rng& rng, const Config& c, double area_km2, double res_km, const Shape& s, const Sculpt& sc) {
     const double u = rng.uniform(0.0, 1.0);
-    if (area_km2 < c.get("landform.collapse_min_km2")) return;
+    if (area_km2 < c.get("landform.collapse_min_km2")) return {};
     const double rc_km = std::min(c.get("landform.collapse_radius_max_km"), std::sqrt(c.get("landform.collapse_max_loss") * 2.0 * area_km2 / PI));
-    if (rc_km < c.get("landform.collapse_radius_min_km")) return;
+    if (rc_km < c.get("landform.collapse_radius_min_km")) return {};
     const int n = s.mask.H;
-    const size_t N = s.mask.size();
     const double rc = rc_km / res_km;
     GridD hi, lo;
     window_extrema(sc.h, static_cast<int>(std::ceil(rc)), s.mask, hi, lo);
@@ -250,10 +249,17 @@ void collapse(Rng& rng, const Config& c, double area_km2, double res_km, Shape& 
                 bj = j;
             }
         }
-    if (bi < 0) return;
+    if (bi < 0) return {};
     const std::vector<double> rl = c.list("landform.collapse_relief_m", {600.0, 1500.0});
     const double p = c.get("landform.collapse_p") * clip((best - rl[0]) / (rl[1] - rl[0]), 0.0, 1.0);
-    if (!(u < p)) return;
+    if (!(u < p)) return {};
+    return {bi, bj, rc_km, best, p};
+}
+
+void apply_collapse(const CoastCollapse& coast, double area_km2, double res_km, Shape& s, Sculpt& sc) {
+    const int n = s.mask.H, bi = coast.row, bj = coast.col;
+    const size_t N = s.mask.size();
+    const double rc_km = coast.radius_km, rc = rc_km / res_km;
     const double Reff = std::sqrt(area_km2 / PI);
     const double gs = 2.0 / Reff * res_km;   // 岸线场每格的斜率量级（穹 1 − u²，岸边 ≈ 2 / R 每 km）
     int64_t lost = 0;
@@ -303,8 +309,8 @@ void collapse(Rng& rng, const Config& c, double area_km2, double res_km, Shape& 
     R.attr.set("radius_km", pyround(rc_km, 2));
     R.attr.set("headwall_m", pyround(hw - sc.rim, 0));
     R.attr.set("lost_km2", pyround(static_cast<double>(lost) * res_km * res_km, 2));
-    R.attr.set("edge_relief_m", pyround(best, 0));
-    R.attr.set("p", pyround(p, 3));
+    R.attr.set("edge_relief_m", pyround(coast.relief_m, 0));
+    R.attr.set("p", pyround(coast.probability, 3));
     sc.lf.push_back(std::move(R));
 }
 
@@ -326,12 +332,15 @@ LandformEnv landform_env(const NodeInputs& inp, const PlanetView& pv, const Conf
     return e;
 }
 
-void landform_pass(Rng& rng, const LandformEnv& e, const Config& c, double area_km2, double res_km, Shape& s, Sculpt& sc) {
-    if (c.get("landform.enabled", 0.0) == 0.0) return;
+CoastCollapse landform_pass(Rng& rng, const LandformEnv& e, const Config& c, double area_km2, double res_km,
+                            Shape& s, Sculpt& sc, const CoastCollapse* native_coast) {
+    if (c.get("landform.enabled", 0.0) == 0.0) return {};
     const bool strat = sc.strat.on;
     if (strat) karst(e, c, res_km, s, sc);
     glaciers(e, c, res_km, e.pole_y, s, sc);
-    collapse(rng, c, area_km2, res_km, s, sc);
+    const auto coast = native_coast ? *native_coast : survey_collapse(rng, c, area_km2, res_km, s, sc);
+    if (coast.row >= 0) apply_collapse(coast, area_km2, res_km, s, sc);
+    return coast;
 }
 
 void compute_lith(Group& g) {

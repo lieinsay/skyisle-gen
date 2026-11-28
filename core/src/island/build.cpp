@@ -230,7 +230,7 @@ void fit_territory(const NodeInputs& inp, const PlanetView& pv, const Config& c,
 }  // namespace
 
 Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c, double res_m, int threads,
-        bool layout_only, LayoutCertification* certification, GridD* regional_displacement) {
+        bool layout_only, LayoutCertification* certification, GridD* regional_displacement, const Group* native_coast) {
     const double t_start = now_s();
     Group g;
     if (regional_displacement) *regional_displacement = {};
@@ -422,10 +422,16 @@ Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c
     }
     // B3 贴图之前的地貌（按最终高程：峰林、冰斗、临空断山）：每座岛一条随机流 island:<节点>:landform:<岛号>
     {
+        if (native_coast && (native_coast->inp.node != inp.node || native_coast->res_km != res_km ||
+                native_coast->layout_fingerprint != g.layout_fingerprint || native_coast->coast_collapses.size() != size_t(n))) {
+            throw std::invalid_argument("native coast requires the same island layout and grid spacing");
+        }
+        g.coast_collapses.resize(n);
         const LandformEnv le = landform_env(inp, pv, c);
         parallel_for(n, threads, [&](int k) {
             Rng rl = part_rng(inp, "landform:" + std::to_string(k));
-            landform_pass(rl, le, c, sizes[k], res_km, ss.shapes[k], sc[k]);
+            const auto* coast = native_coast ? &native_coast->coast_collapses[k] : nullptr;
+            g.coast_collapses[k] = landform_pass(rl, le, c, sizes[k], res_km, ss.shapes[k], sc[k], coast);
             if(regional_fold) {
                 // Compose the inherited structural displacement before the physical
                 // erosion window, after the legacy shape-only carving operation.

@@ -12,7 +12,8 @@ struct LayoutCertification {
     bool audit_only=false,requires_repair=false;
 };
 Group build_terrain(const NodeInputs& inp, const PlanetView& pv, const Config& c, double res_m = 0.0, int threads = 1,
-                    bool layout_only=false,LayoutCertification* certification=nullptr,GridD* regional_displacement=nullptr);
+                    bool layout_only=false,LayoutCertification* certification=nullptr,GridD* regional_displacement=nullptr,
+                    const Group* native_coast=nullptr);
 void build_hydro(Group& g, const PlanetView& pv, const Config& c, int threads = 1);
 
 // 并行地对 [0, n) 做 fn(k)（threads ≤ 1 时顺序做）

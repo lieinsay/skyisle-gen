@@ -226,6 +226,12 @@ struct LandformRec {
     Json attr = Json::obj();
 };
 
+// 原生岸线调查中的崩塌。中心是该岛摆放前的局部格心，负行号表示岸线完整。
+struct CoastCollapse {
+    int row = -1, col = -1;
+    double radius_km = 0, relief_m = 0, probability = 0;
+};
+
 // 主岛集水盆地（hydro._basins 的原始数）：河口 = 汇流 ≥ thr 的出口格，按扁平下标升序；排序、取前几个、四舍五入在前端
 struct Basins {
     bool present = false;
@@ -362,6 +368,7 @@ struct Group {
     GridD karst_out;          // 岩溶：从这一格下面的崖壁出泉离岛的年径流（mm·km²，同 runoff_acc；落水格的 runoff_acc 是 0）
     // B3 地貌：记录；崖层 rockwall_m（该格所在岩壁的落差，0 = 不是岩壁）与朝向 rockwall_dir（0–15，×22.5°、0 = 朝北、顺时针；255 = 无）
     std::vector<LandformRec> landforms;
+    std::vector<CoastCollapse> coast_collapses;
     GridD rockwall_m;
     Grid<uint8_t> rockwall_dir;
     // B4 亚格岸距（m，陆地为正、虚空为负，岸线 = 岛形连续场的零等值线）
