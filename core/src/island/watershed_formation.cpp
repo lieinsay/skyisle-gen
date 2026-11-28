@@ -33,8 +33,8 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
     return bed;
 }
 
-WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_config,
-        const LocalWaterForcing& weather, const WatershedReplayOptions& options, LocalMesh* finer_terrain) {
+WatershedReplay prepare_watershed_replay(const LocalMesh& bed, const Config& forming_config,
+        const WatershedReplayOptions& options, LocalMesh* finer_terrain) {
     auto passages = local_map_passages(bed, forming_config, options.specific_yield, options.ground_speed_m_s);
     if (finer_terrain) {
         const auto projection = local_project_terrain(bed, *finer_terrain);
@@ -43,6 +43,12 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
     WatershedReplay result;
     result.terrain = local_hydraulic_mesh(finer_terrain ? *finer_terrain : bed, passages.portal_nodes);
     result.passages = std::move(passages.pipes);
+    return result;
+}
+
+WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_config,
+        const LocalWaterForcing& weather, const WatershedReplayOptions& options, LocalMesh* finer_terrain) {
+    auto result = prepare_watershed_replay(bed, forming_config, options, finer_terrain);
     seek_watershed(result, forming_config, weather, options);
     return result;
 }

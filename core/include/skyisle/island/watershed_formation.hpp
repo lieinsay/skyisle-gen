@@ -38,6 +38,8 @@ std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::
         const WatershedBed& bed, int rows, int cols, int refinement);
 
 // 从该生成请求的第一天起连续回放至指定实时时刻，地下水路从实际床面读取。
+WatershedReplay prepare_watershed_replay(const LocalMesh& bed, const Config& forming_config,
+        const WatershedReplayOptions& options, LocalMesh* finer_terrain = nullptr);
 WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_config,
         const LocalWaterForcing& weather, const WatershedReplayOptions& options, LocalMesh* finer_terrain = nullptr);
 
