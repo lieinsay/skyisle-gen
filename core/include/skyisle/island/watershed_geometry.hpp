@@ -10,6 +10,12 @@ struct WaterBedFace {
     double flow_x=0,flow_z=0;
     bool current_known=false;
 };
+// 同一洼地中经实际湿边相连的一片水，面积与水量只计至地形溢口。
+struct RetainedLake {
+    int id=-1, island=-1, cells=0;
+    double x=0,z=0,level=0,spill=0,bottom=0,area=0,volume=0;
+    double min_x=0,max_x=0,min_z=0,max_z=0;
+};
 // Split an exported section loft at every source PL face. The resulting bed
 // is exactly source background + PL section residual inside each face.
 std::vector<WaterBedFace> watershed_strip_faces(const GridD& background,const Grid<int16_t>& ids,
@@ -29,6 +35,7 @@ public:
     GridD background;Grid<int16_t> islands;
     double x0=0,z0=0,res=100;
     std::vector<WaterBedFace> faces;
+    std::vector<RetainedLake> retained_lakes;
     void index();
     // A positive scale selects soil and transported thicknesses (m); legacy
     // fields already contain exposed-rock and fluvial fractions.

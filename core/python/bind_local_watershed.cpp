@@ -8,6 +8,7 @@
 #include <memory>
 #include "bind_util.hpp"
 #include "skyisle/island/local_watershed.hpp"
+#include "skyisle/island/local_lakes.hpp"
 #include "skyisle/island/local_passages.hpp"
 #include "skyisle/island/local_bedload.hpp"
 #include "skyisle/island/reach_landform.hpp"
@@ -452,6 +453,28 @@ void bind_local_watershed(nb::module_& module) {
         .def("geometry",[](const LocalMesh&m,const std::vector<double>&stage){
             std::vector<WaterBedFace>faces;{nb::gil_scoped_release release;faces=local_faces(m,stage);}std::vector<double>v;
             for(const auto&f:faces){v.insert(v.end(),{double(f.island),double(f.kind)});for(const auto&p:f.v)v.insert(v.end(),{p.x,p.z,p.bed,p.stage});}return to_np(std::move(v),{faces.size(),14});
+        })
+        .def("retained_lakes",[](const LocalMesh &mesh,nb::handle heads,nb::handle volumes,nb::handle fluxes) {
+            LocalWaterResult water;
+            water.moment_stage=anyvec<double>(heads);
+            water.moment_volume=anyvec<double>(volumes);
+            const auto flow=anyvec<double>(fluxes);
+            std::vector<RetainedLake> lakes;
+            {
+                nb::gil_scoped_release release;
+                auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow);
+                lakes=measure_local_lakes(mesh,survey_local_basins(mesh),water,faces);
+            }
+            nb::list result;
+            for (const auto &l:lakes) {
+                nb::dict row;
+                row["id"]=l.id; row["x"]=l.x; row["z"]=l.z; row["cells"]=l.cells;
+                row["level_m"]=l.level; row["spill_m"]=l.spill; row["bottom_m"]=l.bottom;
+                row["area_m2"]=l.area; row["volume_m3"]=l.volume;
+                row["bounds"]=std::array<double,4>{l.min_x,l.max_x,l.min_z,l.max_z};
+                result.append(row);
+            }
+            return result;
         })
         .def("flow_surface_geometry",[](const LocalMesh&m,nb::handle heads,nb::handle volumes,nb::handle fluxes){
             const auto h=anyvec<double>(heads),v=anyvec<double>(volumes),q=anyvec<double>(fluxes);
