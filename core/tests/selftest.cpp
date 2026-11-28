@@ -13,6 +13,7 @@
 #include "skyisle/island/lake_storage.hpp"
 #include "skyisle/island/structural_basins.hpp"
 #include "skyisle/island/watershed_season.hpp"
+#include "skyisle/island/watershed_formation.hpp"
 #include "skyisle/island/channel_shape.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
@@ -989,6 +990,31 @@ int main() try {
         const auto original=marked;
         island::fold_regional_cover(marked,marker,base,shape,0,2.,50,3.,true,true);
         for(size_t k=0;k<marked.size();++k)CHECK(std::fabs(marked.v[k]-original.v[k])<1e-8);
+    }
+    {
+        island::Group source;
+        source.H = source.W = 9;
+        source.res_km = .1;
+        source.islands.resize(1);
+        source.island_id = Grid<int16_t>(9,9,0);
+        source.height = GridD(9,9,110.);
+        source.strat_top = GridD(9,9,200.);
+        source.skel_top = GridD(9,9,0.);
+        source.runoff = GridD(9,9,0.);
+        for (int row = 2; row <= 6; ++row) {
+            for (int col = 2; col <= 6; ++col) source.height(row,col) = 100.;
+        }
+        const auto early = island::local_mesh(source, source, 0, 1);
+        island::WatershedBed bed;
+        bed.terrain = early;
+        for (auto& node : bed.terrain.nodes) node.rock = 100. + node.x * .02;
+        bed.forming_config.num = {{"surface.lake_tol_m", .1}, {"hydro.river_min_q_m3s", .01},
+                                  {"local.seconds_per_year", 336. * 86400.}};
+        const auto flat = island::watershed_detail_levels(bed.terrain, bed, 9, 9, 8);
+        const auto inherited = island::watershed_detail_levels(early, bed, 9, 9, 8);
+        CHECK(std::all_of(flat.begin(), flat.end(), [](int level) { return level == 1; }));
+        CHECK(inherited[4 * 8 + 4] == 8);
+        CHECK(inherited.front() < inherited[4 * 8 + 4]);
     }
     {
         island::Group g;g.H=1;g.W=4;g.res_km=.01;g.year_s=336*86400;

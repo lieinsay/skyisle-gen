@@ -32,8 +32,9 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
         const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed,
         std::vector<double>* registered_rock = nullptr);
 
-// 按已演化的河道和溢流洼地选择同源细网。格距过渡至多相差一档。
-std::vector<uint8_t> watershed_detail_levels(const WatershedBed& bed, int rows, int cols, int refinement);
+// 按已演化的河道及演化前后的溢流洼地选择同源细网。格距过渡至多相差一档。
+std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const WatershedBed& bed,
+        int rows, int cols, int refinement);
 
 // 从该生成请求的第一天起连续回放至指定实时时刻，地下水路从实际床面读取。
 WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_config,
