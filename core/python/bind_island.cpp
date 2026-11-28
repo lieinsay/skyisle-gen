@@ -1214,6 +1214,7 @@ void bind_island(nb::module_& m) {
                     nb::dict survey;
                     survey["subgrid"] = to_np(std::move(observed.subgrid), {points});
                     survey["native_band"] = to_np(std::move(observed.native_band), {points});
+                    survey["native_support"] = to_np(std::move(observed.native_support), {points});
                     surveys.append(survey);
                 }
                 observations.append(surveys);

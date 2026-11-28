@@ -17,8 +17,13 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
     }
     WatershedBed bed;
     bed.subgrid_rock = common_early_rock(early, observations[0].subgrid, observations[1].subgrid);
+    std::vector<uint8_t> support(early.nodes.size());
+    for(const auto& survey:observations) if(survey.native_support.size()!=support.size())
+        throw std::invalid_argument("watershed formation needs registered coverage for both rock surveys");
+    for(size_t i=0;i<support.size();++i)
+        support[i]=observations[0].native_support[i] && observations[1].native_support[i];
     bed.exposed_rock = condition_exposed_source_rock(early, observations[0].native_band,
-        observations[1].native_band, config.get("surface.h_star_m"));
+        observations[1].native_band, config.get("surface.h_star_m"), support);
     if (registered_rock) {
         for (size_t i = 0; i < early.nodes.size(); ++i) (*registered_rock)[i] = early.nodes[i].rock - (*registered_rock)[i];
     }

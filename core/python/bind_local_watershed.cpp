@@ -203,11 +203,12 @@ void bind_local_watershed(nb::module_& module) {
             nb::dict out;out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;out["maximum_cut_m"]=r.maximum_cut_m;
             out["maximum_rise_m"]=r.maximum_rise_m;out["area_weighted_rms_m"]=r.area_weighted_rms_m;out["changed_nodes"]=r.changed_nodes;return out;
         })
-        .def("condition_exposed_source_rock",[](LocalMesh& m,nb::handle first,nb::handle second,double scale){
+        .def("condition_exposed_source_rock",[](LocalMesh& m,nb::handle first,nb::handle second,double scale,nb::object coverage){
             const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
-            {nb::gil_scoped_release release;r=condition_exposed_source_rock(m,a,b,scale);}
+            const auto support=coverage.is_none() ? std::vector<uint8_t>{} : anyvec<uint8_t>(coverage);
+            {nb::gil_scoped_release release;r=condition_exposed_source_rock(m,a,b,scale,support);}
             return exposed_rock_ledger(r);
-        },nb::arg("first_rock_m"),nb::arg("second_rock_m"),nb::arg("cover_scale_m"))
+        },nb::arg("first_rock_m"),nb::arg("second_rock_m"),nb::arg("cover_scale_m"),nb::arg("support")=nb::none())
         .def("condition_exposed_basin_rock",[](LocalMesh& m,nb::handle first,nb::handle second,const LocalMesh& pilot,double scale){
             const auto a=anyvec<double>(first),b=anyvec<double>(second);RockDetailLedger r;
             {nb::gil_scoped_release release;r=condition_exposed_basin_rock(m,a,b,pilot,scale);}

@@ -78,15 +78,17 @@ EarlyRockObservation observe_early_rock(const LocalMesh& mesh, const Group& orig
     condition_early_rock(sample, rock, top, land, fx, fz, spacing, cx, cz, true);
     for (const auto& node : sample.nodes) observed.subgrid.push_back(node.rock);
     for (size_t k = 0; k < mesh.nodes.size(); ++k) sample.nodes[k].rock = mesh.nodes[k].rock;
-    condition_early_rock(sample, rock, top, land, fx, fz, spacing, cx, cz, true, true);
+    condition_early_rock(sample, rock, top, land, fx, fz, spacing, cx, cz, true, true,
+        &observed.native_support);
     for (const auto& node : sample.nodes) observed.native_band.push_back(node.rock);
     return observed;
 }
 
 RockDetailLedger condition_early_rock(LocalMesh&m,const GridD& h,const GridD& t,const Grid<int16_t>& land,
-    double fx,double fz,double step,double cx,double cz,bool erosion,bool include_native_band) {
+    double fx,double fz,double step,double cx,double cz,bool erosion,bool include_native_band,std::vector<uint8_t>* observed) {
     if(m.hydraulic || !(step>0 && step<m.source_res) || h.H!=t.H || h.W!=t.W || h.H!=land.H || h.W!=land.W ||
        !std::isfinite(step+fx+fz+cx+cz))throw std::invalid_argument("rock detail: inconsistent source grids");
+    if(observed) observed->assign(m.nodes.size(),0);
     auto sample=[&](double x,double z){
         const double row=(z-fz)/step,col=(x-fx)/step;const int i=int(std::floor(row)),j=int(std::floor(col));
         for(int di=0;di<2;++di)for(int dj=0;dj<2;++dj)
@@ -130,6 +132,7 @@ RockDetailLedger condition_early_rock(LocalMesh&m,const GridD& h,const GridD& t,
             const auto observation=sample(n.x,n.z);double regional_offset=0.;
             for(int c=0;c<4;++c)if(weights[c]>0)regional_offset+=weights[c]*coarse_trend(i+c/2,j+c%2);
             if(!std::isfinite(regional_offset+observation[0]+observation[1])){++out.missing_overlap_nodes;continue;}
+            if(observed) (*observed)[k]=1;
             dz[k]=std::max(n.floor-n.rock,contrast(observation)-(erosion?n.rock-n.top:n.rock)-regional_offset);
             area+=n.area;
         }
@@ -152,6 +155,7 @@ RockDetailLedger condition_early_rock(LocalMesh&m,const GridD& h,const GridD& t,
         const auto fine=sample(v.x,v.z);std::array<double,4> ch{},ct{};bool valid=std::isfinite(fine[0]+fine[1]);
         for(int n=0;n<4;++n){const auto c=corner(i+n/2,j+n%2);ch[n]=c[0];ct[n]=c[1];valid&=std::isfinite(c[0]+c[1]);}
         if(!valid){++out.missing_overlap_nodes;continue;}
+        if(observed) (*observed)[k]=1;
         double d=fine[0]-interpolate(ch,x,y);
         if(erosion)d-=fine[1]-interpolate(ct,x,y);
         dz[k]=std::max(d,v.floor-v.rock);
@@ -208,12 +212,13 @@ RockDetailLedger register_exposed_columns(LocalMesh& m,const std::vector<double>
 }
 
 RockDetailLedger condition_exposed_source_rock(LocalMesh& mesh,const std::vector<double>& first,
-                                               const std::vector<double>& second,double cover_scale) {
-    if(!(cover_scale>0 && std::isfinite(cover_scale)))
-        throw std::invalid_argument("exposed source rock: invalid cover scale");
+        const std::vector<double>& second,double cover_scale,const std::vector<uint8_t>& support) {
+    if(!(cover_scale>0 && std::isfinite(cover_scale)) || (!support.empty() && support.size()!=mesh.nodes.size()))
+        throw std::invalid_argument("exposed source rock: invalid cover scale or survey support");
     std::vector<double> exposure;
     exposure.reserve(mesh.nodes.size());
-    for(const auto& node:mesh.nodes) exposure.push_back(std::exp(-node.soil/cover_scale));
+    for(size_t k=0;k<mesh.nodes.size();++k)
+        exposure.push_back(support.empty() || support[k] ? std::exp(-mesh.nodes[k].soil/cover_scale) : 0.);
     return register_exposed_columns(mesh,first,second,exposure);
 }
 
