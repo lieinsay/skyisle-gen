@@ -25,7 +25,7 @@ double now_s() {
 }
 
 void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, const PlanetView& pv,
-        const Config& config, const GenerationOptions& options) {
+        const Config& config, const GenerationOptions& options, std::vector<LocalMesh>& water_targets) {
     Config reference = config;
     reference.num["surface.enabled"] = 1;
     reference.num["watershed.enabled"] = 1;
@@ -67,7 +67,11 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
         initial.pet = std::move(survey.pet);
         initial.bfi = std::move(survey.bfi);
         for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
-            if (supported[island]) output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
+            if (!supported[island]) continue;
+            output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement));
+            if (options.watershed_replay && options.watershed_replay->refinement != 0) {
+                water_targets.push_back(local_mesh(initial, survey, island, options.watershed_replay->refinement));
+            }
         }
     }
     if (!options.watershed_rock_islands || output.watershed_initial.empty()) return;
@@ -141,11 +145,27 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     if (options.watershed_rock_islands && options.watershed_refinement == 0) {
         throw std::invalid_argument("rock detail requires a watershed initial mesh");
     }
+    if (options.watershed_formation_spinup && (!options.watershed_rock_islands ||
+            *options.watershed_formation_spinup < 0 || *options.watershed_formation_spinup >= options.watershed_years)) {
+        throw std::invalid_argument("watershed formation requires independent rock surveys and weather beyond spinup");
+    }
+    if (options.watershed_replay && !options.watershed_formation_spinup) {
+        throw std::invalid_argument("watershed replay requires a formed bed");
+    }
+    if (options.watershed_replay && options.watershed_replay->refinement != 0) {
+        const int refinement = options.watershed_replay->refinement;
+        const int parent = options.watershed_refinement;
+        const int ratio = refinement / parent;
+        if (ratio < 2 || refinement > 64 || refinement % parent || (ratio & (ratio - 1))) {
+            throw std::invalid_argument("watershed replay needs nested refinement of the formed terrain");
+        }
+    }
     for (double res : options.lod_resolutions_m) {
         if (!std::isfinite(res) || res <= 0.0) throw std::invalid_argument("LOD resolution must be positive and finite");
     }
 
-    GeneratedGroup result{build_terrain(inp, pv, c, options.res_m, options.threads), {}, {}, std::nullopt, {}};
+    GeneratedGroup result;
+    result.group = build_terrain(inp, pv, c, options.res_m, options.threads);
     Group& g = result.group;
     finalize_islands(g);
     if (steps >= 2) {
@@ -157,9 +177,8 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
         build_resources(g, c);
         detect_landforms(g, c);
     }
-    if (options.watershed_refinement > 0) {
-        prepare_watershed_initial(result, inp, pv, c, options);
-    }
+    std::vector<LocalMesh> water_targets;
+    if (options.watershed_refinement > 0) prepare_watershed_initial(result, inp, pv, c, options, water_targets);
     if (steps >= 3) {
         const double t0 = now_s();
         g.clim = build_climate(g.inp, pv, c);
@@ -177,6 +196,28 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
     }
     if (options.watershed_years > 0) {
         result.watershed_weather = collect_watershed_weather(g, c, options.watershed_years);
+    }
+    if (options.watershed_formation_spinup) {
+        const auto& weather = *result.watershed_weather;
+        const size_t spinup_days = weather.reference_temp_c.size() * *options.watershed_formation_spinup;
+        if (spinup_days > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::invalid_argument("watershed formation spinup exceeds the supported day range");
+        }
+        result.watershed_beds.reserve(result.watershed_initial.size());
+        for (size_t i = 0; i < result.watershed_initial.size(); ++i) {
+            result.watershed_beds.push_back(form_watershed_bed(result.watershed_initial[i], result.watershed_rock[i],
+                c, weather, static_cast<int>(spinup_days), inp.seed));
+        }
+        if (options.watershed_replay) {
+            result.watershed_replays.reserve(result.watershed_beds.size());
+            for (size_t i = 0; i < result.watershed_beds.size(); ++i) {
+                const auto& bed = result.watershed_beds[i];
+                auto* target = water_targets.empty() ? nullptr : &water_targets[i];
+                result.watershed_replays.push_back(replay_watershed(bed.terrain, bed.forming_config, weather,
+                    *options.watershed_replay, target));
+                if (target) *target = LocalMesh{};
+            }
+        }
     }
     if (steps >= 5) build_settlements(g, pv, c);
     if (g.has_weather) build_rivernet(g, c);   // C3：河的数据（逐日径流指数读天气；有聚落时悬沙读已垦）

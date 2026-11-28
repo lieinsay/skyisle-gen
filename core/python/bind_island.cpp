@@ -1154,14 +1154,27 @@ void bind_island(nb::module_& m) {
     },"inp"_a,"planet"_a,"cfg"_a,"threads"_a=1);
     m.def("generate", [](nb::dict inp, nb::handle planet, nb::handle cfg, int year, int steps, double res_m, int threads,
                         const std::vector<double>& lod_resolutions, int watershed_refinement, int watershed_years,
-                        const std::optional<std::vector<int>>& watershed_rock_islands) {
+                        const std::optional<std::vector<int>>& watershed_rock_islands,
+                        std::optional<int> watershed_formation_spinup, const std::optional<nb::dict>& watershed_replay) {
         const NodeInputs ni = inp_from(inp);
         PlanetView pv_tmp;
         Config c_tmp;
         const PlanetView& pv = pv_of(planet, pv_tmp);
         const Config& c = cfg_of(cfg, c_tmp);
-        const GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement,
-                                        watershed_years, watershed_rock_islands};
+        GenerationOptions options{year, steps, res_m, threads, lod_resolutions, watershed_refinement,
+                                        watershed_years, watershed_rock_islands, watershed_formation_spinup};
+        if (watershed_replay) {
+            const auto& request = *watershed_replay;
+            WatershedReplayOptions replay;
+            replay.day = nb::cast<int>(request["day"]);
+            replay.seconds = num(request, "seconds");
+            replay.max_step_seconds = num(request, "max_step_seconds");
+            replay.specific_yield = num(request, "specific_yield");
+            replay.ground_speed_m_s = num(request, "ground_speed_m_s");
+            replay.seep_m_day = nb::cast<std::vector<double>>(request["seep_m_day"]);
+            if (request.contains("refinement")) replay.refinement = nb::cast<int>(request["refinement"]);
+            options.watershed_replay = std::move(replay);
+        }
         GeneratedGroup result;
         {
             nb::gil_scoped_release rel;
@@ -1217,6 +1230,51 @@ void bind_island(nb::module_& m) {
             weather["temp_c"] = nb::cast(forcing.temp_c);
             d["watershed_weather"] = std::move(weather);
         }
+        if (watershed_formation_spinup) {
+            const auto rock_ledger = [](const RockDetailLedger& measured) {
+                nb::dict row;
+                row["redistributed_m3"] = measured.redistributed_m3;
+                row["residual_m3"] = measured.residual_m3;
+                row["maximum_cut_m"] = measured.maximum_cut_m;
+                row["maximum_rise_m"] = measured.maximum_rise_m;
+                row["changed_nodes"] = measured.changed_nodes;
+                return row;
+            };
+            nb::list beds;
+            for (auto& bed : result.watershed_beds) {
+                nb::dict row;
+                row["terrain"] = nb::cast(std::move(bed.terrain));
+                row["subgrid_rock"] = rock_ledger(bed.subgrid_rock);
+                row["exposed_rock"] = rock_ledger(bed.exposed_rock);
+                row["years"] = bed.solid.years;
+                row["steps"] = bed.solid.steps;
+                row["residual_m3"] = bed.solid.residual;
+                row["forming_config"] = nb::cast(std::move(bed.forming_config));
+                beds.append(row);
+            }
+            d["watershed_beds"] = std::move(beds);
+        }
+        if (watershed_replay) {
+            nb::list replays;
+            for (auto& replay : result.watershed_replays) {
+                auto& water = replay.water;
+                nb::dict row;
+                row["terrain"] = nb::cast(std::move(replay.terrain));
+                row["day"] = water.moment_day;
+                row["seconds"] = water.moment_seconds;
+                row["pipe_count"] = water.finite_pipes.size();
+                row["input_m3"] = water.input;
+                row["outlet_m3"] = water.outlet;
+                row["final_m3"] = water.final;
+                row["residual_m3"] = water.residual;
+                row["moment_stage"] = arr(water.moment_stage);
+                row["moment_low"] = arr(water.moment_low);
+                row["moment_volume"] = arr(water.moment_volume);
+                row["moment_flow"] = arr(water.moment_flow);
+                replays.append(row);
+            }
+            d["watershed_replays"] = std::move(replays);
+        }
         if (!lod_resolutions.empty()) {
             nb::list entries;
             for (LodBlock& b : result.lods) {
@@ -1231,7 +1289,7 @@ void bind_island(nb::module_& m) {
         return d;
     }, "inp"_a, "planet"_a, "cfg"_a, "year"_a = 0, "steps"_a = 5, "res_m"_a = 0.0, "threads"_a = 1,
        "lod_resolutions"_a = std::vector<double>{}, "watershed_refinement"_a = 0, "watershed_years"_a = 0,
-       "watershed_rock_islands"_a = nb::none());
+       "watershed_rock_islands"_a = nb::none(), "watershed_formation_spinup"_a = nb::none(), "watershed_replay"_a = nb::none());
 
     // 粗版的块降采样（lod._block_reduce）：输入群栅格的 island_id / height / landcover / river / lake
     m.def("block_reduce", [](ArrS2 island_id, ArrD2 height, ArrU2 landcover, ArrU2 river, ArrB2 lake, int f) {

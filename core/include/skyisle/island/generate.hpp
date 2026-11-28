@@ -3,8 +3,8 @@
 
 #include <optional>
 
-#include "skyisle/island/local_rock_detail.hpp"
 #include "skyisle/island/types.hpp"
+#include "skyisle/island/watershed_formation.hpp"
 
 namespace skyisle::island {
 
@@ -29,6 +29,8 @@ struct GenerationOptions {
     int watershed_refinement = 0;  // 0 为普通生成。正数额外生成待演化的流域初态。
     int watershed_years = 0;  // 从 year 起为流域提供逐年的原生天气。0 为只生成初态。
     std::optional<std::vector<int>> watershed_rock_islands;  // 请求独立两档岩面。空数组覆盖所有可构网的岛。
+    std::optional<int> watershed_formation_spinup;  // 生成演化床面，丢弃供水统计开始前的整年数。
+    std::optional<WatershedReplayOptions> watershed_replay;
 };
 
 struct GeneratedGroup {
@@ -37,6 +39,8 @@ struct GeneratedGroup {
     std::vector<LocalMesh> watershed_initial;  // 各个有原生陆地四边形的岛按岛号排列
     std::optional<LocalWaterForcing> watershed_weather;
     std::vector<std::array<EarlyRockObservation,2>> watershed_rock;  // 与 watershed_initial 按下标对应
+    std::vector<WatershedBed> watershed_beds;
+    std::vector<WatershedReplay> watershed_replays;
 };
 
 [[nodiscard]] GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options);
