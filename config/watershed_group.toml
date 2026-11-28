@@ -1,7 +1,7 @@
 # 岛群精细地貌与水文。合入 [island] 后，所有具备陆地四边形的岛沿用同一份调查及天气。
 [island.watershed]
 group_refinement = 2
-detail_refinement = 4
+detail_refinement = 8    # 河道和有连续面积的天然湖盆，在百米母格内解析到 12.5 米。
 weather_years = 6
 spinup_years = 3
 regional_folds = true
@@ -15,6 +15,8 @@ window_yr = 200000
 dt_yr = 250
 
 [island.local]
+water_threads = 3         # 独立控制面的求值分到三个线程，库存和面通量按原顺序汇总。
+trace_direct_alluvium = 1  # 保存仍在原处的河积物厚度，供地表显示与沉积核对使用。
 loose_repose = 1
 submerged_bedload = 1
 survey_wetted_width = 1
