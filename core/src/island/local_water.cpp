@@ -1196,6 +1196,11 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         for(size_t i=0;i<pipes.size();++i)pipes[i].day_end_m3.push_back(volume[nc+i]);
         for(auto&store:covered)store.record.day_end_m3.push_back(store.stock);
     }
+    // A bounded replay ending at midnight does not enter the next day's loop.
+    if (result.moment_day < 0 && w.moment_day >= 0 && size_t(w.moment_day) < nd &&
+            w.moment_seconds == 0 && std::abs(w.moment_day * w.day_seconds - solve_stop) < 1e-6) {
+        capture_moment(w.moment_day);
+    }
     for(size_t i=0;i<pipes.size();++i)pipes[i].final_m3=volume[nc+i];
     result.finite_pipes=std::move(pipes);
     for(auto&store:covered){

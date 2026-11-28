@@ -741,6 +741,20 @@ def test_fractional_day_restart_preserves_cumulative_time_and_water():
         mesh.water(dict(w,start_seconds=900.,moment_seconds=1200.,duration_seconds=300.),cfg,[],max_step_seconds=300.)
 
 
+def test_bounded_replay_returns_midnight_without_applying_next_day_rain():
+    mesh = fixture(1)
+    cfg = water_config()
+    weather = dict(forcing(2), rain_mm=[10., 100.])
+    midnight = mesh.water(dict(weather, moment_day=1, moment_seconds=0., duration_seconds=86400.),
+                         cfg, [], max_step_seconds=10800.)
+    end_of_day = mesh.water(dict(weather, moment_day=0, moment_seconds=86400., duration_seconds=86400.),
+                           cfg, [], max_step_seconds=10800.)
+    assert midnight['moment_day'] == 1 and midnight['moment_seconds'] == 0.
+    assert midnight['simulated_seconds'] == 86400. and midnight['input'] == end_of_day['input']
+    for key in ('moment_stage', 'moment_low', 'moment_volume', 'moment_flow'):
+        np.testing.assert_array_equal(midnight[key], end_of_day[key])
+
+
 def test_overlapping_reach_samples_use_one_finite_native_inventory():
     rows=[];ids=[];weights=[];rock=[];soil=[];area=[]
     for k in range(8):
