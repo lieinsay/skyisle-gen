@@ -1257,6 +1257,7 @@ void bind_island(nb::module_& m) {
                 row["residual_m3"] = bed.solid.residual;
                 row["structural_fraction"] = bed.solid.structural_fraction;
                 row["structural_shift_integral_m3"] = bed.solid.structural_shift_integral_m3;
+                watershed_sediment_fields(row, bed.solid);
                 row["forming_config"] = nb::cast(std::move(bed.forming_config));
                 beds.append(row);
             }

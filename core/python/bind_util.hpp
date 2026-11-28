@@ -105,6 +105,7 @@ inline nb::ndarray<nb::numpy, bool> barr(const std::vector<uint8_t>& v) { return
 skyisle::Config cfg_from(const nb::dict& d);
 const skyisle::Config& cfg_of(nb::handle h, skyisle::Config& tmp);
 
-namespace skyisle::island { struct LocalWaterResult; }
+namespace skyisle::island { struct LocalWaterResult; struct LocalSolidLedger; }
 nb::dict watershed_water_dict(const skyisle::island::LocalWaterResult& water);
+void watershed_sediment_fields(nb::dict& fields, const skyisle::island::LocalSolidLedger& ledger);
 

@@ -116,6 +116,24 @@ nb::dict watershed_water_dict(const LocalWaterResult& water) {
     return row;
 }
 
+void watershed_sediment_fields(nb::dict& fields, const LocalSolidLedger& ledger) {
+    if (!ledger.final_sediment_receiver.empty()) {
+        fields["final_sediment_receiver"] = arr(ledger.final_sediment_receiver);
+        fields["final_bed_solid_in_m3yr"] = arr(ledger.final_bed_solid_in_m3yr);
+        fields["final_bed_solid_out_m3yr"] = arr(ledger.final_bed_solid_out_m3yr);
+    }
+    if (!ledger.final_sediment_secondary.empty()) {
+        fields["final_sediment_secondary"] = arr(ledger.final_sediment_secondary);
+        fields["final_sediment_secondary_fraction"] = arr(ledger.final_sediment_secondary_fraction);
+    }
+    if (!ledger.final_washload_source_m3yr.empty()) fields["final_washload_source_m3yr"] = arr(ledger.final_washload_source_m3yr);
+    if (!ledger.direct_alluvium_m.empty()) {
+        fields["direct_alluvium_m"] = arr(ledger.direct_alluvium_m);
+        fields["labeled_solid_added_m3"] = ledger.labeled_solid_added_m3;
+        fields["labeled_solid_removed_m3"] = ledger.labeled_solid_removed_m3;
+    }
+}
+
 void bind_local_watershed(nb::module_& module) {
     module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
@@ -423,15 +441,7 @@ void bind_local_watershed(nb::module_& module) {
                 for(const auto&e:l.slide_events)rows.insert(rows.end(),{e.year,e.toe_x,e.toe_z,e.deposit_x,e.deposit_z,e.distance_m,e.scar_m2,e.rock_m3,e.loose_solid_m3,e.deposit_m3,e.export_m3});
                 d["slide_events"]=to_np(std::move(rows),{l.slide_events.size(),11});
             }
-            if(!l.final_sediment_receiver.empty()){
-                d["final_sediment_receiver"]=arr(l.final_sediment_receiver);d["final_bed_solid_in_m3yr"]=arr(l.final_bed_solid_in_m3yr);
-                d["final_bed_solid_out_m3yr"]=arr(l.final_bed_solid_out_m3yr);
-            }
-            if(!l.final_sediment_secondary.empty()){d["final_sediment_secondary"]=arr(l.final_sediment_secondary);d["final_sediment_secondary_fraction"]=arr(l.final_sediment_secondary_fraction);}
-            if(!l.final_washload_source_m3yr.empty())d["final_washload_source_m3yr"]=arr(l.final_washload_source_m3yr);
-            if(!l.direct_alluvium_m.empty()){
-                d["direct_alluvium_m"]=arr(l.direct_alluvium_m);LEDGER_FIELD(labeled_solid_added_m3);LEDGER_FIELD(labeled_solid_removed_m3);
-            }
+            watershed_sediment_fields(d, l);
             if(!l.contact_solution_lowering_m.empty()){
                 d["contact_solution_lowering_m"]=arr(l.contact_solution_lowering_m);LEDGER_FIELD(contact_solution_dissolved_m3);
                 LEDGER_FIELD(contact_solution_captured_m3);LEDGER_FIELD(max_contact_solute_error_kg);
