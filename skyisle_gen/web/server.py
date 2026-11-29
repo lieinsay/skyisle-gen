@@ -15,6 +15,9 @@ GET  /island.html?run=&node=[&year=]   岛群调试台（2D 图层、四季、�
 GET  /api/island/stats?run=            全量季型统计（islands/season_stats.json，没有就算，8000 群约 5 s）
 GET  /api/island/data?run=&node=&year=   island.json + climate.json（含逐日天气）
 GET  /api/island/raster?run=&node=       terrain.npz 的栅格（base64 定型数组，过大时抽稀）
+GET  /water.html?run=&node=&island=&year=&day=&seconds=   所选岛的地表、地下水系三维透视
+GET  /api/island/water                  同岛同刻的水系场景，网格和逐单元读数由返回的 X-Water-View 标识
+GET  /api/island/water/asset?view=&part=terrain|surface   GET /api/island/water/cell?view=&cell=
 POST /api/island/regen {run, node, year, sets:[...]}   强制重生成（可带 island.* 参数覆盖）
 GET  /town.html?[run=&node=&site=] | ?[terrain=&style=]   营建调试台（聚落营建器，PLAN-TOWN 第五步；接口见 town_api.py）
 GET  /api/town/styles · /api/town/style?name= · /api/town/sites?run=&node=   POST /api/town/plan {…}
@@ -24,6 +27,7 @@ GET  /api/run/status          进度
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import threading
 import traceback
@@ -40,13 +44,15 @@ STATIC = Path(__file__).parent / "static"
 
 
 class App:
-    def __init__(self, out_root: Path):
+    def __init__(self, out_root: Path, water_sources=None, water_cache=None):
         self.out_root = Path(out_root)
         self.cache: dict[tuple, object] = {}
         self.lock = threading.Lock()
         self.island_lock = threading.Lock()   # 岛群生成器：一次只生成一个群，不挡住其它接口
         self.job = {"running": False, "log": [], "run_id": None, "error": None, "done_run": None}
         self.town = TownApi(self.out_root, self.ctx)
+        from .water_view import WaterViews
+        self.water = WaterViews(self.out_root, water_sources, water_cache)
 
     # ---- runs ----
     def runs(self) -> list[dict]:
@@ -119,6 +125,19 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(dumps(obj).encode("utf-8"), code=code)
 
+    def _water_file(self, path, content_type, token=None, compressed=False):
+        with path.open("rb") as stream:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(path.stat().st_size))
+            if token:
+                self.send_header("X-Water-View", token)
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Cache-Control", "private, max-age=31536000, immutable" if compressed else "no-store")
+            self.end_headers()
+            shutil.copyfileobj(stream, self.wfile, 256*1024)
+
     def do_GET(self):
         try:
             url = urllib.parse.urlparse(self.path)
@@ -128,6 +147,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._send((STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/island.html":
                 self._send((STATIC / "island.html").read_bytes(), "text/html; charset=utf-8")
+            elif p in ("/water.html", "/water.js", "/water.css"):
+                mime = {".html":"text/html", ".js":"application/javascript", ".css":"text/css"}
+                f = STATIC / p[1:]
+                self._send(f.read_bytes(), mime[f.suffix]+"; charset=utf-8")
+            elif p == "/api/island/water":
+                token, path = self.app.water.scene(q)
+                self._water_file(path, "application/json; charset=utf-8", token)
+            elif p == "/api/island/water/asset":
+                path = self.app.water.asset(q["view"], q["part"])
+                self._water_file(path, "application/octet-stream", compressed=True)
+            elif p == "/api/island/water/cell":
+                self._json(self.app.water.cell(q["view"], int(q["cell"])))
             elif p == "/town.html":
                 self._send((STATIC / "town.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/api/town/styles":
@@ -204,6 +235,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(f.read_bytes(), "image/png") if f.exists() else self._send(b"not found", "text/plain", 404)
             else:
                 self._send(b"not found", "text/plain", 404)
+        except ConnectionError:
+            return
+        except (FileNotFoundError, ValueError, KeyError) as e:
+            self._json({"error": str(e)}, 404 if isinstance(e, FileNotFoundError) else 400)
         except Exception as e:  # noqa: BLE001
             self._json({"error": str(e), "trace": traceback.format_exc()[-1200:]}, 500)
 
@@ -349,14 +384,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, 400)
 
 
-def serve(out_root: Path, port: int = 8642, open_browser: bool = True, host: str = "127.0.0.1"):
+def serve(out_root: Path, port: int = 8642, open_browser: bool = True, host: str = "127.0.0.1",
+          water_sources=None, water_cache=None):
     """host 可以是逗号分隔的多个地址（每个地址一个监听套接字）。
     不接受 0.0.0.0 / ::：远程机（ME Pro）上要显式列出内网与 WG 地址，不要把操作台暴露到所有网卡。"""
     hosts = [h.strip() for h in host.split(",") if h.strip()] or ["127.0.0.1"]
     for h in hosts:
         if h in ("0.0.0.0", "::", "*"):
             raise SystemExit(f"--host 不接受 {h}：请显式列出地址，例如 --host 192.168.0.116,10.8.0.12")
-    app = App(out_root)
+    app = App(out_root, water_sources, water_cache)
     servers = []
     for h in hosts:
         srv = ThreadingHTTPServer((h, port), partial(Handler, app=app))

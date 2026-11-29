@@ -53,6 +53,8 @@ textarea{width:100%;min-height:64px;background:#0f131a;color:var(--ink);border:1
 .sw{display:inline-block;width:10px;height:10px;border-radius:2px;vertical-align:middle;margin-right:3px}
 a{color:var(--acc2)}
 #islandList button{display:inline-block;margin:1px;padding:0 5px}
+#islandList button[aria-pressed=true]{background:#24504e;color:#dcfff5;border-color:#6bcfbd}
+#waterLink{white-space:nowrap;padding:4px 9px;border:1px solid #407578;border-radius:4px;text-decoration:none}
 </style>
 </head>
 <body>
@@ -61,6 +63,7 @@ a{color:var(--acc2)}
   <h1>空岛 · 岛群调试台</h1>
   <span class="small" id="hdr"></span>
   <span class="sp"></span>
+  <a id="waterLink" hidden>岛屿水系 3D 透视</a>
   <label class="small">run</label><input id="runIn" type="text" size="9">
   <label class="small">节点</label><input id="nodeIn" type="number" style="width:80px">
   <button id="btnGo">打开</button>
@@ -172,6 +175,27 @@ const $ = id => document.getElementById(id);
 const fmt = (x, n = 1) => (x === undefined || x === null || isNaN(x)) ? '—' : Number(x).toFixed(n);
 const q = new URLSearchParams(location.search);
 let run = q.get('run') || 'seed42', node = +(q.get('node') || 0), year = +(q.get('year') || 0);
+let selectedIsland = +(q.get('island') || 0), waterDay = q.has('day') ? Number(q.get('day')) : null;
+const waterSeconds = +(q.get('seconds') || 27000);
+function waterParams() {
+  return new URLSearchParams({run, node, island:selectedIsland, year, day:waterDay ?? 85, seconds:waterSeconds});
+}
+function updateWaterDay() {
+  waterDay = day;
+  $('waterLink').href = '/water.html?' + waterParams();
+}
+function selectWaterIsland(id) {
+  selectedIsland = id;
+  const params = waterParams();
+  const link = $('waterLink');
+  link.href = '/water.html?' + params;
+  link.textContent = '岛 ' + id + ' · 水系 3D 透视 ↗';
+  link.hidden = false;
+  $('islandList').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.i === id));
+  if (waterDay == null) params.delete('day');
+  if (!q.has('seconds')) params.delete('seconds');
+  history.replaceState(null, '', '?' + params);
+}
 let riverProbe = null;
 let D = null, R = null;            // 数据包 / 栅格
 let base = null;                   // 底图 ImageData 缓存（按图层）
@@ -195,6 +219,7 @@ function b64(s, T){ const bin = atob(s); const u8 = new Uint8Array(bin.length); 
 
 // ------------------------------------------------------------ 加载
 async function load(force = false, sets = null){
+  $('waterLink').hidden = true;
   $('loading').style.display = 'flex'; setStatus('加载…');
   try {
     let d;
@@ -229,7 +254,7 @@ async function load(force = false, sets = null){
         let i0 = 1e9, i1 = -1e9, j0 = 1e9, j1 = -1e9, ws = 0; for (const q of pts) { i0 = Math.min(i0, q[0]); i1 = Math.max(i1, q[0]); j0 = Math.min(j0, q[1]); j1 = Math.max(j1, q[1]); ws += q[2]; }
         return { island: L.island, basin: L.basin, lvl: Math.max(...L.pts.map(q => q[3])), amax: Math.max(...L.pts.map(q => (q[4] === undefined ? 1e9 : q[4]))), pts, bb: [i0, i1, j0, j1], wMean: ws / pts.length }; })
       .sort((a, b) => a.lvl - b.lvl) : null;
-    history.replaceState(null, '', `?run=${run}&node=${node}&year=${year}`);
+    if (!D.island.islands.some(i => i.id === selectedIsland)) selectedIsland = 0;
     base = null; dayLayer = null; dayTab = null; day = Math.min(day, 335);
     renderSide(); buildDayTables(); fitView(); draw(); renderClimate(); renderWeather();
     if (q.get('fly')) { const [fi, fj, fs] = q.get('fly').split(',').map(Number); q.delete('fly'); flyToCell(fi, fj, fs || 8); }   // &fly=行,列[,缩放]：打开就飞到某格（只第一次）
@@ -304,6 +329,7 @@ function renderSide(){
     <div style="margin-top:4px">最近板块边界：${RS.geology.boundary_type}（核 ${fmt(RS.geology.boundary_kernel, 2)}）${RS.geology.layered ? ' · 叠层' : ''} · 石料岩性按剥蚀深浅 ${RS.geology.layers ? RS.geology.layers.names.join(' / ') : (RS.geology.old_island_lithology || '')} · 露天矿倍率 ×${fmt(RS.geology.ore_multiplier, 2)}</div>` : '（旧产物没有资源层：重新生成）';
   $('islandList').innerHTML = J.islands.map(i => `<button class="mini" data-i="${i.id}" title="${i.area_km2} km² · 峰 ${i.peak_m} m · 台面 ${i.surface_m ?? '—'} m · 岸缘 ${i.rim_m} m · ${i.age_zh}${i.n_lakes ? ' · 湖 ' + i.n_lakes : ''}${i.has_perennial_river ? ' · 有河' : ''}">${i.id}</button>`).join('');
   $('islandList').querySelectorAll('button').forEach(b => b.onclick = () => zoomIsland(+b.dataset.i));
+  selectWaterIsland(selectedIsland);
   const f = `/api/island/preview?run=${run}&node=${node}`;
   $('files').innerHTML = `<div>${D.island.meta.run}/islands/${node}/：island.json · height.png · landcover.png · water.png · farmland.png · terrain.npz · climate.json · weather_y${year}.csv</div>
     <div>resources.json · resources.png · terrain_zone.png（terrain.npz 另有 w_ch_m / d_ch_m（河道 = 平岸宽深）/ floodplain / terrain_zone / resource（主导）/ res_field（赋存）/ patch_id / wt_m / wt_depth_m）</div>
@@ -532,6 +558,7 @@ function flyToCell(i, j, s){
   view = { s, tx: cv.clientWidth / 2 - x * s, ty: cv.clientHeight / 2 - y * s }; draw();
 }
 function zoomIsland(i){
+  selectWaterIsland(i);
   const isl = D.island.islands[i]; const [bx, by, m] = isl.bbox_cells; const cv = $('map');
   const cells = m / R.step; const s = Math.min(cv.clientWidth, cv.clientHeight) / cells * 0.9;
   const cx = (isl.center_km[0] - D.island.raster.origin_km[0]) * 1000 / R.res_m, cy = (D.island.raster.origin_km[1] - isl.center_km[1]) * 1000 / R.res_m;
@@ -668,6 +695,9 @@ function draw(){
   window.addEventListener('mouseup', e => {
     if (drag && e.target === cv && e.button === 0 && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) {
       const rect = cv.getBoundingClientRect(); pickRiver(e.clientX - rect.left, e.clientY - rect.top);
+      const col = Math.floor((e.clientX-rect.left-view.tx)/view.s), row = Math.floor((e.clientY-rect.top-view.ty)/view.s);
+      if (R && row >= 0 && col >= 0 && row < R.rows && col < R.cols && R.id[row*R.cols+col] >= 0)
+        selectWaterIsland(R.id[row*R.cols+col]);
     }
     drag = null;
   });
@@ -726,7 +756,7 @@ function draw(){
   $('btnReachTrial').onclick = () => reachTrial(true);
   $('btnReachLegacy').onclick = () => reachTrial(false);
   $('btnDefaults').onclick = () => { const b = $('cfgBox'); b.style.display = b.style.display === 'none' ? 'block' : 'none'; b.textContent = JSON.stringify(D.island_cfg, null, 1); };
-  const onDay = () => { renderDay(); if ($('baseSel').value === 'temp') base = null; if (liveOn() || $('baseSel').value === 'temp') draw(); };
+  const onDay = () => { updateWaterDay(); renderDay(); if ($('baseSel').value === 'temp') base = null; if (liveOn() || $('baseSel').value === 'temp') draw(); };
   $('daySl').addEventListener('input', () => { day = +$('daySl').value; onDay(); });
   $('btnPlay').onclick = () => { playing = !playing; $('btnPlay').textContent = playing ? '❚❚' : '▶'; if (playTimer) clearInterval(playTimer); if (playing) playTimer = setInterval(() => { day = (day + 1) % 336; $('daySl').value = day; onDay(); }, 1000 / +$('speed').value); };
   requestAnimationFrame(fxFrame);
@@ -1100,7 +1130,7 @@ function drawDayChart(){
   ctx.fillStyle = '#e6e9ef'; ctx.textAlign = 'left'; ctx.fillText(`${fmt(tmax, 0)}°`, 4, 12); ctx.fillText(`${fmt(tmin, 0)}°`, 4, H - 44);
   // 当前日游标
   ctx.fillStyle = '#f0b35a'; ctx.fillRect(x(day), 0, 2, H - 8);
-  cv.onclick = e => { day = Math.max(0, Math.min(n - 1, Math.floor((e.offsetX - 4) / (W - 8) * n))); $('daySl').value = day; renderDay(); if ($('baseSel').value === 'temp') base = null; if (liveOn() || $('baseSel').value === 'temp') draw(); };
+  cv.onclick = e => { day = Math.max(0, Math.min(n - 1, Math.floor((e.offsetX - 4) / (W - 8) * n))); $('daySl').value = day; updateWaterDay(); renderDay(); if ($('baseSel').value === 'temp') base = null; if (liveOn() || $('baseSel').value === 'temp') draw(); };
 }
 function renderDay(){
   renderRiverProbe();

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>岛屿水系 3D 透视 · 舟渚</title>
+<link rel="stylesheet" href="/water.css"><script defer src="/water.js"></script>
+</head>
+<body>
+<header><a id="back" href="/island.html">‹ 岛群调试台</a><span class="divider"></span><span id="place"></span></header>
+<main>
+  <div class="titlebar"><h1>岛屿水系 <span>3D 透视</span></h1><div id="date"></div></div>
+  <div class="workspace">
+    <section id="stage" aria-label="可旋转的岛屿水系模型">
+      <canvas id="model" tabindex="0" aria-label="拖动旋转，滚轮缩放。点击虚线选通路，方向键也可旋转。"></canvas>
+      <canvas id="ink" aria-hidden="true"></canvas>
+      <div class="view-tools" aria-label="相机视角">
+        <button id="fit" title="清除选择并显示整座岛">全岛</button><button id="top">俯视</button><button id="side">侧视</button>
+        <span></span><button id="closer" aria-label="放大">＋</button><button id="farther" aria-label="缩小">−</button>
+      </div>
+      <div class="legend"><span><i class="sample surface"></i>地表河湖</span><span><i class="sample pipe"></i>地下连通</span></div>
+      <div id="load" role="status">正在读取成熟床面与当刻水情…</div>
+      <div class="stage-foot"><span id="scale"></span><span id="cutaway" hidden>局部剖视 · 已切去前方地形</span><span>拖动旋转 · 滚轮缩放</span></div>
+    </section>
+    <aside>
+      <section class="inspect">
+        <h2>地下通路</h2><p id="counts" class="muted">正在读取通路记录</p>
+        <button id="find" class="primary" disabled>定位一条正在出水的地下通路 <b aria-hidden="true">↗</b></button>
+        <label class="select-label" for="pipes">选择通路</label><select id="pipes" disabled><option>全岛概览</option></select>
+        <div id="overview"><p>点虚线看落水口和返泉口，点地表水面查水深、汇流和库存。</p><div class="status-key" id="key"></div></div>
+        <div id="detail" hidden>
+          <div class="pipe-title"><h3 id="pipe-id"></h3><span id="state" class="state"></span></div>
+          <dl class="metrics"><div><dt>泉口流量</dt><dd id="flow"></dd></div><div><dt>当刻存水</dt><dd id="stock"></dd></div><div><dt>等效长度</dt><dd id="length"></dd></div><div><dt>等效方形断面边长</dt><dd id="section"></dd></div></dl>
+          <div class="port-info"><div><b class="inlet-mark">▼</b><strong id="inlet-name">落水口</strong><small id="inlet-id"></small></div><span id="inlet"></span></div>
+          <div class="port-info"><div><b class="spring-mark">●</b><strong>返泉口</strong><small id="spring-id"></small></div><span id="spring"></span></div>
+          <p id="link-info" class="muted"></p>
+        </div>
+        <p id="geometry-note" class="note">等效通路，中间走向与埋深未知。</p>
+      </section>
+      <section id="probe" hidden aria-live="polite"><h2>地表水面取样</h2><p id="probe-depth"></p><p id="probe-flux" class="muted"></p><button id="probe-link" hidden></button></section>
+      <section class="layers"><h2>显示图层</h2>
+        <label><input id="show-surface" type="checkbox" checked> 地表河湖</label>
+        <label><input id="show-pipes" type="checkbox" checked> 地下通路</label>
+        <label class="range" for="alpha">地形透明度 <output id="alpha-value">48%</output></label>
+        <input type="range" id="alpha" min="0" max="100" value="48" step="1">
+      </section>
+      <section class="source"><h2>数据来源</h2><p id="provenance"></p><p id="missing"></p><p>弥散地下水没有逐线几何，图中仅绘制已登记的通路。</p></section>
+    </aside>
+  </div>
+</main>
+</body></html>

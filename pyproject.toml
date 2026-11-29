@@ -19,4 +19,4 @@ build-backend = "setuptools.build_meta"
 include = ["skyisle_gen*"]
 
 [tool.setuptools.package-data]
-"skyisle_gen.web" = ["static/*.html", "static/vendor/*"]
+"skyisle_gen.web" = ["static/*.html", "static/*.css", "static/*.js", "static/vendor/*"]

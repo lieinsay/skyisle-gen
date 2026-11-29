@@ -105,6 +105,8 @@ def main(argv=None):
     p_serve = sub.add_parser("serve", help="本地 3D 操作台（可改参数重跑）")
     p_serve.add_argument("--out", default="out")
     p_serve.add_argument("--port", type=int, default=8642)
+    p_serve.add_argument("--water-sources", type=Path, help="剧情群包与已验收水文快照的本地登记表")
+    p_serve.add_argument("--water-cache", type=Path, help="水系 3D 显示产物缓存目录")
     p_serve.add_argument("--no-open", action="store_true")
     p_serve.add_argument("--host", default="127.0.0.1",
                          help="监听地址，逗号分隔可多个（远程机用 --host 192.168.0.116,10.8.0.12）；不接受 0.0.0.0")
@@ -113,7 +115,8 @@ def main(argv=None):
 
     if a.cmd == "serve":
         from .web.server import serve
-        serve(Path(a.out), a.port, open_browser=not a.no_open, host=a.host)
+        serve(Path(a.out), a.port, open_browser=not a.no_open, host=a.host,
+              water_sources=a.water_sources, water_cache=a.water_cache)
         return 0
 
     if a.cmd == "town":
