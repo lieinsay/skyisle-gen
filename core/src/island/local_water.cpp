@@ -433,6 +433,19 @@ std::array<double,3> local_face_flux(const LocalMesh&m,int face,double ah,double
     const auto&f=m.faces[face];const double a=m.nodes[f.u].rock+m.nodes[f.u].soil,b=m.nodes[f.v].rock+m.nodes[f.v].soil;
     const EdgeCurve geometry{std::min(a,b),std::max(a,b),f.length,std::hypot(f.length,a-b),std::max(1e-3,f.distance),n};if(f.b<0){const auto q=geometry.outlet(Head(ah,al));return {q.first,q.second,0};}return geometry.flux(Head(ah,al),Head(bh,bl));
 }
+std::vector<int> local_portal_cells(const LocalMesh& m,const std::vector<double>& bottom) {
+    std::vector<int> cell_at(m.nodes.size(),-1);
+    std::vector<double> best_floor(m.nodes.size(),-INFINITY),best_dist(m.nodes.size(),INFINITY);
+    for(const auto&t:m.triangles)for(int k:{t.a,t.b,t.c}){
+        const auto&node=m.nodes[k];const auto&cell=m.cells[t.cell];
+        const double distance=std::hypot(node.x-cell.x,node.z-cell.z);
+        if(bottom[t.cell]>best_floor[k] || (bottom[t.cell]==best_floor[k] && distance<best_dist[k])){
+            cell_at[k]=t.cell;best_floor[k]=bottom[t.cell];best_dist[k]=distance;
+        }
+    }
+    return cell_at;
+}
+
 LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>&day_frame) {
     const auto setup_start=std::chrono::steady_clock::now();
     const size_t nc=m.cells.size(),nd=w.rain_mm.size();
@@ -493,15 +506,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     if(with_cover)source_cover.resize(specs.size());
     if(w.source_passages){
         if(!w.closed_return_cells.empty())throw std::invalid_argument("local water: source passages and legacy closures cannot share a run");
-        std::vector<int> cell_at(m.nodes.size(),-1);
-        std::vector<double> best_floor(m.nodes.size(),-INFINITY),best_dist(m.nodes.size(),INFINITY);
-        for(const auto&t:m.triangles)for(int k:{t.a,t.b,t.c}){
-            const auto&node=m.nodes[k];const auto&cell=m.cells[t.cell];
-            const double distance=std::hypot(node.x-cell.x,node.z-cell.z);
-            if(bottom[t.cell]>best_floor[k] || (bottom[t.cell]==best_floor[k] && distance<best_dist[k])){
-                cell_at[k]=t.cell;best_floor[k]=bottom[t.cell];best_dist[k]=distance;
-            }
-        }
+        const auto cell_at=local_portal_cells(m,bottom);
         std::set<std::pair<int,int>> seen;
         for(auto&spec:specs){
             const int a=spec.inlet_node,b=spec.spring_node;

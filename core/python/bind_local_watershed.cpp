@@ -105,6 +105,21 @@ nb::dict watershed_water_dict(const LocalWaterResult& water) {
     row["day"] = water.moment_day;
     row["seconds"] = water.moment_seconds;
     row["pipe_count"] = water.finite_pipes.size();
+    nb::list pipes;
+    for (const auto& p : water.finite_pipes) {
+        nb::dict item;
+        item["inlet_node"] = p.inlet_node;
+        item["spring_node"] = p.spring_node;
+        item["inlet"] = p.inlet;
+        item["spring"] = p.spring;
+        item["length_m"] = p.length_m;
+        item["side_m"] = p.side_m;
+        item["covered"] = p.covered;
+        item["moment_m3"] = p.moment_m3;
+        item["moment_return_m3s"] = p.moment_return_m3s;
+        pipes.append(item);
+    }
+    row["finite_pipes"] = std::move(pipes);
     row["initial_m3"] = water.initial;
     row["input_m3"] = water.input;
     row["outlet_m3"] = water.outlet;
@@ -212,7 +227,29 @@ void bind_local_watershed(nb::module_& module) {
         return result;
     });
     nb::class_<LocalMesh>(module,"LocalWatershed")
+        .def_ro("island", &LocalMesh::island)
         .def("state",[](const LocalMesh&m){return state(m);})
+        .def("view_mesh", [](const LocalMesh& m) {
+            std::vector<double> xyz;
+            std::vector<int32_t> triangles, faces;
+            xyz.reserve(3*m.nodes.size());
+            triangles.reserve(4*m.triangles.size());
+            faces.reserve(4*m.faces.size());
+            for (const auto& v : m.nodes) xyz.insert(xyz.end(), {v.x, v.rock+v.soil, v.z});
+            for (const auto& t : m.triangles) triangles.insert(triangles.end(), {t.a,t.b,t.c,t.cell});
+            for (const auto& f : m.faces) faces.insert(faces.end(), {f.a,f.b,f.u,f.v});
+            std::vector<double> bottom(m.cells.size(),INFINITY);
+            for (const auto& t : m.triangles) for (int k : {t.a,t.b,t.c})
+                bottom[t.cell] = std::min(bottom[t.cell],xyz[3*size_t(k)+1]);
+            nb::dict out;
+            out["portal_cells"] = arr(local_portal_cells(m,bottom));
+            out["xyz"] = to_np(std::move(xyz), {m.nodes.size(),3});
+            out["triangles"] = to_np(std::move(triangles), {m.triangles.size(),4});
+            out["faces"] = to_np(std::move(faces), {m.faces.size(),4});
+            out["island"] = m.island;
+            out["cell_count"] = m.cells.size();
+            return out;
+        })
         .def("hydraulic_mesh",[](const LocalMesh&m,const std::vector<int>&portals){nb::gil_scoped_release release;return local_hydraulic_mesh(m,portals);},nb::arg("portal_nodes")=std::vector<int>{})
         .def("replay_moments", [](const LocalMesh& bed, nb::handle config, const nb::dict& climate,
                 const std::vector<std::pair<int,double>>& times) {
@@ -552,6 +589,7 @@ void bind_local_watershed(nb::module_& module) {
             if(weather.contains("extra_basins"))w.extra_basins=nb::cast<std::vector<int>>(weather["extra_basins"]);
             if(weather.contains("moment_day"))w.moment_day=nb::cast<int>(weather["moment_day"]);
             if(weather.contains("moment_seconds"))w.moment_seconds=num(weather,"moment_seconds");
+            if(weather.contains("end_at_moment"))w.end_at_moment=nb::cast<bool>(weather["end_at_moment"]);
             Config tmp;const auto&c=cfg_of(config,tmp);LocalWaterResult r;
             {nb::gil_scoped_release release;r=local_water(m,w,c,snapshots,initial,max_step,
                 [&](int day,double volume,double seconds){if(!progress.is_none()){nb::gil_scoped_acquire acquire;progress(day,volume,seconds);}},
@@ -618,6 +656,47 @@ void bind_local_watershed(nb::module_& module) {
             return d;
         },nb::arg("weather"),nb::arg("config"),nb::arg("snapshots"),nb::arg("initial_depth")=0.,nb::arg("max_step_seconds")=3600.,nb::arg("progress").none()=nb::none(),nb::arg("day_frame").none()=nb::none());
     module.def("local_mesh_restore",[](nb::dict d){return restore(d);});
+    // Published beds store the centre and perimeter of each fan. Use the same
+    // assembly as the producer, including its face order for signed discharges.
+    module.def("local_mesh_from_fans", [](const nb::dict& meta, ArrD2 columns, ArrI2 sources,
+                                         ArrI2 fans) {
+        LocalMesh m;
+        m.island = nb::cast<int>(meta["island"]);
+        m.refinement = nb::cast<int>(meta["refinement"]);
+        m.source_res = num(meta,"source_res");
+        m.porosity = num(meta,"porosity");
+        m.strat = strat(nb::cast<nb::dict>(meta["strat"]));
+        m.strat.on = nb::cast<bool>(meta["strat_on"]);
+        const size_t cell_count = nb::cast<size_t>(meta["cell_count"]);
+        if (columns.shape(1)!=10 || sources.shape(1)!=1 || columns.shape(0)!=sources.shape(0)
+                || fans.shape(1)!=1) throw std::invalid_argument("invalid bed columns");
+        nb::gil_scoped_release release;
+        m.nodes.reserve(columns.shape(0));
+        m.cells.reserve(cell_count);
+        for (size_t i=0; i<columns.shape(0); ++i) {
+            const auto* p = columns.data()+10*i;
+            LocalNode v;
+            v.x=p[0]; v.z=p[1]; v.rock=p[2]; v.soil=p[3]; v.top=p[4]; v.floor=p[5];
+            v.runoff_mm=p[6]; v.rain_mm=p[7]; v.pet_mm=p[8]; v.bfi=p[9]; v.source_cell=sources.data()[i];
+            m.nodes.push_back(v);
+        }
+        std::vector<int> centers;
+        const auto* words = fans.data();
+        const size_t count = fans.shape(0);
+        for (size_t i=0; i<count;) {
+            if (count-i<3 || words[i+2]<3 || size_t(words[i+2])>count-i-3)
+                throw std::invalid_argument("invalid bed perimeter");
+            LocalCell cell;
+            cell.source_cell=words[i]; centers.push_back(words[i+1]);
+            const size_t end=i+3+words[i+2];
+            cell.vertices.assign(words+i+3,words+end);
+            m.cells.push_back(std::move(cell));
+            i=end;
+        }
+        if (m.cells.size()!=cell_count) throw std::invalid_argument("invalid bed cell count");
+        assemble_local_fans(m,centers);
+        return m;
+    });
     module.def("local_water_model_id",[]{return std::string(LOCAL_WATER_MODEL_ID);});
     module.def("local_water_return_control_id",[]{return std::string("mapped-return-closure-v1");});
     module.def("local_finite_pipe_model_id",[]{return std::string("bounded-sloping-passage-v1");});

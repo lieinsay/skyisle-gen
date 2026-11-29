@@ -422,6 +422,16 @@ def test_formed_watershed_seeks_with_the_same_surface_and_underground_inventory(
     assert empty['input_m3'] == empty['final_m3'] == 0
     np.testing.assert_array_equal(empty['moment_volume'], 0.)
     assert first['pipe_count'] > 0 and first['final_m3'] > np.sum(first['moment_volume'])
+    mapping = terrain.map_passages(cfg, .2, 230 / 3600.)
+    mesh = terrain.hydraulic_mesh(mapping['portal_nodes'])
+    topology = mesh.view_mesh()
+    for pipe, spec in zip(following['finite_pipes'], mapping['pipes'], strict=True):
+        for end in ('inlet', 'spring'):
+            node = spec[end + '_node']
+            assert pipe[end + '_node'] == node and pipe[end] == topology['portal_cells'][node]
+        assert pipe['length_m'] == spec['mapped_length_m']
+    assert any(p['moment_return_m3s'] > 0 for p in following['finite_pipes'])
+    assert following['finite_pipes'] == repeat['finite_pipes']
     assert following['initial_m3'] == pytest.approx(first['final_m3'], abs=1e-8)
     assert following['input_m3'] + first['input_m3'] == pytest.approx(direct['input_m3'], abs=1e-7)
     for name in ('moment_stage', 'moment_volume', 'moment_flow', 'moment_low'):
