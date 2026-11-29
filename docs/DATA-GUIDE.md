@@ -232,7 +232,9 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 
 ### 岛群精细地貌与历日水情
 
-现有行星可用 `ctx = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")` 加载整群规则。C++ 的 `skyisle::island::generate` 在天气阶段按这份配置处理每一座有完整同岛陆地方格的岛。原生地形与流域共用第一次调查记录的崖岸缺口。先按原格距的二分之一演化，用登记后的早期洼地及成熟河道、湖盆选取细化位置，再从同一初态以局部最细八分之一格距演化。每个阶段的地貌窗口都是二十万年。[岛群配置](../config/watershed_group.toml)
+现有行星可用 `ctx = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")` 加载整群规则。C++ 的 `skyisle::island::generate` 在天气阶段按这份配置处理每一座有完整同岛陆地方格的岛。原生地形与流域共用第一次调查记录的崖岸缺口。初次演化只在原生河湖、汇流带及其邻格将格距减半。再根据登记后的早期洼地及成熟河道、湖盆确定细化位置，从同一初态以局部最细八分之一格距演化。没有这些地貌依据的部分沿用原生格距。每次演化的地貌窗口都是二十万年。[岛群配置](../config/watershed_group.toml)
+
+种子 42 的 4625 群第 79 岛有 41 个完整的 200 米母格，演化后的格距仍为 200 米。3793 群第 71 岛有 192 个完整的 400 米母格，局部细化到了 50 米。两岛最终细网按母格回算的面积都与原生面积相同。
 
 Python 取指定时刻可调用 `generate(ctx, node, write=False, watershed_replay=dict(day=85, seconds=27000))`，成熟岩土在 `watershed_beds`，各水力单元的水头和库存、各边的有向流量随 `watershed_replays` 返回。游戏离线制包及按需生成都从同一个 C++ 整群入口传入目标历日，逐岛保存成熟床面和水文检查点，并保存整群的逐日天气。场景从这些数据续算到当前历日。
 
