@@ -46,8 +46,8 @@ private:
 };
 LocalPassageRouting local_route_passages(const LocalMesh& mesh,const LocalRoute& route,
     const std::vector<uint8_t>& lith,const std::vector<double>& ground,const Config& cfg,
-    double reference_runoff_m_yr,const LocalBankSurvey* banks=nullptr);
-LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cfg);
+    double reference_runoff_m_yr,const LocalBankSurvey* banks=nullptr,bool layout_only=false);
+LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cfg,bool layout_only=false);
 
 struct LocalMappedPassages {
     std::vector<LocalPipeSpec> pipes;

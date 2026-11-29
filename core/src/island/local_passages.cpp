@@ -108,16 +108,11 @@ Config local_forming_weather(const LocalMesh& mesh, const Config& cfg, const Loc
 }
 
 LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
-        const std::vector<uint8_t>&lith,const std::vector<double>&z,const Config&c,double rbar,const LocalBankSurvey*banks){
+        const std::vector<uint8_t>&lith,const std::vector<double>&z,const Config&c,double rbar,const LocalBankSurvey*banks,bool layout_only){
     const size_t n=m.nodes.size();
     const double side=c.get("local.passage_side_m"),roughness=c.get("local.passage_manning_n");
-    const double year=c.get("local.seconds_per_year"),exponent=c.get("surface.spl_m");
-    const auto&factors=c.list("local.forming_flow_factors");
-    const auto&weights=c.list("local.forming_flow_weights");
-    if(!(side>=0 && roughness>0 && rbar>0 && year>0) || !std::isfinite(side+roughness+rbar+year) ||
-       factors.empty() || factors.size()!=weights.size() ||
-       std::fabs(std::accumulate(weights.begin(),weights.end(),0.)-1.)>1e-10)
-        throw std::invalid_argument("forming flow: invalid passage, calendar or weather classes");
+    if(!(side>=0 && roughness>0 && rbar>0) || !std::isfinite(side+roughness+rbar))
+        throw std::invalid_argument("forming flow: invalid passage properties");
     const double min_area=c.get("hydro.stream_min_km2")*1e6,tolerance=c.get("surface.lake_tol_m");
     std::vector<double> area(n),rain(n),length_to_exit(n),score(n,-1);
     std::vector<int> endpoint(n,-1),inlet(n,-1);
@@ -186,6 +181,15 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
             o.capacity_m3s[k]=flux*m.nodes[k].area;
         }
     }
+    // The completed bed fixes the portals and pore membership above. Formation
+    // flow classes are only needed for the subsequent erosion/supply calculation.
+    if(layout_only)return o;
+    const double year=c.get("local.seconds_per_year"),exponent=c.get("surface.spl_m");
+    const auto&factors=c.list("local.forming_flow_factors");
+    const auto&weights=c.list("local.forming_flow_weights");
+    if(!(year>0) || !std::isfinite(year) || factors.empty() || factors.size()!=weights.size() ||
+       std::fabs(std::accumulate(weights.begin(),weights.end(),0.)-1.)>1e-10)
+        throw std::invalid_argument("forming flow: invalid calendar or weather classes");
     std::vector<int>carrier;
     std::vector<double>width_coefficient,area_ceiling;
     if(banks && flux>0){
@@ -246,7 +250,7 @@ LocalPassageRouting local_route_passages(const LocalMesh&m,const LocalRoute&r,
     return o;
 }
 
-LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cfg) {
+LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cfg,bool layout_only) {
     if (mesh.nodes.empty()) throw std::invalid_argument("forming flow: missing source terrain");
     std::vector<double> ground;
     std::vector<uint8_t> lithology;
@@ -263,9 +267,9 @@ LocalPassageRouting local_route_passages(const LocalMesh& mesh, const Config& cf
     const double runoff = std::max(1e-6, water / area);
     if (cfg.get("local.survey_wetted_width", 0) != 0) {
         const LocalBankSurvey banks(mesh);
-        return local_route_passages(mesh, route, lithology, ground, cfg, runoff, &banks);
+        return local_route_passages(mesh, route, lithology, ground, cfg, runoff, &banks,layout_only);
     }
-    return local_route_passages(mesh, route, lithology, ground, cfg, runoff);
+    return local_route_passages(mesh, route, lithology, ground, cfg, runoff,nullptr,layout_only);
 }
 
 LocalMappedPassages local_map_passages(const LocalMesh& mesh, const Config& cfg,
@@ -273,7 +277,7 @@ LocalMappedPassages local_map_passages(const LocalMesh& mesh, const Config& cfg,
     if (!(specific_yield > 0 && specific_yield <= 1 && ground_speed_m_s > 0) || !std::isfinite(ground_speed_m_s)) {
         throw std::invalid_argument("local water: invalid covered passage properties");
     }
-    const auto route = local_route_passages(mesh, cfg);
+    const auto route = local_route_passages(mesh, cfg, true);
     LocalMappedPassages result;
     std::vector<int> pipe_index(route.destination.size(), -1);
     for (size_t inlet = 0; inlet < route.destination.size(); ++inlet) {

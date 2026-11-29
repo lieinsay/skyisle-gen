@@ -622,6 +622,9 @@ def test_mapped_source_passages_reach_hydraulics_without_using_the_legacy_sink_m
     ins=np.flatnonzero(r['destination']>=0)
     mapped = solid.map_passages(cfg, .2, 230 / 3600.)
     specs = mapped['pipes']
+    unbinned = flat_config(c)
+    unbinned['num'].update({'local.passage_side_m':.5, 'local.passage_manning_n':.035, 'hydro.stream_min_km2':0.})
+    assert solid.map_passages(_core.make_config(unbinned), .2, 230 / 3600.) == mapped
     assert [pipe['inlet_node'] for pipe in specs] == ins.tolist()
     for pipe in specs:
         k = pipe['inlet_node']
