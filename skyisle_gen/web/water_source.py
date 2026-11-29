@@ -1,0 +1,200 @@
+"""岛屿水系视图的源数据。归档只负责解码；地貌组网、泉口回放和水面均调用原生核心。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+from ..config import CONFIG_DIR
+from ..island import generate, resolve_island_settings, with_island_profile
+from ..island.engine import flat_config
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class Archive:
+    """ZWB1 / ZWC1 / ZWW1 均使用小端头和 zlib，检查点另绑定两份原文件的 CRC。"""
+    def __init__(self, path, magic, node, profile):
+        data = path.read_bytes()
+        header = struct.Struct("<4sq40sI")
+        if len(data) < header.size:
+            raise ValueError(f"{path.name} 文件头不完整")
+        kind, group, signature, size = header.unpack_from(data)
+        if (kind, group, signature) != (magic, node, profile.encode("ascii")):
+            raise ValueError(f"{path.name} 格式、岛群或配置指纹不符，请核对真实产物")
+        self.crc = zlib.crc32(data)
+        self.raw = zlib.decompress(data[header.size:])
+        if len(self.raw) != size:
+            raise ValueError(f"{path.name} 解压长度不符")
+        self.offset = 0
+
+    def take(self, fmt):
+        result = struct.unpack_from("<" + fmt, self.raw, self.offset)
+        self.offset += struct.calcsize("<" + fmt)
+        return result
+
+    def array(self, dtype="<f8", count=None):
+        if count is None:
+            count, = self.take("I")
+        result = np.frombuffer(self.raw, dtype, count, self.offset)
+        self.offset += result.nbytes
+        return result
+
+    def finish(self):
+        if self.offset != len(self.raw):
+            raise ValueError("水文归档尾部与记录长度不符")
+
+
+def published_bed(source, island, flat):
+    from .. import _core
+    ident, refinement, res, porosity, strat_on = source.take("iiddB")
+    if ident != island:
+        raise ValueError("成熟床面岛号不符")
+    strat = dict(zip(("t_cap", "t_sed", "t_gab", "bed_lime", "bed_marl", "bed_phase", "exhume", "scale"),
+                     source.take("8d"), strict=True))
+    flat["num"]["local.seconds_per_year"], = source.take("d")
+    for key in ("local.forming_flow_factors", "local.forming_flow_weights"):
+        flat["vec"][key] = source.array().tolist()
+    nodes = source.array(np.dtype([("columns", "<f8", (10,)), ("source", "<i4")]))
+    alluvium = source.array()
+    cells, = source.take("I")
+    if len(alluvium) not in (0, len(nodes)) or not cells or not len(nodes):
+        raise ValueError("成熟床面节点、单元或河积层数量无效")
+    fans = source.array("<i4", (len(source.raw) - source.offset) // 4)
+    source.finish()
+    meta = dict(island=island, refinement=refinement, source_res=res, porosity=porosity,
+                strat=strat, strat_on=bool(strat_on), cell_count=cells)
+    return _core.local_mesh_from_fans(meta, np.ascontiguousarray(nodes["columns"]),
+                                      np.ascontiguousarray(nodes["source"][:, None]), fans[:, None])
+
+
+def published_frame(folder, profile, flat, node, island, day, seconds):
+    from .. import _core
+    bed_data = Archive(folder / f"bed-{island}.bin", b"ZWB1", node, profile)
+    bed_crc = bed_data.crc
+    bed = published_bed(bed_data, island, flat)
+    del bed_data
+    cfg = _core.make_config(flat)
+    local = flat["num"]
+    mapping = bed.map_passages(cfg, local["local.specific_yield"], local["local.ground_speed_m_s"])
+    mesh = bed.hydraulic_mesh(mapping["portal_nodes"])
+    del bed
+    absent = [label for name, label in (("weather.bin", "逐日天气"), (f"state-{island}.bin", "水文检查点"))
+              if not (folder/name).is_file()]
+    if absent:
+        return mesh, {}, mapping["pipes"], "剧情成熟床面 · 缺少"+"、".join(absent)
+    weather = Archive(folder / "weather.bin", b"ZWW1", node, profile)
+    date_length, rain, reference, lapse = weather.take("4d")
+    forcing = dict(day_seconds=date_length, climate_rain_mm=rain, reference_height_m=reference, lapse_c_km=lapse,
+                   rain_mm=weather.array().tolist(), temp_c=weather.array().tolist(),
+                   reference_temp_c=weather.array().tolist(), seep_m_day=flat["vec"]["local.seep_m_day"],
+                   resolve_surface=False, source_passages=True, finite_pipes=mapping["pipes"],
+                   evaluation_start_day=0, end_at_moment=True, moment_day=day, moment_seconds=seconds)
+    weather.finish()
+    checkpoint = Archive(folder / f"state-{island}.bin", b"ZWC1", node, profile)
+    if checkpoint.take("iII") != (island, bed_crc, weather.crc):
+        raise ValueError("检查点与岛号、成熟床面或逐日天气不匹配")
+    start_day, start_seconds, step = checkpoint.take("idd")
+    stage, low, volume, flow = (checkpoint.array().copy() for _ in range(4))
+    active = checkpoint.array("<i4")
+    count, = checkpoint.take("I")
+    if count != len(mapping["pipes"]):
+        raise ValueError("检查点与成熟床面的通路数量不同")
+    resume = (start_day, start_seconds) <= (day, seconds)
+    for i, p in enumerate(mapping["pipes"]):
+        order, inlet, spring, stock = checkpoint.take("iiid")
+        patch_stock = checkpoint.array()
+        if (order, inlet, spring) != (i, p["inlet_node"], p["spring_node"]) or stock < 0:
+            raise ValueError(f"检查点通路 {i} 的端点或库存无效")
+        if resume:
+            p["initial_m3"] = stock
+            if len(patch_stock):
+                p["initial_patch_m3"] = patch_stock.tolist()
+    checkpoint.finish()
+    if resume:
+        forcing.update(start_day=start_day, start_seconds=start_seconds, initial_step_seconds=step,
+                       initial_active=active.tolist(), initial_volumes=volume, initial_head_hi=stage, initial_head_lo=low)
+    # 请求等于检查点时，原核在积分前 capture_moment，两端的水头和分块孔隙库存均来自这一刻。
+    result = mesh.water(forcing, cfg, [], max_step_seconds=local["local.max_water_step_s"])
+    if (result["moment_day"], result["moment_seconds"]) != (day, seconds):
+        raise ValueError("原生水文未到达所选时刻")
+    frame = {key: result[key] for key in ("moment_stage", "moment_volume", "moment_flow")}
+    if (start_day, start_seconds) == (day, seconds):
+        if not all(np.array_equal(actual, saved) for actual, saved in
+                   ((frame["moment_stage"], stage), (frame["moment_volume"], volume), (frame["moment_flow"], flow))):
+            raise ValueError("原时刻复测与检查点的水头、库存或边流量不符")
+    return mesh, frame, result["finite_pipes"], "剧情水文检查点" if resume else "剧情成熟床面回放"
+
+
+def saved_frame(folder, entry, flat, island, same_time):
+    from .. import _core
+    for filename, expected in entry["sha256"].items():
+        if digest(folder / filename) != expected:
+            raise ValueError(f"{filename} 与登记的验收快照不符")
+    state = json.loads((folder / "formed.json").read_bytes())
+    if state["island"] != island:
+        raise ValueError("快照的岛号不符")
+    with np.load(folder / "formed.npz", allow_pickle=False) as arrays:
+        state.update(arrays)
+    bed = _core.local_mesh_restore(state)
+    del state
+    local = flat["num"]
+    mapping = bed.map_passages(_core.make_config(flat), local["local.specific_yield"], local["local.ground_speed_m_s"])
+    mesh = bed.hydraulic_mesh(mapping["portal_nodes"])
+    frame = {}
+    if same_time:
+        with np.load(folder / entry["frame"], allow_pickle=False) as arrays:
+            frame = {key: arrays[key] for key in ("moment_stage", "moment_flow", "moment_volume") if key in arrays}
+    # 旧验收帧只存地表；端点和等效长度仍由这份成熟床面给出。
+    return mesh, frame, mapping["pipes"], "成熟床面与历日快照" if same_time else "成熟床面 · 所选时刻缺少快照"
+
+
+def registered_source(ctx, catalog, node, island, year, day, seconds):
+    ctx = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
+    settings = resolve_island_settings(ctx)
+    flat = flat_config(settings.island)
+    run = ctx.out_dir
+    entry = catalog.get("runs", {}).get(run.name, {})
+    profile = hashlib.sha256(json.dumps(settings.island, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if (entry and year == 0 and profile == catalog["settings_sha256"]
+            and digest(run / "manifest.json") == entry["manifest_sha256"]):
+        root = catalog["root"]
+        if "groups" in entry:
+            group = root / entry["groups"] / str(node)
+            folder = group / "watershed"
+            if (folder / f"bed-{island}.bin").exists():
+                stamp = json.loads((group / "stamp.json").read_bytes())
+                if (stamp["node"], stamp["run"]["seed"], stamp["run"]["island_sha1"]) != (
+                        node, ctx.seed, entry["island_sha1"]):
+                    raise ValueError("剧情群包与所选行星或配置不符")
+                files = [group / "stamp.json", folder / "weather.bin", folder / f"bed-{island}.bin",
+                         folder / f"state-{island}.bin"]
+                return [p for p in files if p.is_file()], lambda: published_frame(folder, entry["island_sha1"], flat, node, island, day, seconds)
+        samples = [s for s in entry.get("snapshots", []) if (s["node"], s["island"]) == (node, island)]
+        samples.sort(key=lambda s: (s["day"], s["seconds"]) != (day, seconds))
+        for sample in samples:
+            folder = root / sample["directory"]
+            if folder.is_dir():
+                same_time = (sample["day"], sample["seconds"]) == (day, seconds)
+                return [folder / k for k in sample["sha256"]], lambda: saved_frame(folder, sample, flat, island, same_time)
+
+    def generate_frame():
+        result = generate(ctx, node, year=year, steps=4, write=False, watershed_rock_islands=[island],
+                          watershed_replay=dict(day=day, seconds=seconds), log=lambda *args: None)
+        for row in result["watershed_replays"]:
+            mesh = row["terrain"]
+            if row["day"] == day and row["seconds"] == seconds and mesh.island == island:
+                return mesh, row, row["finite_pipes"], "统一岛群生成器历日回放"
+        raise ValueError(f"岛 {island} 缺少可生成流域的完整陆地方格")
+
+    # 行星格、天气、交通或政体源更新时，派生视图也必须换身份。
+    files = sorted(p for stage in ("s01_planet", "s03_islands", "s04_climate", "s06_routes", "s09_polity")
+                   for p in (run/stage).glob("*") if p.suffix in (".npz", ".json"))
+    return files, generate_frame
