@@ -37,7 +37,7 @@ def publish_view(target, selection, load, report):
 
 CELL = struct.Struct("<dddI")
 BODY = struct.Struct("<5d")
-VIEW_FORMAT = 7
+VIEW_FORMAT = 8
 
 
 def write_cell_readings(path, faces, frame):

@@ -40,8 +40,9 @@
           <label><input id="class-0" type="checkbox" checked><i class="swatch other"></i> 其他地表水</label>
         </div>
         <button id="all-water" hidden>显示全部水面类型</button>
-        <details class="wet-note"><summary>为什么水面会分块？</summary>
-          <p>水位高于床面的地方才有水。一个单元只淹到低角时，图上会留下很小的湿斑。只勾选一种类型时，与它相接的其他水面也会隐藏。</p>
+        <label><input id="solid-classes" type="checkbox"> 用实色检查水面分类</label>
+        <details class="wet-note"><summary>怎样查看浅水和薄水？</summary>
+          <p>浅水透出河床，岸线沿水深减到零的位置描出。打开实色检查可看清坡面薄水等各类湿面，点击湿处可读出当刻水深。</p>
         </details>
         <button id="find-lake" disabled>定位湖盆</button>
         <label><input id="show-network" type="checkbox" checked> 地形河网（含干段）</label>

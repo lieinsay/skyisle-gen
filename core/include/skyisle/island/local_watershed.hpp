@@ -275,8 +275,9 @@ std::array<double,3> local_face_flux(const LocalMesh& mesh,int face,double head_
 std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<double>& stage={});
 // Reconstruct moving water on a resolved slope from one accepted hydraulic state.
 // Output keeps the original bed and storage per control. Kind 3 denotes slope runoff.
+struct LocalBasinSurvey;
 std::vector<WaterBedFace> local_flow_surface(const LocalMesh& mesh, const std::vector<double>& head,
-    const std::vector<double>& volume, const std::vector<double>& signed_flux);
+    const std::vector<double>& volume, const std::vector<double>& signed_flux,const LocalBasinSurvey* basins=nullptr);
 // Horizontal mean velocity (m/s) and whether the measured faces resolve both components.
 std::vector<std::array<double,3>> local_surface_current(const LocalMesh& mesh,
     const std::vector<double>& head,const std::vector<double>& volume,const std::vector<double>& signed_flux);

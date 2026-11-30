@@ -22,8 +22,8 @@ enum class SurfaceWaterClass { Other=0, Channel=1, Lake=2, Runoff=3, SmallBasin=
 inline SurfaceWaterClass surface_water_class(const WaterBedFace& face,double bed) {
     if (face.kind==2 || bed<face.retained_spill)
         return face.small_basin ? SurfaceWaterClass::SmallBasin : SurfaceWaterClass::Lake;
-    if (face.channel_flow) return SurfaceWaterClass::Channel;
-    return face.kind==3 ? SurfaceWaterClass::Runoff : SurfaceWaterClass::Other;
+    if (face.kind==3) return SurfaceWaterClass::Runoff;
+    return face.channel_flow ? SurfaceWaterClass::Channel : SurfaceWaterClass::Other;
 }
 // 同一洼地中经实际湿边相连的一片水，面积与水量只计至地形溢口。
 struct RetainedLake {
@@ -31,7 +31,11 @@ struct RetainedLake {
     double x=0,z=0,level=0,spill=0,bottom=0,area=0,volume=0;
     double min_x=0,max_x=0,min_z=0,max_z=0;
 };
-struct DrainagePoint { double x=0,z=0,area_km2=0; int vertex=-1; };
+struct DrainagePoint {
+    double x=0,z=0,area_km2=0;
+    int vertex=-1;
+    std::array<int,2> downstream{{-1,-1}};
+};
 struct WettedChannel {
     DrainagePoint site;
     double dir_x=0,dir_z=0,width=0;

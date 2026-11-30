@@ -84,6 +84,48 @@ def test_standing_water_dry_banks_and_no_flow_keep_the_original_surface():
         mesh.flow_surface_geometry(np.full_like(h,1000.),np.zeros_like(volume),q)
 
 
+@pytest.mark.parametrize("refinement", [2, 4])
+def test_running_water_on_a_banked_reach_keeps_its_cross_section(refinement):
+    row, col = np.indices((7, 7))
+    mesh = fixture(refinement, 120. - 2.*row + 8.*abs(col-3),
+                   levels=np.full((6, 6), refinement, dtype=np.uint8))
+    state = mesh.state()
+    tri = state['triangles']
+    nodes = state['nodes']
+    xy = nodes[:, :2]
+    bed = nodes[:, 2:4].sum(axis=1)
+    axis = xy[:, 0] == 350.
+    # Analytic V-valley at two resolutions, 6 cm of running water on its axis.
+    along = bed[axis][0] - .02*(xy[:, 1]-xy[axis, 1][0]) + .06
+    volume = stored(state, along[tri[:, :3]])
+    lo = mesh.dry_levels()
+    hi = np.full(len(lo), bed.max()+1.)
+    for _ in range(55):
+        level = .5*(lo+hi)
+        below = stored(state, level[tri[:, 3]]) < volume
+        lo = np.where(below, level, lo)
+        hi = np.where(below, hi, level)
+    heads = np.where(volume>0, .5*(lo+hi), mesh.dry_levels())
+    owner, _, u, v = state['faces'].T
+    d0, d1 = along[u]-bed[u], along[v]-bed[v]
+    low, high = np.minimum(d0, d1), np.maximum(d0, d1)
+    section = np.maximum(0., .5*(low+high))
+    partial = (low<0) & (high>0)
+    section[partial] = .5*high[partial]**2/(high[partial]-low[partial])
+    edge = xy[v]-xy[u]
+    normal = np.column_stack((edge[:,1], -edge[:,0]))
+    outward = (xy[u]+xy[v])*.5-state['cell_metrics'][owner,:2]
+    discharge = .3*section*normal[:,1]*np.sign((normal*outward).sum(axis=1))
+    geom = mesh.flow_surface_geometry(heads, volume, discharge)[:,2:].reshape(-1,3,4)
+    middle = (xy[tri[:,0],1]>200.) & (xy[tri[:,0],1]<500.) & (volume[tri[:,3]]>0)
+    observed = geom[:,:,3]-geom[:,:,2]
+    np.testing.assert_allclose(stored(state,geom[:,:,3]),volume,atol=1e-8)
+    on_axis = middle[:,None] & axis[tri[:,:3]]
+    assert on_axis.any()
+    np.testing.assert_allclose(observed[on_axis],.06,atol=1e-8)
+    assert np.all(observed[middle[:,None] & ~axis[tri[:,:3]]] < 0)
+
+
 def test_deep_throughflow_preserves_its_supported_pool_level():
     mesh=fixture(2);s=mesh.state();tri=s['triangles'];a,b=s['faces'][:,:2].T
     head=140.+s['cell_metrics'][:,0]*1e-6

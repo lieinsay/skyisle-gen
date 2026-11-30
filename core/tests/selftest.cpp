@@ -94,7 +94,9 @@ int main() try {
         m.faces.push_back({0,-1,0,1,1.,1.});
         std::vector<WaterBedFace> f(2);
         for (auto& face:f) for (auto& v:face.v) v.stage=1.;
-        const std::vector<DrainagePoint> channel={{0.,0.,1.,0}};
+        const std::vector<DrainagePoint> channel={{0.,0.,1.,0,{1,-1}}};
+        mark_local_channel_flow(m,{{0.,0.,1.,0,{3,-1}}},{1.},f);
+        CHECK(!f[0].channel_flow && !f[1].channel_flow); // 只有一个湿角接触另一条河路
         auto mark=[&]{mark_local_channel_flow(m,channel,{1.},f);};
         mark(); CHECK(f[0].channel_flow && f[1].channel_flow);
         f[0].v[2].stage=-1.; f[1].v[2].stage=-1.;
@@ -110,7 +112,7 @@ int main() try {
         m.cells.resize(2); m.cells[0].triangles={0}; m.cells[1].triangles={1}; m.triangles[1].cell=1;
         m.faces={{0,1,1,2,1.,1.}};
         LocalCatchments survey; survey.regions.resize(2); survey.vertex_id={1,1,2,2};
-        const std::vector<DrainagePoint> anchors={{0.,0.,1.,0},{0.,0.,1.,3}};
+        const std::vector<DrainagePoint> anchors={{0.,0.,1.,0,{1,-1}},{0.,0.,1.,3,{1,-1}}};
         mark_local_channel_flow(m,anchors,{1.},f,&survey);
         CHECK(survey.regions[0].flowing_edges==1 && survey.regions[1].flowing_edges==1);
         f[0].v[2].stage=f[1].v[1].stage=-1.;

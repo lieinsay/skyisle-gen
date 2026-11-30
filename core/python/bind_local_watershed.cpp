@@ -163,7 +163,7 @@ void watershed_sediment_fields(nb::dict& fields, const LocalSolidLedger& ledger)
 }
 
 void bind_local_watershed(nb::module_& module) {
-    module.attr("WATER_VIEW_FORMAT")=7;
+    module.attr("WATER_VIEW_FORMAT")=8;
     module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
         const auto s=anyvec<double>(station),x=anyvec<double>(lateral),z=anyvec<double>(bed);
@@ -512,8 +512,9 @@ void bind_local_watershed(nb::module_& module) {
             std::vector<RetainedLake> lakes;
             {
                 nb::gil_scoped_release release;
-                auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow);
-                lakes=measure_local_lakes(mesh,survey_local_basins(mesh),water,faces);
+                const auto basins=survey_local_basins(mesh);
+                auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow,&basins);
+                lakes=measure_local_lakes(mesh,basins,water,faces);
             }
             return lake_readings(lakes);
         })
@@ -542,8 +543,9 @@ void bind_local_watershed(nb::module_& module) {
                 const auto channels=survey_local_channels(mesh,cfg,&edges,&catchments);
                 for (const auto& e:edges) indices.insert(indices.end(),e.begin(),e.end());
                 if (observed) {
-                    auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow);
-                    lakes=measure_local_lakes(mesh,survey_local_basins(mesh),water,faces,&bodies);
+                    const auto basins=survey_local_basins(mesh);
+                    auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow,&basins);
+                    lakes=measure_local_lakes(mesh,basins,water,faces,&bodies);
                     mark_local_channel_flow(mesh,channels,flow,faces,&catchments);
                     measure_catchment_wet_area(mesh,faces,catchments);
                     depth.reserve(faces.size()*3); spill.reserve(faces.size()); kinds.reserve(faces.size());

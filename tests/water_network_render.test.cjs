@@ -25,7 +25,7 @@ function measureCoverage() {
   new Float32Array(bytes, 0, xyz.length).set(xyz);
   new Uint32Array(bytes, 4 * xyz.length).set([...indices,...owners]);
   const bounds = [[-150, 0, -150], [150, 0, 150]];
-  installScene({format: 7, origin: [0, 0, 0], bounds, points: 16, triangles: 18, coast_edges: 4,
+  installScene({format: 8, origin: [0, 0, 0], bounds, points: 16, triangles: 18, coast_edges: 4,
     channel_edges: 6, cell_count: 9, pipes: [], water_vertices: 3, split_shores: 1,
     catchments: [1,2,3].map(id => ({id, number:id===3?0:id, channel_rank:id===3?0:id, flowing_edges:id===3?0:1, major_scale:id===1,
       area_m2:45000, wet_area_m2:id===3?0:1, outlet:bounds[0]})),
@@ -92,6 +92,21 @@ function measureCoverage() {
   activeCatchment=2;
   const river=gpu.probeSurface(b[0],b[1]);
   if (river?.catchment!==2 || river.kind!==1) throw Error('换流域后河道归属或湖口水线错误');
+  activeCatchment=0;
+  ids[5]=3; ids[8]=0xffffffff;
+  values[1]=values[4]=values[7]=.0003;
+  gpu.water(bytesWet);
+  const thin=pixels(100,false);
+  $('solid-classes').checked=true;
+  const diagnostic=pixels(100,false);
+  $('solid-classes').checked=false;
+  ids[5]=2;
+  values[1]=values[4]=values[7]=2.;
+  gpu.water(bytesWet);
+  const lakePixels=pixels(100,false);
+  const x=Math.floor(a[0]*canvas.width/width), y=canvas.height-1-Math.floor(a[1]*canvas.height/height);
+  const at=4*(y*canvas.width+x)+3;
+  if (thin[at]>1 || diagnostic[at]<70 || lakePixels[at]<120) throw Error('薄水、诊断实色与深湖的实际透明度不符');
   if (gl.getError() !== gl.NO_ERROR) throw Error('WebGL 绘制失败');
   return renderer;
 }

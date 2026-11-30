@@ -280,15 +280,20 @@ function createGPU() {
   const fragment = [
     '#version 300 es', 'precision highp float; precision highp int;',
     'in vec3 pos; centroid in vec3 membership; centroid in float depth, lakeDepth; flat in uint emphasis, kind, regionTag, tier; out vec4 color; uniform int classMask, colorBasins, otherAreas, showMinor; uniform highp uint activeBasin;',
-    'uniform int layer, hasSelection; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection;',
-    'void main(){vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || (layer==0 && dot(delta,cutDirection)>focusRadius*.07)))discard;',
+    'uniform int layer, hasSelection, solidClasses; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
+    'void main(){float change=fwidth(depth);vec3 n=normalize(cross(dFdx(pos),dFdy(pos)));vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || (layer==0 && dot(delta,cutDirection)>focusRadius*.07)))discard;',
     'bool filtered=activeBasin!=0u || otherAreas==1; if(layer==2){if(filtered && membership.x<0.)discard; color=vec4(.84,.82,.56,.58);return;}',
     'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
     'vec3 w=abs(membership);int corner=w.x>=w.y && w.x>=w.z ? 0 : w.y>=w.z ? 1 : 2; if(filtered && membership[corner]<0.)discard;',
     'vec3 c=k==1u?vec3(.22,.87,.85):k==2u?vec3(.33,.56,.91):k==4u?vec3(.49,.61,.76):k==3u?vec3(.60,.74,.51):vec3(.70,.73,.74);',
-    'float a=(k==3u?.36:k==0u?.50:.94); c*=.86+.14*clamp(sqrt(depth),0.,1.);',
-    'if(hasSelection==1){if(emphasis==0u)a*=.45;else{c=mix(c,vec3(1.),.25);a=1.;}} color=vec4(c,a);return;}',
-    'vec3 n=normalize(cross(dFdx(pos),dFdy(pos))); if(n.y<0.) n=-n;',
+    'vec3 ray=normalize(eye-pos); float path=depth/max(abs(ray.y),.001);',
+    'float absorbed=1.-exp(-.42*path);',
+    'float reflectance=.04+.96*pow(1.-clamp(abs(dot(ray,n)),0.,1.),5.);',
+    'float a=k==3u ? absorbed : mix(reflectance,1.,absorbed);',
+    'if((k==1u || k==2u || k==4u) && change>0.)a=mix(a,1.,.65*(1.-smoothstep(0.,change,depth)));',
+    'if(solidClasses==1)a=k==3u?.36:k==0u?.50:.94;',
+    'if(hasSelection==1){if(emphasis==0u)a*=.45;else c=mix(c,vec3(1.),.25);} color=vec4(c,a);return;}',
+    'if(n.y<0.) n=-n;',
     'float h=clamp((pos.y-elevation.x)/max(elevation.y-elevation.x,1.),0.,1.);',
     'vec3 albedo=mix(vec3(.43,.53,.46),vec3(.85,.84,.69),h); float shade=.52+.67*max(0.,dot(n,normalize(vec3(-.48,.77,-.42))));',
     'float v=(pos.y+originY)/contour;float width=fwidth(v);float dist=abs(fract(v+.5)-.5);',
@@ -313,7 +318,7 @@ function createGPU() {
   gl.useProgram(program);
   const uniform = Object.fromEntries([
     'eye', 'rightAxis', 'upAxis', 'backAxis', 'lens', 'clip', 'layer', 'rowSize', 'marked', 'elevation', 'opacity',
-    'originY', 'contour', 'hasSelection', 'focus', 'focusRadius', 'cutDirection', 'classMask', 'colorBasins', 'activeBasin', 'basinStates', 'otherAreas', 'showMinor'
+    'originY', 'contour', 'hasSelection', 'focus', 'focusRadius', 'cutDirection', 'classMask', 'solidClasses', 'colorBasins', 'activeBasin', 'basinStates', 'otherAreas', 'showMinor'
   ].map(k => [k, gl.getUniformLocation(program, k)]));
   const rowSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
   gl.uniform1i(uniform.rowSize, rowSize);
@@ -516,6 +521,7 @@ function createGPU() {
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.uniform1i(uniform.layer, 1);
       gl.uniform1i(uniform.classMask, shownClasses());
+      gl.uniform1i(uniform.solidClasses, Number($('solid-classes').checked));
       gl.bindVertexArray(wetVA);
       for (const t of chunks)
         if (t.water[1]) gl.drawArrays(gl.TRIANGLES, ...t.water);
@@ -951,6 +957,7 @@ function focusCatchment() {
 }
 $('focus-catchment').onclick = focusCatchment;
 waterClasses.forEach((_, id) => $('class-' + id).onchange = updateSurface);
+$('solid-classes').onchange = redraw;
 $('show-network').onchange = redraw;
 $('show-pipes').onchange = redraw;
 $('pipes').onchange = () => selectPipe($('pipes').value === '' ? null : Number($('pipes').value));
@@ -960,7 +967,7 @@ async function request(url) {
   return res;
 }
 function installScene(next, resetCamera) {
-  if (next.format !== 7) throw Error('当前端口仍在运行旧版服务，请打开新版水系调试台。');
+  if (next.format !== 8) throw Error('当前端口仍在运行旧版服务，请打开新版水系调试台。');
   scene = next;
   scene.numberedCount=scene.catchments.filter(r=>r.number).length;
   scene.mainCount=scene.catchments.filter(r=>r.number && r.major_scale).length;
@@ -1001,7 +1008,7 @@ async function start() {
       pad(mm) + (ss ? ':' + pad(ss) : '');
   $('place').textContent = query.get('run') + '  /  群 ' + query.get('node') + '  /  岛 ' + query.get('island');
   const version = await fetch('/api/island/water/version', {signal: AbortSignal.timeout(15000)});
-  if (!version.ok || (await version.json()).format !== 7)
+  if (!version.ok || (await version.json()).format !== 8)
     throw Error('这个端口仍在运行旧版生成器。请打开新版调试台地址，或重新启动此端口的服务。');
   gpu = createGPU();
   let res = await request('/api/island/water?prepare=1&' + query);

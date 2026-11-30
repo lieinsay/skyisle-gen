@@ -29,10 +29,14 @@ std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Con
     if (channel_edges) channel_edges->clear();
     for (size_t i=0;i<area.size();++i) {
         if (area[i]<min_m2 || routes.receiver[i]<0) continue;
-        points.push_back({mesh.nodes[i].x,mesh.nodes[i].z,area[i]*1e-6,int(i)});
-        if (channel_edges) routes.receivers(int(i),[&](int to,double fraction) {
-            if (fraction>0.) channel_edges->push_back({int(i),to});
+        DrainagePoint station{mesh.nodes[i].x,mesh.nodes[i].z,area[i]*1e-6,int(i)};
+        int branch=0;
+        routes.receivers(int(i),[&](int to,double fraction) {
+            if (fraction<=0.) return;
+            station.downstream[branch++]=to;
+            if (channel_edges) channel_edges->push_back({int(i),to});
         });
+        points.push_back(station);
     }
     return points;
 }
@@ -114,8 +118,9 @@ void mark_local_channel_flow(const LocalMesh& mesh,const std::vector<DrainagePoi
         const std::vector<double>& flow,std::vector<WaterBedFace>& faces,LocalCatchments* survey) {
     if (flow.size()!=mesh.faces.size() || faces.size()!=mesh.triangles.size())
         throw std::invalid_argument("河道量测缺少同一网格的水面或边流量");
-    std::vector<bool> surveyed(mesh.nodes.size()), exchanging(mesh.cells.size());
-    for (const auto& point:channels) surveyed.at(point.vertex)=true;
+    std::vector<int> station(mesh.nodes.size(),-1);
+    for (int i=0;i<int(channels.size());++i) station.at(channels[i].vertex)=i;
+    std::vector<bool> exchanging(mesh.cells.size());
     for (size_t i=0;i<flow.size();++i) {
         if (flow[i]==0.) continue;
         const auto& edge=mesh.faces[i];
@@ -127,10 +132,20 @@ void mark_local_channel_flow(const LocalMesh& mesh,const std::vector<DrainagePoi
         const int ids[]={t.a,t.b,t.c};
         auto& face=faces[i];
         face.channel_flow=false;
-        if (!exchanging[t.cell] || face.kind==2) continue;
-        for (int k=0;k<3;++k)
-            if (surveyed[ids[k]] && face.v[k].stage>face.v[k].bed && face.v[k].bed>=face.retained_spill)
-                face.channel_flow=true;
+        if (!exchanging[t.cell] || face.kind!=1) continue;
+        // A wet corner touching a mapped river does not locate the entire
+        // neighbouring shelf in its channel. Seed only a positive wet length
+        // of an actual surveyed reach, then follow connected open water.
+        for (int k=0;k<3 && !face.channel_flow;++k) {
+            const int s=station[ids[k]];
+            if (s<0) continue;
+            const auto& branches=channels[s].downstream;
+            for (int other:{(k+1)%3,(k+2)%3}) {
+                if (ids[other]!=branches[0] && ids[other]!=branches[1]) continue;
+                OpenEdge edge{ids[k],ids[other],0};
+                if (clip_open_water(face,k,other,edge)) {face.channel_flow=true;break;}
+            }
+        }
     }
     std::vector<OpenEdge> edges;
     std::vector<int> parent;

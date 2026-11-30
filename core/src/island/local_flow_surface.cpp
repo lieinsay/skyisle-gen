@@ -1,10 +1,12 @@
 #include "skyisle/island/local_watershed.hpp"
+#include "skyisle/island/local_lakes.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace skyisle::island {
 namespace {
@@ -14,7 +16,10 @@ struct SurfaceCell {
     double flat_error=0, slope_error=0, downhill_drop=0;
     double outgoing_flux=0, outgoing_flux_drop=0;
     double transport_x=0, transport_z=0, outlet_bed=std::numeric_limits<double>::infinity();
-    bool inflow=false, broken_exchange=false;
+    double upper_stage=-std::numeric_limits<double>::infinity();
+    double inlet_q=0,outlet_q=0;
+    int inlet_node=-1,outlet_node=-1;
+    bool inflow=false, broken_exchange=false,retained=false;
     std::vector<int> dry_crests;
 };
 
@@ -43,6 +48,248 @@ void observe(SurfaceCell& cell, const SurfaceCell& other, double dh, double flux
     cell.transport_x+=flux*(other.x-cell.x);
     cell.transport_z+=flux*(other.z-cell.z);
     if (flux>0 && slope_drop<0) cell.downhill_drop=std::max(cell.downhill_drop,-dh);
+}
+
+bool throughflow(const SurfaceCell& c) {
+    return !c.retained && c.inflow && c.outgoing_flux_drop>c.mean_depth*c.outgoing_flux;
+}
+
+// The transverse slope of a bank is not a downstream water-surface slope.
+// Fit a longitudinal plane only where the actual PL bed rises on *both*
+// sides of a descending edge and measured transport follows that valley.
+void reconstruct_valleys(const LocalMesh& m,const std::vector<SurfaceCell>& cells,
+        const std::vector<double>& volume,std::vector<WaterBedFace>& faces) {
+    struct Grade { double x=0,z=0,weight=0; };
+    std::vector<Grade> grades(cells.size());
+    std::vector<int> first(m.edges.size(),-1);
+    for (int ti=0;ti<int(m.triangles.size());++ti) {
+        const auto& t=m.triangles[ti];
+        const int ids[]={t.a,t.b,t.c};
+        for (int k=0;k<3;++k) {
+            const int u=ids[k],v=ids[(k+1)%3];
+            const auto begin=m.adjacent.begin()+m.offsets[u],end=m.adjacent.begin()+m.offsets[u+1];
+            const auto it=std::find(begin,end,v);
+            if (it==end) throw std::invalid_argument("valley surface: missing bed edge");
+            int& incident=first[m.edge_index[it-m.adjacent.begin()]];
+            if (incident<0) {incident=3*ti+k;continue;}
+            const int other=incident/3;
+            if (!throughflow(cells[t.cell]) && !throughflow(cells[m.triangles[other].cell])) continue;
+            const auto &a=faces[ti].v[k],&b=faces[ti].v[(k+1)%3];
+            const double dx=b.x-a.x,dz=b.z-a.z,length2=dx*dx+dz*dz;
+            const double rise=b.bed-a.bed;
+            if (!rise || length2<=0) continue;
+            const double gx=rise*dx/length2,gz=rise*dz/length2;
+            const auto bank=[&](const WaterBedVertex& p) {
+                return p.bed-a.bed-gx*(p.x-a.x)-gz*(p.z-a.z);
+            };
+            const double relief=std::min(bank(faces[ti].v[(k+2)%3]),bank(faces[other].v[(incident%3+2)%3]));
+            const double roundoff=128*std::numeric_limits<double>::epsilon()*std::max({1.,std::abs(a.bed),std::abs(b.bed)});
+            if (relief<=roundoff) continue;
+            const auto accumulate=[&](int cell) {
+                const auto& c=cells[cell];
+                if (!throughflow(c) || relief<=c.mean_depth || gx*c.transport_x+gz*c.transport_z>=0) return;
+                auto& g=grades[cell];
+                const double weight=std::sqrt(length2)*relief;
+                g.x+=weight*gx;g.z+=weight*gz;g.weight+=weight;
+            };
+            accumulate(t.cell);
+            if (m.triangles[other].cell!=t.cell) accumulate(m.triangles[other].cell);
+        }
+    }
+    for (size_t i=0;i<grades.size();++i) {
+        const auto& c=cells[i];
+        auto& g=grades[i];
+        // At a bend the incoming and outgoing sections may lie against the
+        // same bank. Their low stations are stronger evidence of the path
+        // than averaging unrelated creases elsewhere in a compound control.
+        const auto& tris=m.cells[i].triangles;
+        if (throughflow(c) && c.broken_exchange && c.inlet_node>=0 && c.outlet_node>=0 && c.inlet_node!=c.outlet_node &&
+            (g.weight || std::any_of(tris.begin(),tris.end(),[&](int t){return faces[t].kind==1;}))) {
+            const auto &a=m.nodes[c.inlet_node],&b=m.nodes[c.outlet_node];
+            const auto begin=m.adjacent.begin()+m.offsets[c.inlet_node],end=m.adjacent.begin()+m.offsets[c.inlet_node+1];
+            const double dx=b.x-a.x,dz=b.z-a.z,drop=(a.rock+a.soil)-(b.rock+b.soil);
+            if (drop>0 && std::find(begin,end,c.outlet_node)!=end) {
+                const double gx=-drop*dx/(dx*dx+dz*dz),gz=-drop*dz/(dx*dx+dz*dz);
+                double low=std::numeric_limits<double>::infinity(),high=-low;
+                bool bank=false;
+                for (int ti:tris) for (const auto& v:faces[ti].v) {
+                    const double residual=v.bed-c.gx*(v.x-a.x)-c.gz*(v.z-a.z);
+                    low=std::min(low,residual);high=std::max(high,residual);
+                    bank|=v.bed-(a.rock+a.soil)-gx*(v.x-a.x)-gz*(v.z-a.z)>c.mean_depth;
+                }
+                // A planar hillside can also have a high corner on one side of
+                // an oblique transect. It has no resolved bank or cross-slope break.
+                if (bank && (g.weight || high-low>c.mean_depth)) g={gx,gz,1};
+            }
+        }
+        if (!g.weight) continue;
+        const auto tilt=[&](double x,double z){return (g.x*(x-c.x)+g.z*(z-c.z))/g.weight;};
+        double lo=std::numeric_limits<double>::infinity(),hi=-lo;
+        for (int ti:m.cells[i].triangles) for (const auto& p:faces[ti].v) {
+            const double bed=p.bed-tilt(p.x,p.z);
+            lo=std::min(lo,bed);hi=std::max(hi,bed);
+        }
+        hi+=c.mean_depth;
+        for (int step=0;step<48;++step) {
+            const double mid=(lo+hi)*.5;
+            double inventory=0;
+            for (int ti:m.cells[i].triangles) {
+                std::array<double,3> d;
+                for (int k=0;k<3;++k) {
+                    const auto& p=faces[ti].v[k];
+                    d[k]=mid+tilt(p.x,p.z)-p.bed;
+                }
+                inventory+=m.triangles[ti].area*mean_positive(d);
+            }
+            if (inventory<volume[i]) lo=mid; else hi=mid;
+        }
+        const double h=(lo+hi)*.5;
+        bool crosses=false;
+        for (int fi:c.dry_crests) for (int v:{m.faces[fi].u,m.faces[fi].v}) {
+            const auto& n=m.nodes[v];crosses|=h+tilt(n.x,n.z)>n.rock+n.soil+1e-9;
+        }
+        if (crosses) continue;
+        for (int ti:m.cells[i].triangles) {
+            auto& face=faces[ti];
+            face.kind=1;
+            for (auto& p:face.v) p.stage=h+tilt(p.x,p.z);
+        }
+    }
+}
+
+struct InterfaceSection {
+    int triangle=-1,u=0,v=0;
+};
+
+InterfaceSection section_of(const LocalMesh& m,int cell,const LocalFace& edge) {
+    for (int ti:m.cells[cell].triangles) {
+        const auto& t=m.triangles[ti];const int ids[]={t.a,t.b,t.c};
+        int u=-1,v=-1;
+        for (int k=0;k<3;++k) {
+            if (ids[k]==edge.u) u=k;
+            if (ids[k]==edge.v) v=k;
+        }
+        if (u>=0 && v>=0) return {ti,u,v};
+    }
+    throw std::invalid_argument("flow surface: missing control interface");
+}
+
+// With a linear bed on an edge these are the exact positive section per unit
+// length and its inverse. A dry receiver contributes zero area, never a
+// negative column that could cancel the water crossing the measured section.
+double section_depth(double low,double high) {
+    if (high<=0) return 0;
+    if (low>=0) return (low+high)*.5;
+    return .5*high*(high/(high-low));
+}
+
+// Pin the shared section while conserving the accepted stock. Away from the
+// section keep the signed dry relief and scale the existing wet columns.
+// This preserves downstream wet low points. Reject a contact if the existing
+// mesh cannot carry that section with the water actually available.
+using PinnedStages=std::vector<std::pair<int,double>>;
+
+double pinned_stage(const PinnedStages& pins,int node) {
+    for (const auto& pin:pins) if (pin.first==node) return pin.second;
+    return -std::numeric_limits<double>::infinity();
+}
+
+bool fit_contact(const LocalMesh& m,int cell,const PinnedStages& pins,double target,double upper,
+        const std::vector<WaterBedFace>& faces,std::vector<WaterBedFace>& fitted) {
+    const auto& tris=m.cells[cell].triangles;
+    fitted.clear();
+    for (int ti:tris) fitted.push_back(faces[ti]);
+    const auto apply=[&](double scale) {
+        double inventory=0;
+        for (size_t j=0;j<tris.size();++j) {
+            const int ti=tris[j];const auto& t=m.triangles[ti];const int ids[]={t.a,t.b,t.c};
+            std::array<double,3> depths;
+            for (int k=0;k<3;++k) {
+                auto& p=fitted[j].v[k];
+                const double d=faces[ti].v[k].stage-p.bed;
+                const double pin=pinned_stage(pins,ids[k]);
+                p.stage=std::isfinite(pin)?pin:std::min(std::max(upper,faces[ti].v[k].stage),p.bed+(d>0?scale*d:d));
+                depths[k]=p.stage-p.bed;
+            }
+            inventory+=t.area*mean_positive(depths);
+        }
+        return inventory;
+    };
+    double lo=0,hi=1;
+    if (apply(lo)>target) return false;
+    double previous=0,stored=apply(hi);
+    while (stored<target) {
+        if (stored<=previous) return false;
+        previous=stored;hi*=2;stored=apply(hi);
+    }
+    for (int it=0;it<46;++it) {
+        const double mid=(lo+hi)*.5;
+        if (apply(mid)<target) lo=mid; else hi=mid;
+    }
+    const double actual=apply((lo+hi)*.5);
+    return std::abs(actual-target)<=1e-8+1e-10*target;
+}
+
+void join_flow_sections(const LocalMesh& m,const std::vector<SurfaceCell>& cells,const std::vector<double>& head,
+        const std::vector<double>& volume,const std::vector<double>& flux,std::vector<WaterBedFace>& faces) {
+    std::vector<int> open;
+    for (size_t i=0;i<m.faces.size();++i) {
+        const auto& f=m.faces[i];
+        if (f.b<0 || flux[i]==0 || !throughflow(cells[f.a]) || !throughflow(cells[f.b])) continue;
+        const double invert=std::min(m.nodes[f.u].rock+m.nodes[f.u].soil,m.nodes[f.v].rock+m.nodes[f.v].soil);
+        if (std::min(head[f.a],head[f.b])<=invert && std::max(head[f.a],head[f.b])>invert) open.push_back(int(i));
+    }
+    std::stable_sort(open.begin(),open.end(),[&](int a,int b){return std::abs(flux[a])>std::abs(flux[b]);});
+    std::unordered_map<int,PinnedStages> pinned;
+    std::vector<WaterBedFace> left,right;
+    for (int fi:open) {
+        const auto& e=m.faces[fi];
+        const auto a=section_of(m,e.a,e),b=section_of(m,e.b,e);
+        const auto& fa=faces[a.triangle];const auto& fb=faces[b.triangle];
+        if (fa.kind!=1 || fb.kind!=1) continue;
+        const auto &u=fa.v[a.u],&v=fa.v[a.v];
+        const double low=std::min(u.bed,v.bed),high=std::max(u.bed,v.bed);
+        const double da=section_depth(head[e.a]-high,head[e.a]-low),db=section_depth(head[e.b]-high,head[e.b]-low);
+        const double donor=head[flux[fi]>0?e.a:e.b];
+        // A banked longitudinal profile can already carry the flow. Do not turn
+        // it back into a horizontal shelf if both halves cover the donor opening.
+        const auto covers=[&](const WaterBedFace& f,const InterfaceSection& s) {
+            const auto &p=f.v[s.u],&q=f.v[s.v];
+            const double d0=p.stage-p.bed,d1=q.stage-q.bed;
+            if (donor>=high) return std::min(d0,d1)>0;
+            const double t=(donor-p.bed)/(q.bed-p.bed);
+            return (p.bed<q.bed?d0:d1)>0 && d0+(d1-d0)*t>=0;
+        };
+        if (donor<high && covers(fa,a) && covers(fb,b)) continue;
+        const auto distance=[&](int cell) {
+            const auto& c=m.cells[cell];
+            return std::abs((c.x-u.x)*(v.z-u.z)-(c.z-u.z)*(v.x-u.x));
+        };
+        const double wa=distance(e.b),wb=distance(e.a);
+        if (wa+wb==0) continue;
+        const double d=(wa*da+wb*db)/(wa+wb),relief=std::abs(u.bed-v.bed);
+        const double level=low+(2*d<relief?std::sqrt(2*d*relief):d+.5*relief);
+        auto lp=pinned[e.a],rp=pinned[e.b];
+        bool conflict=false;
+        for (int node:{e.u,e.v}) {
+            const double l=pinned_stage(lp,node),r=pinned_stage(rp,node);
+            if (std::isfinite(l) && std::isfinite(r) && l!=r) {conflict=true;break;}
+            const double h=std::isfinite(l)?l:std::isfinite(r)?r:level;
+            if (!std::isfinite(l)) lp.emplace_back(node,h);
+            if (!std::isfinite(r)) rp.emplace_back(node,h);
+        }
+        if (conflict) continue;
+        const auto barrier=[&](int cell) {
+            for (int closed:cells[cell].dry_crests) for (int n:{m.faces[closed].u,m.faces[closed].v})
+                if ((n==e.u || n==e.v) && pinned_stage(lp,n)>m.nodes[n].rock+m.nodes[n].soil) return true;
+            return false;
+        };
+        if (barrier(e.a) || barrier(e.b) || !fit_contact(m,e.a,lp,volume[e.a],cells[e.a].upper_stage,faces,left) ||
+            !fit_contact(m,e.b,rp,volume[e.b],cells[e.b].upper_stage,faces,right)) continue;
+        for (size_t j=0;j<left.size();++j) faces[m.cells[e.a].triangles[j]]=left[j];
+        for (size_t j=0;j<right.size();++j) faces[m.cells[e.b].triangles[j]]=right[j];
+        pinned[e.a]=std::move(lp);pinned[e.b]=std::move(rp);
+    }
 }
 
 // A supported pool face is submerged on both sides by more than the observed
@@ -116,7 +363,7 @@ void preserve_submerged_edges(const LocalMesh& m,const std::vector<double>& head
 }
 
 std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vector<double>& head,
-        const std::vector<double>& volume,const std::vector<double>& flux) {
+        const std::vector<double>& volume,const std::vector<double>& flux,const LocalBasinSurvey* basins) {
     if (head.size()!=m.cells.size() || volume.size()!=m.cells.size() || flux.size()!=m.faces.size())
         throw std::invalid_argument("flow surface: incomplete accepted state");
     auto result=local_faces(m,head);
@@ -130,6 +377,7 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
             continue;
         }
         auto& c=cells[i];
+        c.upper_stage=head[i];
         double original=0;
         for (int ti:m.cells[i].triangles) {
             const double area=m.triangles[ti].area;
@@ -164,6 +412,12 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
         if (q>0) cells[f.a].outlet_bed=std::min(cells[f.a].outlet_bed,lip);
         if (q<0 && f.b>=0) cells[f.b].outlet_bed=std::min(cells[f.b].outlet_bed,lip);
         if (f.b>=0 && volume[f.a]>0 && volume[f.b]>0 && q!=0) {
+            auto& from=cells[q>0?f.a:f.b];auto& to=cells[q>0?f.b:f.a];
+            const int low=ground(f.u)<=ground(f.v)?f.u:f.v;
+            if (std::abs(q)>from.outlet_q) {from.outlet_q=std::abs(q);from.outlet_node=low;}
+            if (std::abs(q)>to.inlet_q) {to.inlet_q=std::abs(q);to.inlet_node=low;}
+            cells[f.a].upper_stage=std::max(cells[f.a].upper_stage,head[f.b]);
+            cells[f.b].upper_stage=std::max(cells[f.b].upper_stage,head[f.a]);
             observe(cells[f.a],cells[f.b],head[f.b]-head[f.a],q);
             observe(cells[f.b],cells[f.a],head[f.a]-head[f.b],-q);
             if (std::min(head[f.a],head[f.b])<=lip) {
@@ -234,6 +488,16 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
         }
     }
     preserve_submerged_edges(m,head,result);
+    if (std::none_of(cells.begin(),cells.end(),throughflow)) return result;
+    LocalBasinSurvey measured;
+    if (!basins) {measured=survey_local_basins(m);basins=&measured;}
+    for (const auto& p:basins->patches) {
+        const double cap=std::min(p.spill,head[p.cell]);
+        for (int ti:p.triangles) for (const auto& v:result[ti].v)
+            if (v.bed<cap && volume[p.cell]>0) cells[p.cell].retained=true;
+    }
+    reconstruct_valleys(m,cells,volume,result);
+    join_flow_sections(m,cells,head,volume,flux,result);
     return result;
 }
 
