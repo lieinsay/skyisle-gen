@@ -19,6 +19,18 @@
 namespace nb=nanobind;
 using namespace skyisle;using namespace skyisle::island;
 namespace {
+nb::list lake_readings(const std::vector<RetainedLake>& lakes) {
+    nb::list result;
+    for (const auto& l:lakes) {
+        nb::dict row;
+        row["id"]=l.id; row["x"]=l.x; row["z"]=l.z; row["cells"]=l.cells;
+        row["level_m"]=l.level; row["spill_m"]=l.spill; row["bottom_m"]=l.bottom;
+        row["area_m2"]=l.area; row["volume_m3"]=l.volume;
+        row["bounds"]=std::array<double,4>{l.min_x,l.max_x,l.min_z,l.max_z};
+        result.append(row);
+    }
+    return result;
+}
 nb::dict exposed_rock_ledger(const RockDetailLedger& r) {
     nb::dict out;
     out["redistributed_m3"]=r.redistributed_m3;out["residual_m3"]=r.residual_m3;
@@ -502,17 +514,56 @@ void bind_local_watershed(nb::module_& module) {
                 auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow);
                 lakes=measure_local_lakes(mesh,survey_local_basins(mesh),water,faces);
             }
-            nb::list result;
-            for (const auto &l:lakes) {
-                nb::dict row;
-                row["id"]=l.id; row["x"]=l.x; row["z"]=l.z; row["cells"]=l.cells;
-                row["level_m"]=l.level; row["spill_m"]=l.spill; row["bottom_m"]=l.bottom;
-                row["area_m2"]=l.area; row["volume_m3"]=l.volume;
-                row["bounds"]=std::array<double,4>{l.min_x,l.max_x,l.min_z,l.max_z};
-                result.append(row);
-            }
-            return result;
+            return lake_readings(lakes);
         })
+        .def("water_view_surface",[](const LocalMesh& mesh,nb::handle config,nb::handle heads,
+                                     nb::handle volumes,nb::handle fluxes) {
+            Config scratch;
+            const auto& cfg=cfg_of(config,scratch);
+            const bool observed=!heads.is_none();
+            LocalWaterResult water;
+            std::vector<double> flow;
+            if (observed) {
+                water.moment_stage=anyvec<double>(heads);
+                water.moment_volume=anyvec<double>(volumes);
+                flow=anyvec<double>(fluxes);
+            }
+            std::vector<double> depth,spill;
+            std::vector<uint8_t> kinds;
+            std::vector<int> bodies,indices;
+            std::vector<RetainedLake> lakes;
+            {
+                nb::gil_scoped_release release;
+                std::vector<std::array<int,2>> edges;
+                const auto channels=survey_local_channels(mesh,cfg,&edges);
+                for (const auto& e:edges) indices.insert(indices.end(),e.begin(),e.end());
+                if (observed) {
+                    auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow);
+                    lakes=measure_local_lakes(mesh,survey_local_basins(mesh),water,faces,&bodies);
+                    mark_local_channel_flow(mesh,channels,flow,faces);
+                    depth.reserve(faces.size()*3); spill.reserve(faces.size()); kinds.reserve(faces.size());
+                    for (const auto& f:faces) {
+                        for (const auto& v:f.v) depth.push_back(v.stage-v.bed);
+                        spill.push_back(f.retained_spill);
+                        kinds.push_back(uint8_t(surface_water_class(f,std::numeric_limits<double>::infinity())));
+                    }
+                }
+            }
+            const size_t count=kinds.size(), edges=indices.size()/2;
+            nb::dict result;
+            result["depth"]=to_np(std::move(depth),{count,3});
+            result["kind"]=to_np(std::move(kinds),{count});
+            result["spill"]=to_np(std::move(spill),{count});
+            result["body"]=to_np(std::move(bodies),{count});
+            result["channels"]=to_np(std::move(indices),{edges,2});
+            std::vector<double> readings;
+            readings.reserve(lakes.size()*5);
+            for (const auto& l:lakes)
+                readings.insert(readings.end(),{double(l.id),l.area,l.volume,l.spill,l.bottom});
+            result["lakes"]=to_np(std::move(readings),{lakes.size(),5});
+            result["lake_area_m2"]=LAKE_AREA_M2;
+            return result;
+        },nb::arg("config"),nb::arg("stage").none(),nb::arg("volume").none(),nb::arg("flow").none())
         .def("flow_surface_geometry",[](const LocalMesh&m,nb::handle heads,nb::handle volumes,nb::handle fluxes){
             const auto h=anyvec<double>(heads),v=anyvec<double>(volumes),q=anyvec<double>(fluxes);
             std::vector<WaterBedFace> faces;

@@ -22,6 +22,6 @@ struct LocalBasinSurvey {
 LocalBasinSurvey survey_local_basins(const LocalMesh &mesh);
 // 按接受的水头截取溢口以下库存，跨过同一条湿边才合并。标记确定在湖内的源面。
 std::vector<RetainedLake> measure_local_lakes(const LocalMesh &mesh, const LocalBasinSurvey &survey,
-        const LocalWaterResult &water, std::vector<WaterBedFace> &faces);
+        const LocalWaterResult &water, std::vector<WaterBedFace> &faces, std::vector<int> *face_bodies=nullptr);
 
 }

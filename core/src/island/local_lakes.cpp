@@ -54,10 +54,13 @@ LocalBasinSurvey survey_local_basins(const LocalMesh &mesh) {
 }
 
 std::vector<RetainedLake> measure_local_lakes(const LocalMesh &mesh, const LocalBasinSurvey &survey,
-        const LocalWaterResult &water, std::vector<WaterBedFace> &faces) {
+        const LocalWaterResult &water, std::vector<WaterBedFace> &faces, std::vector<int> *face_bodies) {
     if (faces.size()!=mesh.triangles.size() || water.moment_volume.size()!=mesh.cells.size() ||
             water.moment_stage.size()!=mesh.cells.size()) throw std::invalid_argument("湖泊量测缺少当前源面或库存");
     const size_t n=survey.patches.size();
+    std::vector<int> local_ids;
+    auto &face_ids=face_bodies ? *face_bodies : local_ids;
+    face_ids.assign(faces.size(),-1);
     std::vector<int> parent(n);
     std::iota(parent.begin(),parent.end(),0);
     const auto root=[&](int k) {
@@ -103,6 +106,7 @@ std::vector<RetainedLake> measure_local_lakes(const LocalMesh &mesh, const Local
                 sample_depth.push_back(0.);
             }
             auto &lake=bodies[id];
+            face_ids[ti]=id;
             if (!counted) {++lake.cells; counted=true;}
             for (const auto &part:wet) {
                 const auto &a=part.v[0],&b=part.v[1],&c=part.v[2];
@@ -129,6 +133,8 @@ std::vector<RetainedLake> measure_local_lakes(const LocalMesh &mesh, const Local
             }
         }
     }
+    for (size_t i=0;i<faces.size();++i)
+        faces[i].small_basin=face_ids[i]>=0 && bodies[face_ids[i]].area<LAKE_AREA_M2;
     return bodies;
 }
 }

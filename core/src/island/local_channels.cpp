@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace skyisle::island {
 
-std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config) {
+std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config,
+        std::vector<std::array<int,2>>* channel_edges) {
     std::vector<double> ground,area;
     ground.reserve(mesh.nodes.size());
     area.reserve(mesh.nodes.size());
@@ -18,11 +20,38 @@ std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Con
     for (auto i=routes.order.rbegin();i!=routes.order.rend();++i) routes.deliver(*i,area[*i],area);
     const double min_m2=config.get("hydro.stream_min_km2")*1e6;
     std::vector<DrainagePoint> points;
+    if (channel_edges) channel_edges->clear();
     for (size_t i=0;i<area.size();++i) {
         if (area[i]<min_m2 || routes.receiver[i]<0) continue;
-        points.push_back({mesh.nodes[i].x,mesh.nodes[i].z,area[i]*1e-6});
+        points.push_back({mesh.nodes[i].x,mesh.nodes[i].z,area[i]*1e-6,int(i)});
+        if (channel_edges) routes.receivers(int(i),[&](int to,double fraction) {
+            if (fraction>0.) channel_edges->push_back({int(i),to});
+        });
     }
     return points;
+}
+
+void mark_local_channel_flow(const LocalMesh& mesh,const std::vector<DrainagePoint>& channels,
+        const std::vector<double>& flow,std::vector<WaterBedFace>& faces) {
+    if (flow.size()!=mesh.faces.size() || faces.size()!=mesh.triangles.size())
+        throw std::invalid_argument("河道量测缺少同一网格的水面或边流量");
+    std::vector<bool> surveyed(mesh.nodes.size()), exchanging(mesh.cells.size());
+    for (const auto& point:channels) surveyed.at(point.vertex)=true;
+    for (size_t i=0;i<flow.size();++i) {
+        if (flow[i]==0.) continue;
+        const auto& edge=mesh.faces[i];
+        exchanging[edge.a]=true;
+        if (edge.b>=0) exchanging[edge.b]=true;
+    }
+    for (size_t i=0;i<faces.size();++i) {
+        const auto& t=mesh.triangles[i];
+        const int ids[]={t.a,t.b,t.c};
+        auto& face=faces[i];
+        face.channel_flow=false;
+        if (!exchanging[t.cell]) continue;
+        for (int k=0;k<3;++k)
+            if (surveyed[ids[k]] && face.v[k].stage>face.v[k].bed) face.channel_flow=true;
+    }
 }
 
 namespace {
