@@ -178,7 +178,10 @@ let run = q.get('run') || 'seed42', node = +(q.get('node') || 0), year = +(q.get
 let selectedIsland = +(q.get('island') || 0), waterDay = q.has('day') ? Number(q.get('day')) : null;
 const waterSeconds = +(q.get('seconds') || 27000);
 function waterParams() {
-  return new URLSearchParams({run, node, island:selectedIsland, year, day:waterDay ?? 85, seconds:waterSeconds});
+  const params = new URLSearchParams({run, node, island:selectedIsland, year, day:waterDay ?? 85, seconds:waterSeconds});
+  if (run===q.get('run') && node===Number(q.get('node')) && selectedIsland===Number(q.get('island')) && year===Number(q.get('year')))
+    for (const key of ['catchment','outlet','areas','minor']) if (q.has(key)) params.set(key,q.get(key));
+  return params;
 }
 function updateWaterDay() {
   waterDay = day;

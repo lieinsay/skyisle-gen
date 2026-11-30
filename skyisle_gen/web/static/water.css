@@ -218,6 +218,13 @@ button:disabled {
 }
 .sample.channel-line { border-color: #d6d18e; border-top-width: 1px; }
 .surface-types { margin: 0 0 8px 20px; }
+.catchments label { display: block; margin: 7px 0; font-size: 12px; }
+.catchments select { margin: 0; }
+.catchments p { margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+#focus-catchment, #all-water { margin-top: 8px; padding: 4px 10px; }
+.wet-note { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.wet-note summary { cursor: pointer; }
+.wet-note p { margin: 5px 0; }
 #find-lake { display: block; margin: 8px 0; padding: 4px 10px; }
 .swatch { width: 12px; height: 9px; border-radius: 2px; }
 .swatch.river { background: #38ded8; }

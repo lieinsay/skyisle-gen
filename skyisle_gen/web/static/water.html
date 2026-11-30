@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>岛屿水系 3D 透视 · 舟渚</title>
-<link rel="stylesheet" href="/water.css"><script defer src="/water.js"></script>
+<link rel="stylesheet" href="/water.css"><script defer src="/water-catchments.js"></script><script defer src="/water.js"></script>
 </head>
 <body>
 <header><a id="back" href="/island.html">‹ 岛群调试台</a><span class="divider"></span><span id="place"></span></header>
@@ -22,15 +22,27 @@
       <div class="stage-foot"><span id="scale"></span><span id="cutaway" hidden>局部剖视 · 已切去前方地形</span><span>左键旋转 · 右键平移 · 滚轮缩放 · 双指平移或缩放</span></div>
     </section>
     <aside>
+      <section class="catchments"><h2>汇水分区</h2>
+        <label for="catchments">选择区域，或点击岛上的地面和水面</label>
+        <select id="catchments" disabled><option value="0">全岛流域</option></select>
+        <label><input id="show-catchments" type="checkbox" checked> 汇水分区着色</label>
+        <label><input id="show-minor" type="checkbox"> 展开小河集水区<span id="minor-total"></span></label>
+        <p id="catchment-info" class="muted" aria-live="polite"></p>
+        <button id="focus-catchment" hidden>定位所选流域</button>
+      </section>
       <section class="layers"><h2>水域图层</h2>
         <label><input id="show-surface" type="checkbox" checked> 当刻地表水</label>
         <div class="surface-types">
           <label><input id="class-1" type="checkbox" checked><i class="swatch river"></i> 河道流水</label>
           <label><input id="class-2" type="checkbox" checked><i class="swatch lake"></i> 湖盆蓄水（≥ 8 公顷）</label>
-          <label><input id="class-4" type="checkbox"><i class="swatch basin"></i> 小型洼地蓄水</label>
-          <label><input id="class-3" type="checkbox"><i class="swatch runoff"></i> 坡面径流</label>
-          <label><input id="class-0" type="checkbox"><i class="swatch other"></i> 其他地表水</label>
+          <label><input id="class-4" type="checkbox" checked><i class="swatch basin"></i> 小型洼地蓄水</label>
+          <label><input id="class-3" type="checkbox" checked><i class="swatch runoff"></i> 坡面径流</label>
+          <label><input id="class-0" type="checkbox" checked><i class="swatch other"></i> 其他地表水</label>
         </div>
+        <button id="all-water" hidden>显示全部水面类型</button>
+        <details class="wet-note"><summary>为什么水面会分块？</summary>
+          <p>水位高于床面的地方才有水。一个单元只淹到低角时，图上会留下很小的湿斑。只勾选一种类型时，与它相接的其他水面也会隐藏。</p>
+        </details>
         <button id="find-lake" disabled>定位湖盆</button>
         <label><input id="show-network" type="checkbox" checked> 地形河网（含干段）</label>
         <label><input id="show-pipes" type="checkbox"> 地下通路</label>

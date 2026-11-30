@@ -37,6 +37,7 @@ def publish_view(target, selection, load, report):
 
 CELL = struct.Struct("<dddI")
 BODY = struct.Struct("<5d")
+VIEW_FORMAT = 7
 
 
 def write_cell_readings(path, faces, frame):
@@ -102,6 +103,9 @@ def flow_tracer(topology, frame):
 
 
 def export_view(directory, selection, source, report):
+    from .. import _core
+    if getattr(_core, "WATER_VIEW_FORMAT", None) != VIEW_FORMAT:
+        raise ValueError("请用当前生成器的 core/build.py 重新编译流域视图扩展")
     mesh, frame, records, provenance, config = source(report)
     report("正在按成熟河路、湖盆溢口和当刻湿边划分水域")
     topo = mesh.view_mesh()
@@ -124,6 +128,10 @@ def export_view(directory, selection, source, report):
     fields = ("moment_stage", "moment_volume", "moment_flow")
     missing = [key for key in fields if key not in frame]
     surface = mesh.water_view_surface(config, *(frame.get(key) if not missing else None for key in fields))
+    catchments = surface["catchments"]
+    for number, region in enumerate(catchments, 1):
+        region["id"] = number
+        region["outlet"] = xyz[region["outlet_node"]].tolist()
     bodies = surface["lakes"]
     large = bodies[:, 1] >= surface["lake_area_m2"]
     bodies.astype("<f8", copy=False).tofile(directory/"bodies.bin")
@@ -131,6 +139,8 @@ def export_view(directory, selection, source, report):
     if not missing:
         write_cell_readings(directory/"cells.bin", topo["faces"], frame)
     water_at = 0
+    split_shores = 0
+    shore_depths = []
     report("正在分块写入地形、当刻湿面与地形河网")
     with gzip.open(directory/"terrain.gz", "wb", compresslevel=1) as land, \
             gzip.open(directory/"surface.gz", "wb", compresslevel=1) as water:
@@ -152,7 +162,8 @@ def export_view(directory, selection, source, report):
                     entry["vertex"] = vertices[wet]
                     entry["depth"] = depth[wet]
                     ids = idx[wet]
-                    # 三个角点共用单元、类别/湖体与溢口，各记录一次。溢口相对本岛原点保存。
+                    # 各角点的水深以及湖口高差都先用源 double 相减，再转成 f32。
+                    # 先舍入两份高程会在近平坦湖口截断真实共享湿边。
                     entry["meta"][:, 0] = tri[ids, 3]
                     body = surface["body"][ids]
                     # 湖口跨界面还需携带溢口内侧的面积档。
@@ -160,7 +171,14 @@ def export_view(directory, selection, source, report):
                     measured = body >= 0
                     lake_bit[measured] = large[body[measured]].astype(np.uint32)*8
                     entry["meta"][:, 1] = (body+1)*16 + lake_bit + surface["kind"][ids]
-                    entry["meta"][:, 2] = (surface["spill"][ids]-origin[1]).astype("<f4").view("<u4")
+                    spill = surface["spill"][ids]
+                    split = np.isfinite(spill)
+                    entry["meta"][:, 2] = 0xffffffff
+                    if np.any(split):
+                        end_split = split_shores + int(split.sum())
+                        entry["meta"][split, 2] = np.arange(split_shores, end_split, dtype="<u4")
+                        shore_depths.append((spill[split,None]-xyz[tri[ids[split], :3], 1]).astype("<f4"))
+                        split_shores = end_split
                     water.write(entry.data)
                     chunk["water"][1] = entry.size
                     water_at += entry.size
@@ -169,6 +187,9 @@ def export_view(directory, selection, source, report):
             chunks.append(chunk)
         write_array(land, coast, "<u4")
         write_array(land, surface["channels"], "<u4")
+        write_array(land, surface["vertex_catchment"], "<u4")
+        for values in shore_depths:
+            write_array(water, values, "<f4")
 
     pipes = []
     for i, item in enumerate(records):
@@ -192,13 +213,15 @@ def export_view(directory, selection, source, report):
                 if pipes and any(p[field] is None for p in pipes)]
     info = dict(**selection, source=provenance, missing=missing, origin=origin.tolist(),
                 bounds=[low.tolist(), high.tolist()], points=len(xyz), triangles=len(tri), coast_edges=len(coast),
-                format=3, channel_edges=len(surface["channels"]), lake_count=int(large.sum()),
+                format=VIEW_FORMAT, catchments=catchments, channel_edges=len(surface["channels"]), lake_count=int(large.sum()),
                 small_basin_count=int(len(bodies)-large.sum()),
-                water_vertices=water_at, cell_count=topo["cell_count"], chunks=chunks, pipes=pipes)
+                water_vertices=water_at, split_shores=split_shores, cell_count=topo["cell_count"], chunks=chunks, pipes=pipes)
     (directory/"scene.json").write_text(json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf8")
 
 
 class WaterViews:
+    format = VIEW_FORMAT
+
     def __init__(self, out, catalog_path=None, cache=None):
         self.out = Path(out)
         self.cache = Path(cache) if cache else self.out/".water-views"
