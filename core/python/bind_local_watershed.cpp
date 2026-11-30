@@ -163,7 +163,7 @@ void watershed_sediment_fields(nb::dict& fields, const LocalSolidLedger& ledger)
 }
 
 void bind_local_watershed(nb::module_& module) {
-    module.attr("WATER_VIEW_FORMAT")=6;
+    module.attr("WATER_VIEW_FORMAT")=7;
     module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
         const auto s=anyvec<double>(station),x=anyvec<double>(lateral),z=anyvec<double>(bed);
@@ -568,6 +568,10 @@ void bind_local_watershed(nb::module_& module) {
                 nb::dict item;
                 item["outlet_node"]=region.outlet;
                 item["channel_rank"]=region.channel_rank;
+                item["major_scale"]=region.major_scale;
+                item["stream_order"]=region.stream_order;
+                item["headwaters"]=region.headwaters;
+                item["longest_channel_m"]=region.longest_channel_m;
                 item["number"]=region.flowing_edges>0 ? region.channel_rank : 0;
                 if (observed) item["flowing_edges"]=region.flowing_edges;
                 else item["flowing_edges"]=nb::none();

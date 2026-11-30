@@ -19,9 +19,12 @@ std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Con
         area.push_back(v.area);
     }
     const auto routes=config.get("local.facet_flow",0)!=0 ? local_facet_routes(mesh,ground) : local_routes(mesh,ground);
-    if (catchments) *catchments=delineate_local_catchments(mesh,routes);
     for (auto i=routes.order.rbegin();i!=routes.order.rend();++i) routes.deliver(*i,area[*i],area);
     const double min_m2=config.get("hydro.stream_min_km2")*1e6;
+    if (catchments) {
+        *catchments=delineate_local_catchments(mesh,routes);
+        rank_catchment_channels(mesh,routes,area,min_m2,*catchments);
+    }
     std::vector<DrainagePoint> points;
     if (channel_edges) channel_edges->clear();
     for (size_t i=0;i<area.size();++i) {
@@ -30,13 +33,6 @@ std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Con
         if (channel_edges) routes.receivers(int(i),[&](int to,double fraction) {
             if (fraction>0.) channel_edges->push_back({int(i),to});
         });
-    }
-    if (catchments) {
-        std::vector<bool> has_channel(catchments->regions.size());
-        for (const auto& point:points) has_channel[catchments->vertex_id[point.vertex]-1]=true;
-        int number=0;
-        for (size_t i=0;i<has_channel.size();++i)
-            if (has_channel[i]) catchments->regions[i].channel_rank=++number;
     }
     return points;
 }

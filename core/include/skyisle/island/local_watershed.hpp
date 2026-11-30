@@ -80,12 +80,17 @@ struct LocalCatchment {
     double area_m2=0,wet_area_m2=0;
     int channel_rank=0; // 按面积预留的河网顺序；只有当刻存在实测过水河段才显示编号。
     int flowing_edges=0;
+    int stream_order=0,headwaters=0;
+    double longest_channel_m=0;
+    bool major_scale=false;
 };
 struct LocalCatchments {
     std::vector<int> vertex_id; // 各顶点所属出口分区的下标加一，包含直排坡面。
     std::vector<LocalCatchment> regions;
 };
 LocalCatchments delineate_local_catchments(const LocalMesh& mesh,const LocalRoute& routes);
+void rank_catchment_channels(const LocalMesh& mesh,const LocalRoute& routes,const std::vector<double>& contributing_m2,
+        double min_m2,LocalCatchments& survey);
 void measure_catchment_wet_area(const LocalMesh& mesh,const std::vector<WaterBedFace>& faces,LocalCatchments& survey);
 std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config,
         std::vector<std::array<int,2>>* channel_edges=nullptr,LocalCatchments* catchments=nullptr);

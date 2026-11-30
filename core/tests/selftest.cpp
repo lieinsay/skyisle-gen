@@ -53,6 +53,29 @@ static int fails = 0;
 
 int main() try {
     {
+        // 两个大集水区、两个小集水区；各有一棵三级分支树和一条无支流的小河。
+        using namespace island;
+        LocalMesh mesh; LocalRoute routes;
+        const std::vector<double> areas={100.,90.,10.,9.};
+        for (size_t g=0;g<areas.size();++g) {
+            const int first=int(mesh.nodes.size());
+            const std::vector<int> receiver=g%2 ? std::vector<int>{-1,0} : std::vector<int>{-1,0,1,1,2,2,3,3};
+            for (int i=0;i<int(receiver.size());++i) {
+                LocalNode node; node.x=double(first+i); node.area=areas[g]/receiver.size(); node.boundary=i==0;
+                mesh.nodes.push_back(node);
+                routes.order.push_back(first+i);
+                routes.receiver.push_back(i ? first+receiver[i] : -1);
+            }
+        }
+        auto survey=delineate_local_catchments(mesh,routes);
+        rank_catchment_channels(mesh,routes,std::vector<double>(mesh.nodes.size(),1.),.5,survey);
+        CHECK(survey.regions[0].stream_order==3 && survey.regions[0].headwaters==4 && survey.regions[0].major_scale);
+        CHECK(survey.regions[0].longest_channel_m==7.);
+        CHECK(survey.regions[1].stream_order==1 && !survey.regions[1].major_scale);
+        CHECK(survey.regions[2].stream_order==3 && !survey.regions[2].major_scale);
+        CHECK(survey.regions[3].channel_rank==4 && !survey.regions[3].major_scale);
+    }
+    {
         using namespace island;
         LocalMesh mesh;
         mesh.nodes.resize(3); mesh.triangles={{0,1,2,0,.5}};

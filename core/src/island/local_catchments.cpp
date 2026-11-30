@@ -1,5 +1,7 @@
 #include "skyisle/island/local_watershed.hpp"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace skyisle::island {
@@ -31,6 +33,32 @@ LocalCatchments delineate_local_catchments(const LocalMesh& mesh,const LocalRout
 }
 
 namespace {
+// 面积已按降序排列。在不同面积之间选择使两组组内离差平方和最小的切分。
+// 无可区分的面积级时保留同一档，绝不按名额拆开相等的值。
+size_t upper_area_band(const std::vector<LocalCatchment*>& ranked) {
+    struct Spread {
+        size_t n=0;
+        double mean=0,m2=0;
+        double add(double x) {
+            const double delta=x-mean;
+            mean+=delta/double(++n);
+            m2+=delta*(x-mean);
+            return m2;
+        }
+    };
+    const size_t n=ranked.size();
+    std::vector<double> suffix(n+1);
+    Spread lower,upper;
+    for (size_t i=n;i>0;--i) suffix[i-1]=lower.add(ranked[i-1]->area_m2);
+    double best=std::numeric_limits<double>::infinity();
+    size_t cut=n;
+    for (size_t i=1;i<n;++i) {
+        const double loss=upper.add(ranked[i-1]->area_m2)+suffix[i];
+        if (ranked[i-1]->area_m2>ranked[i]->area_m2 && loss<best) {best=loss;cut=i;}
+    }
+    return cut;
+}
+
 // 线性三角面截取正水深的水平面积份额。岸线恰好经过角点或整条边时也适用。
 double wet_fraction(std::array<double,3> d) {
     std::sort(d.begin(),d.end());
@@ -41,6 +69,49 @@ double wet_fraction(std::array<double,3> d) {
     const double first=b/(b-a);
     return first+(1.-first)*(c/(c-a));
 }
+}
+
+void rank_catchment_channels(const LocalMesh& mesh,const LocalRoute& routes,const std::vector<double>& contributing_m2,
+        double min_m2,LocalCatchments& survey) {
+    struct Branch {
+        int max_order=0,heads=0;
+        bool tied=false;
+        double length=0;
+        int order() const { return max_order==0 ? 1 : max_order+int(tied); }
+    };
+    std::vector<Branch> branches(mesh.nodes.size());
+    std::vector<bool> has_channel(survey.regions.size());
+    // 只沿主接收边累计可连续追到出口的调查河路；分出又汇回的水股不能重复升阶。
+    for (auto it=routes.order.rbegin();it!=routes.order.rend();++it) {
+        const int v=*it,next=routes.receiver[v],index=survey.vertex_id[v]-1;
+        const auto& branch=branches[v];
+        if (next<0) {
+            auto& r=survey.regions[index];
+            r.stream_order=branch.heads ? branch.order() : 0;
+            r.headwaters=branch.heads; r.longest_channel_m=branch.length;
+            continue;
+        }
+        if (contributing_m2[v]<min_m2) continue;
+        has_channel[index]=true;
+        auto& downstream=branches[next];
+        const int order=branch.order();
+        if (order>downstream.max_order) {downstream.max_order=order;downstream.tied=false;}
+        else if (order==downstream.max_order) downstream.tied=true;
+        downstream.heads+=std::max(1,branch.heads);
+        const auto &a=mesh.nodes[v],&b=mesh.nodes[next];
+        downstream.length=std::max(downstream.length,branch.length+std::hypot(a.x-b.x,a.z-b.z));
+    }
+    std::vector<LocalCatchment*> ranked;
+    for (size_t i=0;i<survey.regions.size();++i) {
+        auto& r=survey.regions[i];
+        r.major_scale=false; r.channel_rank=0;
+        if (!has_channel[i]) continue;
+        ranked.push_back(&r);
+        r.channel_rank=int(ranked.size());
+    }
+    // 主河需要岛内较大的汇水陆地，且至少经过两级同阶汇合（Strahler 三级）。
+    const size_t count=upper_area_band(ranked);
+    for (size_t i=0;i<count;++i) ranked[i]->major_scale=ranked[i]->stream_order>=3;
 }
 
 void measure_catchment_wet_area(const LocalMesh& mesh,const std::vector<WaterBedFace>& faces,LocalCatchments& survey) {
