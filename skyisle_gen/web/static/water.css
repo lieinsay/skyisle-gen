@@ -216,6 +216,15 @@ button:disabled {
 .sample.pipe {
   border-top: 2px dashed var(--gold);
 }
+.sample.channel-line { border-color: #d6d18e; border-top-width: 1px; }
+.surface-types { margin: 0 0 8px 20px; }
+#find-lake { display: block; margin: 8px 0; padding: 4px 10px; }
+.swatch { width: 12px; height: 9px; border-radius: 2px; }
+.swatch.river { background: #38ded8; }
+.swatch.lake { background: #548fe9; }
+.swatch.basin { background: #7d9bc2; }
+.swatch.runoff { background: #98bc83; }
+.swatch.other { background: #b2babc; }
 
 .stage-foot {
   position: absolute;
@@ -253,6 +262,12 @@ button:disabled {
 
 #load.error {
   color: #ffbba5;
+}
+#load.pending {
+  top: auto;
+  bottom: 38px;
+  transform: translateX(-50%);
+  pointer-events: none;
 }
 
 aside {

@@ -262,6 +262,7 @@ async function load(force = false, sets = null){
     else if (!dayChosen && D.climate && D.climate.seasons && D.climate.seasons.length) {   // 头一回打开：停在最暖那一季的当中（庄稼长着、田看得见），不停在第 0 日的隆冬积雪里
       const warm = D.climate.seasons.reduce((a, b) => (b.temp_c > a.temp_c ? b : a)); day = Math.round((warm.days[0] + warm.days[1]) / 2); $('daySl').value = day; renderDay(); draw(); }
     dayChosen = true;
+    updateWaterDay();
     const captureName = D.island.meta.capture_model === 'topographic-v1' ? `地形竞争试验 ${D.island.meta.capture_passes} 轮` : '原有水系';
     const channelName = D.island.meta.channel_model === 'reach-gravel-v1' ? '连续河段水沙试验' : '原有河槽';
     setStatus(`就绪：${run} #${node} · ${R.rows}×${R.cols} @ ${R.res_m} m${R.step > 1 ? '（抽稀 ' + R.step + '×）' : ''} · ${captureName} · ${channelName} · 生成 ${D.island.meta.seconds} s`);

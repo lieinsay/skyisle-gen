@@ -19,6 +19,17 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def matches_manifest(path, entry):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() == entry["manifest_sha256"]:
+        return True
+    # 第十步只写地图、表和预览。同一批行星输入生成预览后仍可读取原检查点。
+    manifest = json.loads(raw)
+    manifest["stage_keys"].pop("s10_output", None)
+    source = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(source).hexdigest() == entry.get("source_manifest_sha256")
+
+
 class Archive:
     """ZWB1 / ZWC1 / ZWW1 均使用小端头和 zlib，检查点另绑定两份原文件的 CRC。"""
     def __init__(self, path, magic, node, profile):
@@ -75,7 +86,7 @@ def published_bed(source, island, flat):
                                       np.ascontiguousarray(nodes["source"][:, None]), fans[:, None])
 
 
-def published_frame(folder, profile, flat, node, island, day, seconds):
+def published_frame(folder, profile, flat, node, island, day, seconds, report, publish_bed):
     from .. import _core
     bed_data = Archive(folder / f"bed-{island}.bin", b"ZWB1", node, profile)
     bed_crc = bed_data.crc
@@ -83,13 +94,14 @@ def published_frame(folder, profile, flat, node, island, day, seconds):
     del bed_data
     cfg = _core.make_config(flat)
     local = flat["num"]
+    report("正在从成熟床面恢复地下通路与地表水力网格")
     mapping = bed.map_passages(cfg, local["local.specific_yield"], local["local.ground_speed_m_s"])
     mesh = bed.hydraulic_mesh(mapping["portal_nodes"])
     del bed
     absent = [label for name, label in (("weather.bin", "逐日天气"), (f"state-{island}.bin", "水文检查点"))
               if not (folder/name).is_file()]
     if absent:
-        return mesh, {}, mapping["pipes"], "剧情成熟床面 · 缺少"+"、".join(absent)
+        return mesh, {}, mapping["pipes"], "剧情成熟床面 · 缺少"+"、".join(absent), cfg
     weather = Archive(folder / "weather.bin", b"ZWW1", node, profile)
     date_length, rain, reference, lapse = weather.take("4d")
     forcing = dict(day_seconds=date_length, climate_rain_mm=rain, reference_height_m=reference, lapse_c_km=lapse,
@@ -118,11 +130,16 @@ def published_frame(folder, profile, flat, node, island, day, seconds):
             if len(patch_stock):
                 p["initial_patch_m3"] = patch_stock.tolist()
     checkpoint.finish()
+    if (start_day, start_seconds) != (day, seconds) and publish_bed:
+        publish_bed(mesh, cfg)
     if resume:
         forcing.update(start_day=start_day, start_seconds=start_seconds, initial_step_seconds=step,
                        initial_active=active.tolist(), initial_volumes=volume, initial_head_hi=stage, initial_head_lo=low)
+    def progress(at_day, stock, elapsed):
+        report(f"水文回放已到第 {at_day} 天 {int(elapsed)//3600:02d}:{int(elapsed)%3600//60:02d}，目标第 {day} 天")
+    progress(start_day if resume else 0, 0, start_seconds if resume else 0)
     # 请求等于检查点时，原核在积分前 capture_moment，两端的水头和分块孔隙库存均来自这一刻。
-    result = mesh.water(forcing, cfg, [], max_step_seconds=local["local.max_water_step_s"])
+    result = mesh.water(forcing, cfg, [], max_step_seconds=local["local.max_water_step_s"], progress=progress)
     if (result["moment_day"], result["moment_seconds"]) != (day, seconds):
         raise ValueError("原生水文未到达所选时刻")
     frame = {key: result[key] for key in ("moment_stage", "moment_volume", "moment_flow")}
@@ -130,10 +147,10 @@ def published_frame(folder, profile, flat, node, island, day, seconds):
         if not all(np.array_equal(actual, saved) for actual, saved in
                    ((frame["moment_stage"], stage), (frame["moment_volume"], volume), (frame["moment_flow"], flow))):
             raise ValueError("原时刻复测与检查点的水头、库存或边流量不符")
-    return mesh, frame, result["finite_pipes"], "剧情水文检查点" if resume else "剧情成熟床面回放"
+    return mesh, frame, result["finite_pipes"], "剧情水文检查点" if resume else "剧情成熟床面回放", cfg
 
 
-def saved_frame(folder, entry, flat, island, same_time):
+def saved_frame(folder, entry, flat, island):
     from .. import _core
     for filename, expected in entry["sha256"].items():
         if digest(folder / filename) != expected:
@@ -146,14 +163,13 @@ def saved_frame(folder, entry, flat, island, same_time):
     bed = _core.local_mesh_restore(state)
     del state
     local = flat["num"]
-    mapping = bed.map_passages(_core.make_config(flat), local["local.specific_yield"], local["local.ground_speed_m_s"])
+    cfg = _core.make_config(flat)
+    mapping = bed.map_passages(cfg, local["local.specific_yield"], local["local.ground_speed_m_s"])
     mesh = bed.hydraulic_mesh(mapping["portal_nodes"])
-    frame = {}
-    if same_time:
-        with np.load(folder / entry["frame"], allow_pickle=False) as arrays:
-            frame = {key: arrays[key] for key in ("moment_stage", "moment_flow", "moment_volume") if key in arrays}
+    with np.load(folder / entry["frame"], allow_pickle=False) as arrays:
+        frame = {key: arrays[key] for key in ("moment_stage", "moment_flow", "moment_volume") if key in arrays}
     # 旧验收帧只存地表；端点和等效长度仍由这份成熟床面给出。
-    return mesh, frame, mapping["pipes"], "成熟床面与历日快照" if same_time else "成熟床面 · 所选时刻缺少快照"
+    return mesh, frame, mapping["pipes"], "成熟床面与历日快照", cfg
 
 
 def registered_source(ctx, catalog, node, island, year, day, seconds):
@@ -164,7 +180,7 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
     entry = catalog.get("runs", {}).get(run.name, {})
     profile = hashlib.sha256(json.dumps(settings.island, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     if (entry and year == 0 and profile == catalog["settings_sha256"]
-            and digest(run / "manifest.json") == entry["manifest_sha256"]):
+            and matches_manifest(run / "manifest.json", entry)):
         root = catalog["root"]
         if "groups" in entry:
             group = root / entry["groups"] / str(node)
@@ -176,22 +192,24 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
                     raise ValueError("剧情群包与所选行星或配置不符")
                 files = [group / "stamp.json", folder / "weather.bin", folder / f"bed-{island}.bin",
                          folder / f"state-{island}.bin"]
-                return [p for p in files if p.is_file()], lambda: published_frame(folder, entry["island_sha1"], flat, node, island, day, seconds)
-        samples = [s for s in entry.get("snapshots", []) if (s["node"], s["island"]) == (node, island)]
-        samples.sort(key=lambda s: (s["day"], s["seconds"]) != (day, seconds))
-        for sample in samples:
+                return [p for p in files if p.is_file()], lambda report, preview: published_frame(
+                    folder, entry["island_sha1"], flat, node, island, day, seconds, report, preview)
+        for sample in entry.get("snapshots", []):
+            if (sample["node"], sample["island"], sample["day"], sample["seconds"]) != (node, island, day, seconds):
+                continue
             folder = root / sample["directory"]
             if folder.is_dir():
-                same_time = (sample["day"], sample["seconds"]) == (day, seconds)
-                return [folder / k for k in sample["sha256"]], lambda: saved_frame(folder, sample, flat, island, same_time)
+                return [folder / k for k in sample["sha256"]], lambda report, preview: saved_frame(folder, sample, flat, island)
 
-    def generate_frame():
+    def generate_frame(report, preview):
+        from .. import _core
+        report("正在从原行星生成所选岛的成熟床面并回放水情")
         result = generate(ctx, node, year=year, steps=4, write=False, watershed_rock_islands=[island],
-                          watershed_replay=dict(day=day, seconds=seconds), log=lambda *args: None)
+                          watershed_replay=dict(day=day, seconds=seconds), log=lambda msg: report(str(msg)))
         for row in result["watershed_replays"]:
             mesh = row["terrain"]
             if row["day"] == day and row["seconds"] == seconds and mesh.island == island:
-                return mesh, row, row["finite_pipes"], "统一岛群生成器历日回放"
+                return mesh, row, row["finite_pipes"], "统一岛群生成器历日回放", _core.make_config(flat)
         raise ValueError(f"岛 {island} 缺少可生成流域的完整陆地方格")
 
     # 行星格、天气、交通或政体源更新时，派生视图也必须换身份。

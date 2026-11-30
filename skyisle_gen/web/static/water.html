@@ -17,11 +17,27 @@
         <button id="fit" title="清除选择并显示整座岛">全岛</button><button id="top">俯视</button><button id="side">侧视</button>
         <span></span><button id="closer" aria-label="放大">＋</button><button id="farther" aria-label="缩小">−</button>
       </div>
-      <div class="legend"><span><i class="sample surface"></i>地表河湖</span><span><i class="sample pipe"></i>地下连通</span></div>
+      <div class="legend"><span><i class="sample channel-line"></i>地形河网（含干段）</span><span><i class="sample pipe"></i>地下连通</span></div>
       <div id="load" role="status">正在读取成熟床面与当刻水情…</div>
       <div class="stage-foot"><span id="scale"></span><span id="cutaway" hidden>局部剖视 · 已切去前方地形</span><span>左键旋转 · 右键平移 · 滚轮缩放 · 双指平移或缩放</span></div>
     </section>
     <aside>
+      <section class="layers"><h2>水域图层</h2>
+        <label><input id="show-surface" type="checkbox" checked> 当刻地表水</label>
+        <div class="surface-types">
+          <label><input id="class-1" type="checkbox" checked><i class="swatch river"></i> 河道流水</label>
+          <label><input id="class-2" type="checkbox" checked><i class="swatch lake"></i> 湖盆蓄水（≥ 8 公顷）</label>
+          <label><input id="class-4" type="checkbox"><i class="swatch basin"></i> 小型洼地蓄水</label>
+          <label><input id="class-3" type="checkbox"><i class="swatch runoff"></i> 坡面径流</label>
+          <label><input id="class-0" type="checkbox"><i class="swatch other"></i> 其他地表水</label>
+        </div>
+        <button id="find-lake" disabled>定位湖盆</button>
+        <label><input id="show-network" type="checkbox" checked> 地形河网（含干段）</label>
+        <label><input id="show-pipes" type="checkbox"> 地下通路</label>
+        <label class="range" for="alpha">地形透明度 <output id="alpha-value">48%</output></label>
+        <input type="range" id="alpha" min="0" max="100" value="48" step="1">
+      </section>
+      <section id="probe" hidden aria-live="polite"><h2>地表水面取样</h2><p id="probe-depth"></p><p id="probe-flux" class="muted"></p><button id="probe-link" hidden></button></section>
       <section class="inspect">
         <h2>地下通路</h2><p id="counts" class="muted">正在读取通路记录</p>
         <button id="find" class="primary" disabled>定位一条正在出水的地下通路 <b aria-hidden="true">↗</b></button>
@@ -35,13 +51,6 @@
           <p id="link-info" class="muted"></p>
         </div>
         <p id="geometry-note" class="note">等效通路，中间走向与埋深未知。</p>
-      </section>
-      <section id="probe" hidden aria-live="polite"><h2>地表水面取样</h2><p id="probe-depth"></p><p id="probe-flux" class="muted"></p><button id="probe-link" hidden></button></section>
-      <section class="layers"><h2>显示图层</h2>
-        <label><input id="show-surface" type="checkbox" checked> 地表河湖</label>
-        <label><input id="show-pipes" type="checkbox" checked> 地下通路</label>
-        <label class="range" for="alpha">地形透明度 <output id="alpha-value">48%</output></label>
-        <input type="range" id="alpha" min="0" max="100" value="48" step="1">
       </section>
       <section class="source"><h2>数据来源</h2><p id="provenance"></p><p id="missing"></p><p>弥散地下水没有逐线几何，图中仅绘制已登记的通路。</p></section>
     </aside>

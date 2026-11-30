@@ -13,6 +13,8 @@ const add = (a, b) => a.map((v, i) => v + b[i]);
 const mul = (a, k) => a.map(v => v * k);
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const norm = a => Math.hypot(...a);
+const waterClasses = ['其他地表水', '河道流水', '湖盆蓄水', '坡面径流', '小型洼地蓄水'];
+const shownClasses = () => waterClasses.reduce((mask, _, id) => mask | (Number($('class-' + id).checked) << id), 0);
 const title = {
   flowing: '正在出流',
   stored: '有存水 · 未出流',
@@ -90,7 +92,16 @@ function fit() {
   camera.yaw = .48;
   camera.pitch = .64;
   camera.mode = '全岛';
-  camera.distance = Math.max(20, norm(sub(...scene.bounds)) * .58 / (tangent * Math.min(1, width / height)));
+  updateBasis();
+  let distance = 20;
+  for (const x of [scene.bounds[0][0], scene.bounds[1][0]])
+    for (const y of [scene.bounds[0][1], scene.bounds[1][1]])
+      for (const z of [scene.bounds[0][2], scene.bounds[1][2]]) {
+        const d = sub([x, y, z], camera.target);
+        const margin = Math.max(Math.abs(dot(d, basis.right)) * height / width, Math.abs(dot(d, basis.up)));
+        distance = Math.max(distance, dot(d, basis.back) + 1.08 * margin / tangent);
+      }
+  camera.distance = distance;
 }
 function faceRoute(p) {
   const d = sub(p.spring, p.inlet);
@@ -165,22 +176,24 @@ function createGPU() {
   if (!gl) throw Error('浏览器缺少 WebGL 2，无法绘制真实三角网。');
   const vertex = [
     '#version 300 es', 'precision highp float; precision highp int;',
-    'layout(location=0) in vec3 position; layout(location=1) in float sourceDepth; layout(location=2) in uint cellId;',
+    'layout(location=0) in vec3 position; layout(location=1) in float sourceDepth; layout(location=2) in uint cellClass; layout(location=3) in float belowSpill;',
     'uniform highp usampler2D marked; uniform int layer, rowSize;',
     'uniform vec3 eye, rightAxis, upAxis, backAxis; uniform vec2 lens, clip;',
-    'out vec3 pos; out float depth; flat out uint emphasis;',
-    'void main(){pos=position; depth=sourceDepth; emphasis=0u;',
-    'if(layer==1){pos.y+=sourceDepth; int c=int(cellId); emphasis=texelFetch(marked,ivec2(c%rowSize,c/rowSize),0).r;}',
+    'out vec3 pos; out float depth, lakeDepth; flat out uint emphasis, kind;',
+    'void main(){pos=position; depth=sourceDepth; lakeDepth=belowSpill; kind=cellClass%16u; emphasis=0u;',
+    'if(layer==1){pos.y+=sourceDepth; int c=int(cellClass/16u); emphasis=texelFetch(marked,ivec2(c%rowSize,c/rowSize),0).r;}',
     'vec3 d=pos-eye;float z=-dot(backAxis,d); gl_Position=vec4(dot(rightAxis,d)*lens.x,dot(upAxis,d)*lens.y,clip.x*z+clip.y,z);}'
   ].join('\n');
   const fragment = [
     '#version 300 es', 'precision highp float; precision highp int;',
-    'in vec3 pos; in float depth; flat in uint emphasis; out vec4 color;',
+    'in vec3 pos; in float depth, lakeDepth; flat in uint emphasis, kind; out vec4 color; uniform int classMask;',
     'uniform int layer, hasSelection; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection;',
     'void main(){vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || (layer==0 && dot(delta,cutDirection)>focusRadius*.07)))discard;',
-    'if(layer==1){if(depth<=0.)discard; float d=clamp(log(1.+depth*3.)/3.,0.,1.);',
-    'vec3 c=mix(vec3(.27,.66,.68),vec3(.14,.85,.96),d);float a=.42+.54*clamp(sqrt(depth)*2.,0.,1.);',
-    'if(hasSelection==1){if(emphasis==0u){c=vec3(.26,.48,.49);a*=.34;}else{c=vec3(.43,1.,.95);a=1.;}} color=vec4(c,a);return;}',
+    'if(layer==2){color=vec4(.84,.82,.56,.58);return;}',
+    'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
+    'vec3 c=k==1u?vec3(.22,.87,.85):k==2u?vec3(.33,.56,.91):k==4u?vec3(.49,.61,.76):k==3u?vec3(.60,.74,.51):vec3(.70,.73,.74);',
+    'float a=(k==3u?.36:k==0u?.50:.94); c*=.86+.14*clamp(sqrt(depth),0.,1.);',
+    'if(hasSelection==1){if(emphasis==0u)a*=.45;else{c=mix(c,vec3(1.),.25);a=1.;}} color=vec4(c,a);return;}',
     'vec3 n=normalize(cross(dFdx(pos),dFdy(pos))); if(n.y<0.) n=-n;',
     'float h=clamp((pos.y-elevation.x)/max(elevation.y-elevation.x,1.),0.,1.);',
     'vec3 albedo=mix(vec3(.43,.53,.46),vec3(.85,.84,.69),h); float shade=.52+.67*max(0.,dot(n,normalize(vec3(-.48,.77,-.42))));',
@@ -203,12 +216,13 @@ function createGPU() {
   gl.useProgram(program);
   const uniform = Object.fromEntries([
     'eye', 'rightAxis', 'upAxis', 'backAxis', 'lens', 'clip', 'layer', 'rowSize', 'marked', 'elevation', 'opacity',
-    'originY', 'contour', 'hasSelection', 'focus', 'focusRadius', 'cutDirection'
+    'originY', 'contour', 'hasSelection', 'focus', 'focusRadius', 'cutDirection', 'classMask'
   ].map(k => [k, gl.getUniformLocation(program, k)]));
   const rowSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
   gl.uniform1i(uniform.rowSize, rowSize);
   const landVA = gl.createVertexArray(), wetVA = gl.createVertexArray();
-  let pointLoaded = false, waterLoaded = false, positions, wetPoints, wetIds, shore, flags, mask;
+  let pointLoaded = false, waterLoaded = false, positions, wetPoints, wetIds, bodyIds, shore, flags, mask;
+  const lakeBounds = new Map();
   function texture(unit, internal, w, h, fmt, type, data) {
     if (h > gl.getParameter(gl.MAX_TEXTURE_SIZE)) throw Error('本岛数据超过浏览器纹理尺寸');
     const tex = gl.createTexture();
@@ -222,7 +236,7 @@ function createGPU() {
   }
   function land(bytes) {
     const n = scene.points;
-    if (bytes.byteLength !== 12 * n + 12 * scene.triangles + 8 * scene.coast_edges)
+    if (bytes.byteLength !== 12 * (n + scene.triangles) + 8 * (scene.coast_edges + scene.channel_edges))
       throw Error('地形索引长度不符');
     positions = new Float32Array(bytes, 0, 3 * n);
     gl.bindVertexArray(landVA);
@@ -233,8 +247,8 @@ function createGPU() {
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
     const ib = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(bytes, 12 * n, 3 * scene.triangles), gl.STATIC_DRAW);
-    const edges = new Uint32Array(bytes, 12 * (n + scene.triangles));
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(bytes, 12 * n), gl.STATIC_DRAW);
+    const edges = new Uint32Array(bytes, 12 * (n + scene.triangles), 2 * scene.coast_edges);
     shore = Array.from(
         edges,
         id =>
@@ -249,14 +263,35 @@ function createGPU() {
   function water(bytes) {
     if (bytes.byteLength !== 12 * scene.water_vertices) throw Error('湿面角点长度不符');
     const ids = new Uint32Array(bytes), source = new Float32Array(bytes);
-    const vertices = new Float32Array(scene.water_vertices * 5), packed = new Uint32Array(vertices.buffer);
-    for (let j = 0, k = 0; j < ids.length; j += 3, k += 5) {
-      const v = 3 * ids[j];
-      vertices[k] = positions[v];
-      vertices[k + 1] = positions[v + 1];
-      vertices[k + 2] = positions[v + 2];
-      vertices[k + 3] = source[j + 1];
-      packed[k + 4] = ids[j + 2];
+    const vertices = new Float32Array(scene.water_vertices * 6), packed = new Uint32Array(vertices.buffer);
+    bodyIds = new Int32Array(scene.water_vertices / 3);
+    for (let t = 0; t < bodyIds.length; t++) {
+      const at = t * 9, cell = ids[at + 2], feature = ids[at + 5], spill = source[at + 8];
+      bodyIds[t] = (feature >>> 4) - 1;
+      let bounds;
+      if (feature & 8) {
+        bounds = lakeBounds.get(bodyIds[t]);
+        if (!bounds) {
+          bounds = {min: [Infinity, Infinity, Infinity], max: [-Infinity, -Infinity, -Infinity]};
+          lakeBounds.set(bodyIds[t], bounds);
+        }
+      }
+      for (let corner = 0; corner < 3; corner++) {
+        const j = at + 3 * corner, k = t * 18 + 6 * corner, v = 3 * ids[j];
+        vertices[k] = positions[v];
+        vertices[k + 1] = positions[v + 1];
+        vertices[k + 2] = positions[v + 2];
+        vertices[k + 3] = source[j + 1];
+        packed[k + 4] = cell * 16 + (feature & 15);
+        vertices[k + 5] = Number.isFinite(spill) ? spill - positions[v + 1] : -1;
+        if (bounds && source[j+1]>0 && ((feature & 7)===2 || vertices[k+5]>0)) {
+          for (let axis=0; axis<3; axis++) {
+            const coord = positions[v+axis] + (axis===1 ? source[j+1] : 0);
+            bounds.min[axis] = Math.min(bounds.min[axis], coord);
+            bounds.max[axis] = Math.max(bounds.max[axis], coord);
+          }
+        }
+      }
     }
     positions = null;
     wetPoints = vertices;
@@ -266,11 +301,13 @@ function createGPU() {
     gl.bindBuffer(gl.ARRAY_BUFFER, vb);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 20, 12);
+    gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 24, 12);
     gl.enableVertexAttribArray(2);
-    gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, 20, 16);
+    gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, 24, 16);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 24, 20);
     gl.bindVertexArray(null);
     waterLoaded = true;
   }
@@ -327,10 +364,18 @@ function createGPU() {
       gl.depthMask(false);
       for (const t of chunks) gl.drawElements(gl.TRIANGLES, t.land[1], gl.UNSIGNED_INT, t.land[0] * 4);
     }
+    if ($('show-network').checked && scene.channel_edges) {
+      // 地形示意线垫在实测水面下面，缩小时仍能从线色辨出当天的水段。
+      gl.uniform1i(uniform.layer, 2);
+      gl.disable(gl.DEPTH_TEST);
+      gl.drawElements(gl.LINES, 2 * scene.channel_edges, gl.UNSIGNED_INT, 12 * scene.triangles + 8 * scene.coast_edges);
+      gl.enable(gl.DEPTH_TEST);
+    }
     if (waterLoaded && $('show-surface').checked) {
       gl.depthMask(true);
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.uniform1i(uniform.layer, 1);
+      gl.uniform1i(uniform.classMask, shownClasses());
       gl.bindVertexArray(wetVA);
       for (const t of chunks)
         if (t.water[1]) gl.drawArrays(gl.TRIANGLES, ...t.water);
@@ -360,6 +405,7 @@ function createGPU() {
         add(mul(basis.back, -1),
             add(mul(basis.right, (x - width / 2) / basis.focal), mul(basis.up, (height / 2 - y) / basis.focal)));
     let nearest = Infinity, result = null;
+    const classes = shownClasses();
     const [rx, ry, rz] = ray, p = wetPoints;
     for (const chunk of scene.chunks) {
       let low = 0, high = nearest;
@@ -374,10 +420,10 @@ function createGPU() {
       }
       if (high < low) continue;
       const [start, count] = chunk.water;
-      for (let i = 5 * start, last = 5 * (start + count); i < last; i += 15) {
-        const h = p[i + 1] + p[i + 3], ax = p[i + 5] - p[i], ay = p[i + 6] + p[i + 8] - h,
-              az = p[i + 7] - p[i + 2];
-        const bx = p[i + 10] - p[i], by = p[i + 11] + p[i + 13] - h, bz = p[i + 12] - p[i + 2];
+      for (let i = 6 * start, last = 6 * (start + count); i < last; i += 18) {
+        const h = p[i + 1] + p[i + 3], ax = p[i + 6] - p[i], ay = p[i + 7] + p[i + 9] - h,
+              az = p[i + 8] - p[i + 2];
+        const bx = p[i + 12] - p[i], by = p[i + 13] + p[i + 15] - h, bz = p[i + 14] - p[i + 2];
         const hx = ry * bz - rz * by, hy = rz * bx - rx * bz, hz = rx * by - ry * bx,
               det = ax * hx + ay * hy + az * hz;
         if (Math.abs(det) < 1e-10) continue;
@@ -387,17 +433,20 @@ function createGPU() {
               v = (rx * qx + ry * qy + rz * qz) / det;
         if (v < -1e-9 || u + v > 1 + 1e-9) continue;
         const t = (bx * qx + by * qy + bz * qz) / det,
-              depth = (1 - u - v) * p[i + 3] + u * p[i + 8] + v * p[i + 13];
+              depth = (1 - u - v) * p[i + 3] + u * p[i + 9] + v * p[i + 15];
         if (t <= 0 || t >= nearest || depth <= 0) continue;
+        const belowSpill = (1 - u - v) * p[i + 5] + u * p[i + 11] + v * p[i + 17];
+        const kind = belowSpill > 0 ? ((wetIds[i + 4] & 8) ? 2 : 4) : wetIds[i + 4] & 7;
+        if (!(classes & (1 << kind))) continue;
         const point = add(basis.eye, mul(ray, t));
         if (!insideFocus(point[0], point[2], false)) continue;
         nearest = t;
-        result = {point, depth, cell: wetIds[i + 4]};
+        result = {point, depth, kind, cell: wetIds[i + 4] >>> 4, body: kind === 2 || kind === 4 ? bodyIds[i / 18] : -1};
       }
     }
     return result;
   }
-  return {land, water, highlight, drawModel, drawShore, probeSurface};
+  return {land, water, lakeBounds, highlight, drawModel, drawShore, probeSurface};
 }
 
 function strokePath(points, color, weight, dash = []) {
@@ -554,7 +603,7 @@ async function inspectWater(sample) {
   const connected =
       scene.pipes.filter(p => p.before?.cells.includes(sample.cell) || p.after?.cells.includes(sample.cell));
   $('probe-depth').textContent =
-      '水深 ' + shortMetric(sample.depth, 'm') + ' · 水面高程 ' + number(sample.point[1]) + ' m';
+      waterClasses[sample.kind] + ' · 水深 ' + shortMetric(sample.depth, 'm') + ' · 水面高程 ' + number(sample.point[1]) + ' m';
   $('probe-flux').textContent = '正在读取单元 ' + sample.cell + ' 的水账…';
   const link = $('probe-link');
   link.hidden = !connected.length;
@@ -565,10 +614,12 @@ async function inspectWater(sample) {
     link.onclick = () => selectPipe(p.id);
   }
   try {
-    const r = await (await request(
-                         '/api/island/water/cell?' + new URLSearchParams({view: sceneToken, cell: sample.cell})))
-                  .json();
+    const position = new URLSearchParams({view: sceneToken, cell: sample.cell});
+    if (sample.body >= 0) position.set('body', sample.body);
+    const r = await (await request('/api/island/water/cell?' + position)).json();
     if (probe !== sample) return;
+    if (r.body) $('probe-depth').textContent += '。蓄水体 #' + r.body.id + ' 在溢口以下占 ' +
+        shortMetric(r.body.area_m2, 'm²') + '，蓄水 ' + shortMetric(r.body.volume_m3, 'm³') + '。';
     $('probe-flux').textContent = '单元 ' + r.cell + ' 存水 ' + shortMetric(r.volume_m3, 'm³') + '。' +
         r.incoming_faces + ' 条过水边汇入，合计 ' + shortMetric(r.inflow_m3s, 'm³/s') + '，流出 ' +
         shortMetric(r.outflow_m3s, 'm³/s') + '。';
@@ -674,13 +725,35 @@ $('alpha').oninput = () => {
   $('alpha-value').textContent = $('alpha').value + '%';
   redraw();
 };
-$('show-surface').onchange = redraw;
+function updateSurface() {
+  if (probe && (!$('show-surface').checked || !(shownClasses() & (1 << probe.kind)))) {
+    probe = null;
+    $('probe').hidden = true;
+  }
+  redraw();
+}
+$('show-surface').onchange = updateSurface;
+waterClasses.forEach((_, id) => $('class-' + id).onchange = updateSurface);
+$('show-network').onchange = redraw;
 $('show-pipes').onchange = redraw;
 $('pipes').onchange = () => selectPipe($('pipes').value === '' ? null : Number($('pipes').value));
 async function request(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw Error((await res.json()).error || res.statusText);
+  const res = await fetch(url, {signal: AbortSignal.timeout(120000)});
+  if (!res.ok) throw Error((await res.json().catch(() => ({}))).error || res.statusText);
   return res;
+}
+function installScene(next, resetCamera) {
+  if (next.format !== 3) throw Error('当前端口仍在运行旧版服务，请打开新版水系调试台。');
+  scene = next;
+  scene.chunks.forEach(t => {
+    t.center = mul(add(t.min, t.max), .5);
+    t.radius = norm(sub(t.max, t.min)) * .5;
+  });
+  camera.far = Math.max(100, norm(sub(...scene.bounds)));
+  if (resetCamera) { resize(); fit(); }
+}
+async function asset(view, part) {
+  return (await request('/api/island/water/asset?' + new URLSearchParams({view, part}))).arrayBuffer();
 }
 async function start() {
   const opening = Number(query.get('seconds')), hh = Math.floor(opening / 3600),
@@ -689,23 +762,54 @@ async function start() {
   $('date').textContent = '第 ' + query.get('year') + ' 年 · 第 ' + query.get('day') + ' 天 ' + pad(hh) + ':' +
       pad(mm) + (ss ? ':' + pad(ss) : '');
   $('place').textContent = query.get('run') + '  /  群 ' + query.get('node') + '  /  岛 ' + query.get('island');
+  const version = await fetch('/api/island/water/version', {signal: AbortSignal.timeout(15000)});
+  if (!version.ok || (await version.json()).format !== 3)
+    throw Error('这个端口仍在运行旧版生成器。请打开新版调试台地址，或重新启动此端口的服务。');
   gpu = createGPU();
-  const res = await request('/api/island/water?' + query);
+  let res = await request('/api/island/water?prepare=1&' + query);
+  const started = performance.now();
+  let preview = false;
+  while (res.status === 202) {
+    const task = await res.json();
+    $('load').textContent = task.message + ' · 已等 ' + Math.floor((performance.now() - started) / 1000) + ' 秒';
+    if (task.bed_view && !preview) {
+      const bed = await request('/api/island/water/status?view=' + encodeURIComponent(task.bed_view));
+      installScene(await bed.json(), true);
+      gpu.land(await asset(task.bed_view, 'terrain'));
+      preview = true;
+      $('load').classList.add('pending');
+      $('counts').textContent = '选定时刻的通路水情正在回放';
+      $('provenance').textContent = '已载入成熟床面和地形河网，可平移和缩放。';
+      redraw();
+    }
+    await new Promise(resolve => setTimeout(resolve, 1500));
+    res = await request('/api/island/water/status?view=' + encodeURIComponent(task.view));
+  }
   sceneToken = res.headers.get('X-Water-View');
-  scene = await res.json();
-  scene.chunks.forEach(t => {
-    t.center = mul(add(t.min, t.max), .5);
-    t.radius = norm(sub(t.max, t.min)) * .5;
-  });
-  camera.far = Math.max(100, norm(sub(...scene.bounds)));
-  resize();
-  fit();
+  installScene(await res.json(), !preview);
   $('load').textContent = '正在载入地形与湿面三角网…';
-  const [land, water] = await Promise.all(['terrain', 'surface'].map(
-      async part => (await request('/api/island/water/asset?' + new URLSearchParams({view: sceneToken, part})))
-                        .arrayBuffer()));
-  gpu.land(land);
+  const [land, water] = await Promise.all([preview ? null : asset(sceneToken, 'terrain'), asset(sceneToken, 'surface')]);
+  if (land) gpu.land(land);
   gpu.water(water);
+  const basins = [...gpu.lakeBounds.values()].filter(b => Number.isFinite(b.min[0]));
+  const findLake = $('find-lake');
+  findLake.disabled = !basins.length;
+  findLake.textContent = basins.length ? '定位湖盆（' + basins.length + ' 处）' : '此刻无达到面积档的湖盆';
+  let basinIndex = 0;
+  findLake.onclick = () => {
+    const basin = basins[basinIndex];
+    if (!basin) return;
+    selectPipe(null, false);
+    $('show-surface').checked = $('class-2').checked = true;
+    camera.target = add(scene.origin, mul(add(basin.min, basin.max), .5));
+    camera.pitch = .91;
+    camera.mode = '湖盆';
+    camera.distance = Math.max(30, norm(sub(basin.max, basin.min)) * .85 / (tangent * Math.min(1, width / height)));
+    findLake.textContent = '当前湖盆 ' + (basinIndex + 1) + ' / ' + basins.length + ' · 定位下一处';
+    basinIndex = (basinIndex + 1) % basins.length;
+    sceneURL();
+    redraw();
+  };
   const options = $('pipes');
   options.replaceChildren(new Option('全岛概览', ''));
   const counts = {};
@@ -747,7 +851,7 @@ async function start() {
   $('missing').textContent =
       scene.missing.length ? '此刻缺测：' + scene.missing.map(k => names[k] ?? k).join('、') : '';
   $('load').hidden = true;
-  selectPipe(params.has('pipe') ? Number(params.get('pipe')) : null);
+  selectPipe(params.has('pipe') ? Number(params.get('pipe')) : null, !preview || params.has('pipe'));
   if (params.get('view') === 'side') setAngle('侧视');
   if (params.get('view') === 'top') setAngle('俯视');
 }

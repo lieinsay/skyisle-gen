@@ -20,7 +20,23 @@ def write_array(stream, array, dtype):
     stream.write(np.ascontiguousarray(array, dtype=dtype).data)
 
 
+def publish_view(target, selection, load, report):
+    if (target/"scene.json").is_file():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+        product = Path(staging)/"view"
+        product.mkdir()
+        export_view(product, selection, load, report)
+        try:
+            os.rename(product, target)
+        except OSError:
+            if not (target/"scene.json").is_file():
+                raise
+
+
 CELL = struct.Struct("<dddI")
+BODY = struct.Struct("<5d")
 
 
 def write_cell_readings(path, faces, frame):
@@ -85,8 +101,9 @@ def flow_tracer(topology, frame):
     return follow
 
 
-def export_view(directory, selection, source):
-    mesh, frame, records, provenance = source()
+def export_view(directory, selection, source, report):
+    mesh, frame, records, provenance, config = source(report)
+    report("正在按成熟河路、湖盆溢口和当刻湿边划分水域")
     topo = mesh.view_mesh()
     xyz, tri = topo["xyz"], topo["triangles"]
     if topo["island"] != selection["island"] or not len(tri):
@@ -106,11 +123,15 @@ def export_view(directory, selection, source):
     chunks = []
     fields = ("moment_stage", "moment_volume", "moment_flow")
     missing = [key for key in fields if key not in frame]
-    surface = None if missing else mesh.flow_surface_geometry(*(frame[key] for key in fields))
+    surface = mesh.water_view_surface(config, *(frame.get(key) if not missing else None for key in fields))
+    bodies = surface["lakes"]
+    large = bodies[:, 1] >= surface["lake_area_m2"]
+    bodies.astype("<f8", copy=False).tofile(directory/"bodies.bin")
     follow = None if missing else flow_tracer(topo, frame)
-    if surface is not None:
+    if not missing:
         write_cell_readings(directory/"cells.bin", topo["faces"], frame)
     water_at = 0
+    report("正在分块写入地形、当刻湿面与地形河网")
     with gzip.open(directory/"terrain.gz", "wb", compresslevel=1) as land, \
             gzip.open(directory/"surface.gz", "wb", compresslevel=1) as water:
         write_array(land, xyz-origin, "<f4")
@@ -122,22 +143,32 @@ def export_view(directory, selection, source):
             points = xyz[vertices.ravel()]
             chunk = {"min": points.min(0).tolist(), "max": points.max(0).tolist(),
                      "land": [int(start*3), int(len(idx)*3)], "water": [water_at, 0]}
-            if surface is not None:
-                face = surface[idx, 2:].reshape(-1, 3, 4)
-                depth = face[:, :, 3]-face[:, :, 2]
+            if not missing:
+                depth = surface["depth"][idx]
                 wet = np.max(depth, axis=1) > 0
                 if np.any(wet):
                     # 同一个地形节点在不同水力面可有不同水头，所以水深按三角面角点保存。
-                    entry = np.empty((int(wet.sum()), 3), dtype=[("vertex","<u4"),("depth","<f4"),("cell","<u4")])
+                    entry = np.empty((int(wet.sum()), 3), dtype=[("vertex","<u4"),("depth","<f4"),("meta","<u4")])
                     entry["vertex"] = vertices[wet]
                     entry["depth"] = depth[wet]
-                    entry["cell"] = tri[idx[wet], 3, None]
+                    ids = idx[wet]
+                    # 三个角点共用单元、类别/湖体与溢口，各记录一次。溢口相对本岛原点保存。
+                    entry["meta"][:, 0] = tri[ids, 3]
+                    body = surface["body"][ids]
+                    # 湖口跨界面还需携带溢口内侧的面积档。
+                    lake_bit = np.zeros(len(ids), dtype=np.uint32)
+                    measured = body >= 0
+                    lake_bit[measured] = large[body[measured]].astype(np.uint32)*8
+                    entry["meta"][:, 1] = (body+1)*16 + lake_bit + surface["kind"][ids]
+                    entry["meta"][:, 2] = (surface["spill"][ids]-origin[1]).astype("<f4").view("<u4")
                     water.write(entry.data)
                     chunk["water"][1] = entry.size
                     water_at += entry.size
-                    chunk["max"][1] = max(chunk["max"][1], float(np.max(face[wet, :, 3])))
+                    stages = xyz[vertices[wet], 1]+depth[wet]
+                    chunk["max"][1] = max(chunk["max"][1], float(stages.max()))
             chunks.append(chunk)
         write_array(land, coast, "<u4")
+        write_array(land, surface["channels"], "<u4")
 
     pipes = []
     for i, item in enumerate(records):
@@ -161,6 +192,8 @@ def export_view(directory, selection, source):
                 if pipes and any(p[field] is None for p in pipes)]
     info = dict(**selection, source=provenance, missing=missing, origin=origin.tolist(),
                 bounds=[low.tolist(), high.tolist()], points=len(xyz), triangles=len(tri), coast_edges=len(coast),
+                format=3, channel_edges=len(surface["channels"]), lake_count=int(large.sum()),
+                small_basin_count=int(len(bodies)-large.sum()),
                 water_vertices=water_at, cell_count=topo["cell_count"], chunks=chunks, pipes=pipes)
     (directory/"scene.json").write_text(json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf8")
 
@@ -174,8 +207,11 @@ class WaterViews:
             path = Path(catalog_path).resolve()
             self.catalog = dict(json.loads(path.read_bytes()), root=path.parent)
         self.lock = threading.Lock()
+        self.jobs = {}
+        self.waiting = []
+        self.worker = None
 
-    def scene(self, q):
+    def prepare(self, q):
         rid = q["run"]
         if not rid or rid in (".","..") or Path(rid).name != rid or ":" in rid or "\\" in rid:
             raise ValueError("无效的行星产物名")
@@ -184,6 +220,9 @@ class WaterViews:
         if min(node, island, year, day, seconds) < 0 or seconds >= 86400:
             raise ValueError("岛群、岛号或历日参数无效")
         ctx = _ctx_from_run(str(self.out/rid))
+        days = int(ctx.load_json(1, "planet")["calendar"]["year_days_solar"])
+        if day >= days:
+            raise ValueError(f"本行星年内日期应在 0 至 {days-1} 之间")
         sel = dict(run=rid, seed=ctx.seed, node=node, island=island, year=year, day=day, seconds=seconds)
         files, source = registered_source(ctx, self.catalog, node, island, year, day, seconds)
         # 产物身份绑定到行星、成熟源、生产者和显示格式。新源或新内核不会沿用旧画面。
@@ -195,28 +234,65 @@ class WaterViews:
                     self.catalog.get("runs", {}).get(rid, {})]
         token = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
         target = self.cache/token
-        if (target/"scene.json").is_file():
-            return token, target/"scene.json"
+        # 只有同一份正式床面可跨时刻复用。预览里没有上一天的湿面、库存或通路出流。
+        bed_selection = {k: v for k, v in sel.items() if k not in ("day", "seconds")}
+        bed_identity = ["bed", bed_selection, *identity[1:]]
+        bed_token = hashlib.sha256(json.dumps(bed_identity, sort_keys=True).encode()).hexdigest()[:32]
+        def load(report):
+            def preview(mesh, config):
+                publish_view(self.cache/bed_token, bed_selection,
+                             lambda _: (mesh, {}, [], "成熟床面", config), report)
+                with self.lock:
+                    self.jobs[token]["bed_view"] = bed_token
+            return source(report, preview)
         with self.lock:
-            if not (target/"scene.json").is_file():
-                self.cache.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=self.cache) as staging:
-                    product = Path(staging)/"view"
-                    product.mkdir()
-                    export_view(product, sel, source)
-                    try:
-                        os.rename(product, target)
-                    except OSError:
-                        if not (target/"scene.json").is_file():
-                            raise
-        return token, target/"scene.json"
+            if not (target/"scene.json").is_file() and self.jobs.get(token, {}).get("state") != "pending":
+                self.jobs[token] = dict(state="pending", message="正在排队读取水系源数据")
+                if (self.cache/bed_token/"scene.json").is_file():
+                    self.jobs[token]["bed_view"] = bed_token
+                self.waiting.append((token, sel, load))
+                if self.worker is None:
+                    self.worker = threading.Thread(target=self._build_queued, daemon=True)
+                    self.worker.start()
+        return token
+
+    def _build_queued(self):
+        while True:
+            with self.lock:
+                if not self.waiting:
+                    self.worker = None
+                    return
+                token, selection, source = self.waiting.pop(0)
+            target = self.cache/token
+            def report(message):
+                with self.lock:
+                    self.jobs[token]["message"] = message
+            try:
+                report("正在读取成熟床面与登记检查点")
+                publish_view(target, selection, source, report)
+                with self.lock:
+                    del self.jobs[token]
+            except Exception as exc:
+                with self.lock:
+                    self.jobs[token] = dict(state="error", message=str(exc))
+
+    def status(self, token):
+        if not re.fullmatch("[0-9a-f]{32}", token):
+            raise ValueError("无效的水系视图编号")
+        path = self.cache/token/"scene.json"
+        with self.lock:
+            if path.is_file():
+                return path
+            if token not in self.jobs:
+                raise FileNotFoundError("水系任务已失效，请重新打开所选历日")
+            return dict(self.jobs[token], view=token)
 
     def asset(self, token, name):
         if not re.fullmatch("[0-9a-f]{32}", token) or name not in ("terrain", "surface"):
             raise ValueError("无效的水系视图资源")
         return self.cache/token/(name+".gz")
 
-    def cell(self, token, index):
+    def cell(self, token, index, body=None):
         if not re.fullmatch("[0-9a-f]{32}", token) or index < 0:
             raise ValueError("无效的水系单元")
         with (self.cache/token/"cells.bin").open("rb") as source:
@@ -224,4 +300,12 @@ class WaterViews:
                 raise ValueError("单元超出该岛范围")
             source.seek(index*CELL.size)
             stock, inflow, outflow, incoming = CELL.unpack(source.read(CELL.size))
-        return dict(cell=index, volume_m3=stock, inflow_m3s=inflow, outflow_m3s=outflow, incoming_faces=incoming)
+        result = dict(cell=index, volume_m3=stock, inflow_m3s=inflow, outflow_m3s=outflow, incoming_faces=incoming)
+        if body is not None:
+            with (self.cache/token/"bodies.bin").open("rb") as stream:
+                if not 0 <= body < os.fstat(stream.fileno()).st_size // BODY.size:
+                    raise ValueError("蓄水体超出该岛范围")
+                stream.seek(body*BODY.size)
+                ident, area, volume, spill, bottom = BODY.unpack(stream.read(BODY.size))
+            result["body"] = dict(id=int(ident), area_m2=area, volume_m3=volume, spill_m=spill, bottom_m=bottom)
+        return result

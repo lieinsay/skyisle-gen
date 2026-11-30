@@ -125,6 +125,20 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(dumps(obj).encode("utf-8"), code=code)
 
+    def _water_status(self, token, wait=False):
+        while True:
+            state = self.app.water.status(token)
+            if isinstance(state, Path):
+                self._water_file(state, "application/json; charset=utf-8", token)
+                return
+            if state["state"] == "error":
+                self._json({"error": state["message"]}, 422)
+                return
+            if not wait:
+                self._json(state, 202)
+                return
+            time.sleep(1)
+
     def _water_file(self, path, content_type, token=None, compressed=False):
         with path.open("rb") as stream:
             self.send_response(200)
@@ -152,13 +166,17 @@ class Handler(BaseHTTPRequestHandler):
                 f = STATIC / p[1:]
                 self._send(f.read_bytes(), mime[f.suffix]+"; charset=utf-8")
             elif p == "/api/island/water":
-                token, path = self.app.water.scene(q)
-                self._water_file(path, "application/json; charset=utf-8", token)
+                token = self.app.water.prepare(q)
+                self._water_status(token, wait=q.get("prepare") != "1")
+            elif p == "/api/island/water/status":
+                self._water_status(q["view"])
+            elif p == "/api/island/water/version":
+                self._json({"format": 3})
             elif p == "/api/island/water/asset":
                 path = self.app.water.asset(q["view"], q["part"])
                 self._water_file(path, "application/octet-stream", compressed=True)
             elif p == "/api/island/water/cell":
-                self._json(self.app.water.cell(q["view"], int(q["cell"])))
+                self._json(self.app.water.cell(q["view"], int(q["cell"]), int(q["body"]) if "body" in q else None))
             elif p == "/town.html":
                 self._send((STATIC / "town.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/api/town/styles":
