@@ -580,32 +580,47 @@ function shortMetric(value, unit) {
   return (value > 0 && value < .001 ? value.toExponential(2) : number(value, 3)) + ' ' + unit;
 }
 const pointers = new Map();
-let dragStart = null, pinch = 0, moved = false;
+let dragStart = null, moved = false, panDrag = false;
+function pan(dx, dy) {
+  updateBasis();
+  const metres = camera.distance / basis.focal;
+  camera.target = add(camera.target, add(mul(basis.right, -dx * metres), mul(basis.up, dy * metres)));
+  camera.mode = '自由';
+  redraw();
+}
+canvas.addEventListener('contextmenu', e => e.preventDefault());
 canvas.addEventListener('pointerdown', e => {
-  if (!scene || e.button !== 0) return;
+  if (!scene || ![0, 1, 2].includes(e.button) || pointers.size >= 2) return;
+  e.preventDefault();
+  canvas.focus({preventScroll: true});
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, [e.clientX, e.clientY]);
   if (pointers.size === 1) {
     dragStart = [e.clientX, e.clientY];
+    panDrag = e.button !== 0 || e.shiftKey;
     moved = false;
   } else {
     moved = true;
-    pinch = norm(sub(...pointers.values()));
   }
 });
 canvas.addEventListener('pointermove', e => {
   const last = pointers.get(e.pointerId);
   if (!last) return;
   const p = [e.clientX, e.clientY];
+  const prevDistance = pointers.size === 2 ? norm(sub(...pointers.values())) : 0;
   pointers.set(e.pointerId, p);
   if (pointers.size === 2) {
     const d = norm(sub(...pointers.values()));
-    if (d > 0 && pinch > 0) zoom(pinch / d);
-    pinch = d;
+    pan((p[0] - last[0]) / 2, (p[1] - last[1]) / 2);
+    if (d > 0 && prevDistance > 0) zoom(prevDistance / d);
     return;
   }
   if (norm(sub(p, dragStart)) > 3) moved = true;
   if (moved) {
+    if (panDrag) {
+      pan(p[0] - last[0], p[1] - last[1]);
+      return;
+    }
     camera.yaw -= (p[0] - last[0]) * .007;
     camera.pitch = clamp(camera.pitch + (p[1] - last[1]) * .007, -1.564, 1.564);
     camera.mode = '自由';
@@ -615,7 +630,7 @@ canvas.addEventListener('pointermove', e => {
 canvas.addEventListener('pointerup', e => {
   if (!pointers.has(e.pointerId)) return;
   pointers.delete(e.pointerId);
-  if (!moved) {
+  if (!moved && !panDrag) {
     const r = canvas.getBoundingClientRect();
     pick(e.clientX - r.left, e.clientY - r.top);
   } else if (!pointers.size && scene)
@@ -625,6 +640,7 @@ canvas.addEventListener('pointercancel', e => {
   pointers.delete(e.pointerId);
   moved = true;
 });
+canvas.addEventListener('lostpointercapture', e => pointers.delete(e.pointerId));
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
   zoom(Math.exp(clamp(e.deltaY, -250, 250) * .0017));
@@ -633,6 +649,11 @@ canvas.addEventListener('keydown', e => {
   const d = {ArrowRight: [-.1, 0], ArrowLeft: [.1, 0], ArrowUp: [0, .08], ArrowDown: [0, -.08]}[e.key];
   if (d) {
     e.preventDefault();
+    if (!scene) return;
+    if (e.shiftKey) {
+      pan(d[0] * width, -d[1] * height);
+      return;
+    }
     camera.yaw += d[0];
     camera.pitch = clamp(camera.pitch + d[1], -1.564, 1.564);
     camera.mode = '自由';
