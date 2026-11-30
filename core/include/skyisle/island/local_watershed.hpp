@@ -75,10 +75,22 @@ struct LocalRoute {
 };
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 LocalRoute local_facet_routes(const LocalMesh& mesh,const std::vector<double>& ground);
+struct LocalCatchment {
+    int outlet=-1;
+    double area_m2=0,wet_area_m2=0;
+    int channel_rank=0; // 按面积预留的河网顺序；只有当刻存在实测过水河段才显示编号。
+    int flowing_edges=0;
+};
+struct LocalCatchments {
+    std::vector<int> vertex_id; // 各顶点所属出口分区的下标加一，包含直排坡面。
+    std::vector<LocalCatchment> regions;
+};
+LocalCatchments delineate_local_catchments(const LocalMesh& mesh,const LocalRoute& routes);
+void measure_catchment_wet_area(const LocalMesh& mesh,const std::vector<WaterBedFace>& faces,LocalCatchments& survey);
 std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config,
-        std::vector<std::array<int,2>>* channel_edges=nullptr);
+        std::vector<std::array<int,2>>* channel_edges=nullptr,LocalCatchments* catchments=nullptr);
 void mark_local_channel_flow(const LocalMesh& mesh,const std::vector<DrainagePoint>& channels,
-        const std::vector<double>& flow,std::vector<WaterBedFace>& faces);
+        const std::vector<double>& flow,std::vector<WaterBedFace>& faces,LocalCatchments* survey=nullptr);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
 // Read-only exact minimax escape height on the PL terrain graph. No artificial
 // drainage gradient is added; a flat or directly draining point has no basin.

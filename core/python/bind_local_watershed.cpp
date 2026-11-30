@@ -163,6 +163,7 @@ void watershed_sediment_fields(nb::dict& fields, const LocalSolidLedger& ledger)
 }
 
 void bind_local_watershed(nb::module_& module) {
+    module.attr("WATER_VIEW_FORMAT")=6;
     module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
         const auto s=anyvec<double>(station),x=anyvec<double>(lateral),z=anyvec<double>(bed);
@@ -521,6 +522,8 @@ void bind_local_watershed(nb::module_& module) {
             Config scratch;
             const auto& cfg=cfg_of(config,scratch);
             const bool observed=!heads.is_none();
+            if (observed==volumes.is_none() || observed==fluxes.is_none())
+                throw std::invalid_argument("水域分类需要同一时刻的完整水头、库存和边流量");
             LocalWaterResult water;
             std::vector<double> flow;
             if (observed) {
@@ -532,15 +535,17 @@ void bind_local_watershed(nb::module_& module) {
             std::vector<uint8_t> kinds;
             std::vector<int> bodies,indices;
             std::vector<RetainedLake> lakes;
+            LocalCatchments catchments;
             {
                 nb::gil_scoped_release release;
                 std::vector<std::array<int,2>> edges;
-                const auto channels=survey_local_channels(mesh,cfg,&edges);
+                const auto channels=survey_local_channels(mesh,cfg,&edges,&catchments);
                 for (const auto& e:edges) indices.insert(indices.end(),e.begin(),e.end());
                 if (observed) {
                     auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow);
                     lakes=measure_local_lakes(mesh,survey_local_basins(mesh),water,faces,&bodies);
-                    mark_local_channel_flow(mesh,channels,flow,faces);
+                    mark_local_channel_flow(mesh,channels,flow,faces,&catchments);
+                    measure_catchment_wet_area(mesh,faces,catchments);
                     depth.reserve(faces.size()*3); spill.reserve(faces.size()); kinds.reserve(faces.size());
                     for (const auto& f:faces) {
                         for (const auto& v:f.v) depth.push_back(v.stage-v.bed);
@@ -556,6 +561,22 @@ void bind_local_watershed(nb::module_& module) {
             result["spill"]=to_np(std::move(spill),{count});
             result["body"]=to_np(std::move(bodies),{count});
             result["channels"]=to_np(std::move(indices),{edges,2});
+            const size_t vertices=catchments.vertex_id.size();
+            result["vertex_catchment"]=to_np(std::move(catchments.vertex_id),{vertices});
+            nb::list regions;
+            for (const auto& region:catchments.regions) {
+                nb::dict item;
+                item["outlet_node"]=region.outlet;
+                item["channel_rank"]=region.channel_rank;
+                item["number"]=region.flowing_edges>0 ? region.channel_rank : 0;
+                if (observed) item["flowing_edges"]=region.flowing_edges;
+                else item["flowing_edges"]=nb::none();
+                item["area_m2"]=region.area_m2;
+                if (observed) item["wet_area_m2"]=region.wet_area_m2;
+                else item["wet_area_m2"]=nb::none();
+                regions.append(item);
+            }
+            result["catchments"]=regions;
             std::vector<double> readings;
             readings.reserve(lakes.size()*5);
             for (const auto& l:lakes)

@@ -11,7 +11,7 @@ struct WaterBedFace {
     int island=0,kind=1;
     double flow_x=0,flow_z=0;
     bool current_known=false;
-    bool channel_flow=false; // 同刻有地表交换，湿面包含已调查的汇水河路顶点。
+    bool channel_flow=false; // 同刻有地表交换，敞水部分在单元内沿湿边接到有水的调查河路。
     bool small_basin=false; // 有独立水体面积观测，且小于湖盆面积口径。
     // 跨越湖口的源面，在此床面等高线两侧分别量作湖与河。
     double retained_spill=-std::numeric_limits<double>::infinity();

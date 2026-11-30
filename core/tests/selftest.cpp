@@ -53,6 +53,51 @@ static int fails = 0;
 
 int main() try {
     {
+        using namespace island;
+        LocalMesh mesh;
+        mesh.nodes.resize(3); mesh.triangles={{0,1,2,0,.5}};
+        LocalCatchments survey; survey.vertex_id={1,2,3}; survey.regions.resize(3);
+        WaterBedFace f; f.v[0].stage=1.; f.v[1].stage=f.v[2].stage=-1.;
+        measure_catchment_wet_area(mesh,{f},survey);
+        CHECK(std::abs(survey.regions[0].wet_area_m2-.125)<1e-12);
+        CHECK(survey.regions[1].wet_area_m2==0. && survey.regions[2].wet_area_m2==0.);
+    }
+    {
+        using namespace island;
+        LocalMesh m;
+        m.nodes.resize(4); m.cells.resize(1);
+        m.triangles={{0,1,2,0,1.},{3,2,1,0,1.}};
+        m.cells[0].triangles={0,1};
+        m.faces.push_back({0,-1,0,1,1.,1.});
+        std::vector<WaterBedFace> f(2);
+        for (auto& face:f) for (auto& v:face.v) v.stage=1.;
+        const std::vector<DrainagePoint> channel={{0.,0.,1.,0}};
+        auto mark=[&]{mark_local_channel_flow(m,channel,{1.},f);};
+        mark(); CHECK(f[0].channel_flow && f[1].channel_flow);
+        f[0].v[2].stage=-1.; f[1].v[2].stage=-1.;
+        mark(); CHECK(f[0].channel_flow && !f[1].channel_flow); // 共享边只在零水深的中点相遇
+        f[0].v[2].stage=1.; f[1].v[2].stage=1.;
+        f[1].retained_spill=1.;
+        mark(); CHECK(!f[1].channel_flow); // 仅在湖口以下相接
+        f[1].retained_spill=-INFINITY;
+        f[1].kind=3;
+        mark(); CHECK(!f[1].channel_flow); // 独立的坡面薄水
+        f[1].kind=1;
+        mark_local_channel_flow(m,channel,{0.},f); CHECK(!f[0].channel_flow && !f[1].channel_flow);
+        m.cells.resize(2); m.cells[0].triangles={0}; m.cells[1].triangles={1}; m.triangles[1].cell=1;
+        m.faces={{0,1,1,2,1.,1.}};
+        LocalCatchments survey; survey.regions.resize(2); survey.vertex_id={1,1,2,2};
+        const std::vector<DrainagePoint> anchors={{0.,0.,1.,0},{0.,0.,1.,3}};
+        mark_local_channel_flow(m,anchors,{1.},f,&survey);
+        CHECK(survey.regions[0].flowing_edges==1 && survey.regions[1].flowing_edges==1);
+        f[0].v[2].stage=f[1].v[1].stage=-1.;
+        mark_local_channel_flow(m,anchors,{1.},f,&survey);
+        CHECK(survey.regions[0].flowing_edges==1 && survey.regions[1].flowing_edges==0);
+        f[1].kind=2;
+        mark_local_channel_flow(m,anchors,{1.},f,&survey);
+        CHECK(survey.regions[0].flowing_edges==0 && survey.regions[1].flowing_edges==0);
+    }
+    {
         // 从原生 chart 内的点直接验球面共同边，而非断言近似公式本身。
         const double R=6377.8,gap=3.;
         for(double d:{10.,1000.,PI*R-30.})for(double t:{4.,30.,d*.3,d-30.})for(double B:{50.,200.}) {

@@ -56,6 +56,7 @@ add_library(skyisle_core STATIC
     src/island/local_water.cpp
     src/island/local_lakes.cpp
     src/island/local_channels.cpp
+    src/island/local_catchments.cpp
     src/island/local_flow_surface.cpp
     src/island/local_terrain_appearance.cpp
     src/island/local_coarsen_water.cpp
