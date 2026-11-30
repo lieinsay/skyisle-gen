@@ -220,7 +220,7 @@ function createGPU() {
   ].map(k => [k, gl.getUniformLocation(program, k)]));
   const rowSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
   gl.uniform1i(uniform.rowSize, rowSize);
-  const landVA = gl.createVertexArray(), wetVA = gl.createVertexArray();
+  const landVA = gl.createVertexArray(), networkVA = gl.createVertexArray(), wetVA = gl.createVertexArray();
   let pointLoaded = false, waterLoaded = false, positions, wetPoints, wetIds, bodyIds, shore, flags, mask;
   const lakeBounds = new Map();
   function texture(unit, internal, w, h, fmt, type, data) {
@@ -239,16 +239,20 @@ function createGPU() {
     if (bytes.byteLength !== 12 * (n + scene.triangles) + 8 * (scene.coast_edges + scene.channel_edges))
       throw Error('地形索引长度不符');
     positions = new Float32Array(bytes, 0, 3 * n);
-    gl.bindVertexArray(landVA);
+    const triangles = new Uint32Array(bytes, positions.byteLength, 3 * scene.triangles);
+    const edges = new Uint32Array(bytes, triangles.byteOffset + triangles.byteLength, 2 * scene.coast_edges);
+    const channelEdges = new Uint32Array(bytes, edges.byteOffset + edges.byteLength, 2 * scene.channel_edges);
     const vb = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vb);
     gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
-    const ib = gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(bytes, 12 * n), gl.STATIC_DRAW);
-    const edges = new Uint32Array(bytes, 12 * (n + scene.triangles), 2 * scene.coast_edges);
+    // 共用床面坐标，各自绑定三角形或线段的索引。D3D11 下在同一 VAO 上切换会把河网画成扇面。
+    for (const [va, indices] of [[landVA, triangles], [networkVA, channelEdges]]) {
+      gl.bindVertexArray(va);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+    }
     shore = Array.from(
         edges,
         id =>
@@ -367,8 +371,9 @@ function createGPU() {
     if ($('show-network').checked && scene.channel_edges) {
       // 地形示意线垫在实测水面下面，缩小时仍能从线色辨出当天的水段。
       gl.uniform1i(uniform.layer, 2);
+      gl.bindVertexArray(networkVA);
       gl.disable(gl.DEPTH_TEST);
-      gl.drawElements(gl.LINES, 2 * scene.channel_edges, gl.UNSIGNED_INT, 12 * scene.triangles + 8 * scene.coast_edges);
+      gl.drawElements(gl.LINES, 2 * scene.channel_edges, gl.UNSIGNED_INT, 0);
       gl.enable(gl.DEPTH_TEST);
     }
     if (waterLoaded && $('show-surface').checked) {
