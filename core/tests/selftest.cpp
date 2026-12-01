@@ -32,6 +32,7 @@
 #include "../src/island/valley_profile.hpp"
 #include "../src/island/layout_footprint.hpp"
 #include "../src/island/territory_capacity.hpp"
+#include "../src/island/submerged_deposition.hpp"
 
 using namespace skyisle;
 
@@ -52,6 +53,33 @@ static int fails = 0;
     } while (0)
 
 int main() try {
+    {
+        using namespace island;
+        LocalMesh mesh;
+        mesh.nodes.resize(3);
+        mesh.triangles={{0,1,2,0,3.}};
+        for(auto& v:mesh.nodes)v.area=1.;
+        const std::vector<double> bare(3);
+        // The incoming stream tube occupies part of a bed face. Even when
+        // only its first station receives sediment, the settled mass has area.
+        SubmergedDeposition flat(mesh,{1,1,1},{2,2,2},bare);
+        const auto mapped=flat.bed_increment(bare,{.6,0,0});
+        const auto& settled=mapped.thickness;
+        CHECK(std::abs(settled[0]-.3)<1e-12 && std::abs(settled[1]-.15)<1e-12 && std::abs(settled[2]-.15)<1e-12);
+        CHECK(std::abs(mapped.net_bulk_m3[0]+.3)<1e-12 && std::abs(mapped.net_bulk_m3[1]-.15)<1e-12);
+        SubmergedDeposition shore(mesh,{1,1,0},{3,3,8},{0,2,8});
+        const double left=shore.depth(0),right=shore.depth(1);
+        CHECK(left<3 && right>1 && std::abs(left+right-4)<1e-12);
+        const auto full=shore.bed_increment(bare,{left,right,0}).thickness;
+        CHECK(std::abs(full[0]-3)<1e-12 && std::abs(full[1]-1)<1e-12 && full[2]==0);
+        const auto partial=shore.bed_increment(bare,{left,0,0}).thickness;
+        CHECK(partial[1]>0 && partial[1]<1 && partial[2]==0 && std::abs(partial[0]+partial[1]-left)<1e-12);
+        CHECK(shore.bed_increment(bare,bare).thickness==bare);
+        // Each pool has water, but the higher bed end is above the lower pool.
+        SubmergedDeposition divide(mesh,{1,1,0},{1,4,8},{0,3,8});
+        const auto separate=divide.bed_increment(bare,{.7,0,0}).thickness;
+        CHECK(separate[0]==.7 && separate[1]==0 && separate[2]==0);
+    }
     {
         // 两个大集水区、两个小集水区；各有一棵三级分支树和一条无支流的小河。
         using namespace island;

@@ -4,6 +4,7 @@
 #include "skyisle/island/local_runout.hpp"
 #include "skyisle/island/lateral_erosion.hpp"
 #include "submerged_bedload.hpp"
+#include "submerged_deposition.hpp"
 #include <memory>
 #include "skyisle/island/channel_shape.hpp"
 #include <algorithm>
@@ -436,6 +437,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             for(size_t k=0;k<n;++k)lith[k]=lith_at(R[k],m.nodes[k].top,m.nodes[k].floor,m.strat);
         }
         const double karst_pass=c.get("surface.karst_bed_pass",.5);
+        const SubmergedDeposition deposition(m,wet,route.filled,z);
         if(!(karst_pass>=0 && karst_pass<=1))throw std::invalid_argument("local evolution: invalid karst bed-load pass fraction");
         std::vector<int>donor_offsets(n+1);
         auto solid_receivers=[&](int k,auto&& action){if(losing[k]){if(destination[k]>=0)action(destination[k],1.);}else route.receivers(k,action);};
@@ -486,7 +488,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             const int j=route.receiver[k];if(j<0)return z[k];const double w=route.part(k);return w>0?(1.-w)*level(j)+w*level(route.secondary[k]):level(j);
         };
         auto wet_cell=[&](int k,double load) {
-            const double depth=std::max(0.,route.filled[k]-R[k]-S[k]);
+            const double depth=deposition.depth(k);
             const double solid_area=m.nodes[k].area*solid;
             if(mobile_wet)return wet_transport[k].exchange(depth,S[k],solid_area,load,dt);
             const double deposit=std::min(load*dt,depth*solid_area);
@@ -549,6 +551,7 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
             if(dt<nominal/65536)throw std::runtime_error("local evolution: implicit erosion/deposition not converged");
             continue;
         }
+        const auto lake_deposit=deposition.bed_increment(S,sn);
         // A closed volume ledger does not certify the frozen surface route.
         // Record dry, initially downhill links that the fluvial intermediate
         // solution reverses before the later loose-material relaxation.
@@ -578,7 +581,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
         }
         for(size_t k=0;k<n;++k) {
             const auto&v=m.nodes[k];const double eroded=(R[k]-rn[k])*v.area;
-            const double local=eroded*(1-ff[lith[k]])+solid*(S[k]-sn[k])*v.area+(previous[k]-out[k])*dt;
+            if(wet[k])sn[k]=S[k]+lake_deposit.thickness[k];
+            const double local=eroded*(1-ff[lith[k]])+solid*((S[k]-sn[k])*v.area+lake_deposit.net_bulk_m3[k])+(previous[k]-out[k])*dt;
             led.max_local_fluvial_residual_m3=std::max(led.max_local_fluvial_residual_m3,std::fabs(local));
             led.fluvial+=eroded;led.fines_out+=ff[lith[k]]*eroded;
             if(record_fines)led.final_washload_source_m3yr[k]+=ff[lith[k]]*eroded/dt;
@@ -673,6 +677,8 @@ LocalSolidLedger local_evolve(LocalMesh&m,const Config&c,uint64_t seed,const std
                 for(size_t k=0;k<n;++k)if(losing[k]){led.final_sediment_secondary[k]=-1;led.final_sediment_secondary_fraction[k]=0.;}
             }
             led.final_bed_solid_in_m3yr=previous;led.final_bed_solid_out_m3yr=out;
+            led.final_lake_bed_transfer_m3yr.resize(n);
+            for(size_t k=0;k<n;++k) led.final_lake_bed_transfer_m3yr[k]=lake_deposit.net_bulk_m3[k]*solid/dt;
         }
         if(shift && led.structural_fraction<1.) {
             // An accepted geomorphic interval moves the whole existing column.

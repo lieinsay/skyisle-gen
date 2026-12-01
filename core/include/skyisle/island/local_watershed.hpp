@@ -135,6 +135,8 @@ struct LocalSolidLedger {
     std::vector<int> final_sediment_secondary;
     std::vector<double> final_sediment_secondary_fraction;
     std::vector<double> final_bed_solid_in_m3yr,final_bed_solid_out_m3yr;
+    // Signed share of this step's settled solids received across submerged bed elements.
+    std::vector<double> final_lake_bed_transfer_m3yr;
     std::vector<double> final_washload_source_m3yr;
     // Lower bound on directly fluvial deposits still in place. Later removal
     // consumes this label first; colluvial emplacement receives no such label.

@@ -149,6 +149,7 @@ void watershed_sediment_fields(nb::dict& fields, const LocalSolidLedger& ledger)
         fields["final_sediment_receiver"] = arr(ledger.final_sediment_receiver);
         fields["final_bed_solid_in_m3yr"] = arr(ledger.final_bed_solid_in_m3yr);
         fields["final_bed_solid_out_m3yr"] = arr(ledger.final_bed_solid_out_m3yr);
+        fields["final_lake_bed_transfer_m3yr"] = arr(ledger.final_lake_bed_transfer_m3yr);
     }
     if (!ledger.final_sediment_secondary.empty()) {
         fields["final_sediment_secondary"] = arr(ledger.final_sediment_secondary);
