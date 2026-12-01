@@ -88,10 +88,11 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
                 initial.skel_top.v[k] -= dz;
             }
         }
+        const auto survey_levels=watershed_survey_levels(initial,options.watershed_refinement,reference);
         for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
             if (!supported[island]) continue;
             std::vector<double>* sampled = column_shift ? &mesh_shifts.emplace_back() : nullptr;
-            output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement, {}, column_shift, sampled));
+            output.watershed_initial.push_back(local_mesh(initial, survey, island, options.watershed_refinement, survey_levels, column_shift, sampled));
             if (!options.watershed_detail_refinement && options.watershed_replay && options.watershed_replay->refinement != 0) {
                 water_targets.push_back(local_mesh(initial, survey, island, options.watershed_replay->refinement, {}, column_shift));
             }
@@ -325,7 +326,9 @@ GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Confi
                     const Config refined_config = column_shift ? growing_fold_config(c, refined, std::move(detailed_shift)) : c;
                     bed.forming_config = local_forming_weather(refined, refined_config, weather, static_cast<int>(spinup_days));
                     bed.terrain = std::move(refined);
-                    bed.solid = local_evolve(bed.terrain, bed.forming_config, inp.seed, progress(detail));
+                    bed.solid = c.get("watershed.direct_formation",0) != 0 ?
+                        direct_watershed_bed(bed.terrain,bed.forming_config,progress(detail)) :
+                        local_evolve(bed.terrain, bed.forming_config, inp.seed, progress(detail));
                 }
                 if (options.watershed_replay && options.watershed_replay->refinement > 0) {
                     const int water_refinement = options.watershed_replay->refinement;

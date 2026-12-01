@@ -52,6 +52,30 @@ std::vector<uint8_t> pool_support(const LocalMesh& mesh, const std::vector<doubl
 }
 }
 
+std::vector<uint8_t> watershed_survey_levels(const Group& source,int refinement,const Config& config) {
+    if (!config.has_list("watershed.survey_windows_m")) return {};
+    const auto& windows=config.list("watershed.survey_windows_m");
+    if (windows.empty() || windows.size()%4 || refinement<1 || refinement>64 || (refinement&(refinement-1)))
+        throw std::invalid_argument("invalid watershed survey windows or refinement");
+    for (size_t i=0;i<windows.size();i+=4)
+        if (!(windows[i]<windows[i+2] && windows[i+1]<windows[i+3]) ||
+                !std::isfinite(windows[i]+windows[i+1]+windows[i+2]+windows[i+3]))
+            throw std::invalid_argument("watershed survey needs finite west, north, east, south bounds");
+    const double spacing=source.res_km*1000.;
+    std::vector<uint8_t> levels(size_t(source.H-1)*(source.W-1),1);
+    for (int r=0;r+1<source.H;++r) for (int c=0;c+1<source.W;++c) {
+        const double x=source.x0*1000.+(c+1)*spacing, z=-source.y0*1000.+(r+1)*spacing;
+        for (size_t i=0;i<windows.size();i+=4) {
+            const double distance=std::max({windows[i]-x,x-windows[i+2],windows[i+1]-z,z-windows[i+3],0.});
+            int level=refinement;
+            for (double padding=.5*spacing;level>1 && distance>padding;padding+=spacing) level/=2;
+            auto& current=levels[size_t(r)*(source.W-1)+c];
+            current=std::max(current,uint8_t(level));
+        }
+    }
+    return levels;
+}
+
 std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::vector<double>& registered_rock,
         const WatershedBed& bed, int rows, int cols, int refinement) {
     const auto& mesh = bed.terrain;
@@ -91,9 +115,12 @@ std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::
         if (subdivisions[quad]) levels[quad] = uint8_t(std::lround(std::sqrt(subdivisions[quad])));
     }
     for (const auto& face : mesh.triangles) {
+        const size_t cell = index(mesh.cells[face.cell].source_cell);
+        const bool surveyed=config.has_list("watershed.survey_windows_m");
+        if (surveyed && subdivisions[cell] < early.refinement*early.refinement) continue;
         for (int node : {face.a, face.b, face.c}) {
-            if (annual[node] >= minimum_runoff || final_pools[node] || early_pools[node]) {
-                const size_t cell = index(mesh.cells[face.cell].source_cell);
+            if (annual[node] >= minimum_runoff || final_pools[node] || early_pools[node] ||
+                    (surveyed && std::fabs(registered_rock[node])>relief_tolerance)) {
                 levels[cell] = uint8_t(refinement);
                 break;
             }

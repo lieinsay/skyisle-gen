@@ -767,6 +767,9 @@ rim_floor_m = 20.0            # 岸缘 + δ 不低于此（m，高程零点 = Zh
                               # 往下的 δ 按余量缩 —— δ × min(1, (岸缘 − rim_floor_m) / down_max_m)，低台面的群往下挪得少、岸缘不在下限上堆一摞
 
 [island.watershed]
+# 局部地形验收的可选项在 watershed_terrain_sample.toml。direct_formation 选择
+# 岩层受限的直接成形，survey_windows_m 仅选择调查格距，compact_files 选择游戏无损列块。
+# 正常世界沿用其已有生成规则与文件版本。
 enabled = false               # 完整流域样板：分散伸展初态 + 有限地表演化；不按湖面积/水深反推参数。
 extension_prior = true        # 显式运动学初态；关闭只用于同样板成因消融，不按结果调断距。
 linked_extension = false      # 区域成谷试验：按同一有限伸展预算比较连成带的共轭正断层。

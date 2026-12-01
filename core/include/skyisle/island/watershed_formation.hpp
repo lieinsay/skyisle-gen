@@ -28,6 +28,12 @@ struct WatershedReplay {
     std::vector<LocalPipeSpec> passages;
 };
 
+// Opt-in direct formation on registered rock. The input contacts describe the
+// fully folded survey; transport is integrated over the two structural epochs.
+LocalSolidLedger direct_watershed_bed(LocalMesh& mesh,const Config& config,
+    const std::function<void(int,double)>& progress = {});
+std::vector<uint8_t> watershed_survey_levels(const Group& source,int refinement,const Config& config);
+
 // 用两档同源岩面和原始覆土登记露岩，再用真实天气从这份岩土起算。
 WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObservation,2>& observations,
         const Config& config, const LocalWaterForcing& weather, int spinup_days, uint64_t seed,

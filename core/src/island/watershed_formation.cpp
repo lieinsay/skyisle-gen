@@ -29,7 +29,9 @@ WatershedBed form_watershed_bed(LocalMesh early, const std::array<EarlyRockObser
     }
     bed.forming_config = local_forming_weather(early, config, weather, spinup_days);
     bed.terrain = std::move(early);
-    bed.solid = local_evolve(bed.terrain, bed.forming_config, seed, progress);
+    bed.solid = config.get("watershed.direct_formation",0) != 0 ?
+        direct_watershed_bed(bed.terrain,bed.forming_config,progress) :
+        local_evolve(bed.terrain, bed.forming_config, seed, progress);
     return bed;
 }
 

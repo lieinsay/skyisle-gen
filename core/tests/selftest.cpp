@@ -54,6 +54,18 @@ static int fails = 0;
 
 int main() try {
     {
+        island::Group group;group.H=group.W=10;group.res_km=.1;group.x0=group.y0=0.;
+        Config config;
+        CHECK(island::watershed_survey_levels(group,4,config).empty());
+        config.vec["watershed.survey_windows_m"]={395.,395.,405.,405.};
+        auto levels=island::watershed_survey_levels(group,4,config);
+        CHECK(levels.size()==81 && levels[3*9+3]==4 && levels[4*9+4]==2 && levels[0]==1);
+        config.vec["watershed.survey_windows_m"]={395.,405.,390.,390.};
+        bool rejected=false;
+        try { island::watershed_survey_levels(group,4,config); } catch(const std::invalid_argument&) {rejected=true;}
+        CHECK(rejected);
+    }
+    {
         using namespace island;
         LocalMesh mesh;
         mesh.nodes.resize(3);
