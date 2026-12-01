@@ -135,6 +135,38 @@ def test_deep_throughflow_preserves_its_supported_pool_level():
     np.testing.assert_array_equal(mesh.flow_surface_geometry(head,volume,q),mesh.geometry(head))
 
 
+def test_main_inflow_can_cross_a_lip_into_a_deeper_slow_reach():
+    from test_local_watershed import _core
+    state = fixture(1, np.full((7,7),100.)).state()
+    nodes = state['nodes']
+    x, z = nodes[:,:2].T
+    bed = np.interp(z,[50,150,250,300,350,400,450,550,650],
+                      [.34,.21,.13,.052,0.,-.082,-.085,-.11,-.16])
+    nodes[:,2] = 100.+bed+.001*abs(x-250)*np.clip((350-z)/100,0,1)
+    nodes[:,3] = 0.
+    mesh = _core.local_mesh_restore(state)
+    t = state['triangles']
+    head = 100.+np.interp(state['cell_metrics'][:,1],[100,200,300,400,500,600],
+                          [.35,.21,.058,-.009,-.033,-.085])
+    volume = stored(state,head[t[:,3]])
+    a,b,u,v = state['faces'].T
+    inside = np.flatnonzero(b>=0)
+    low = np.zeros(len(inside))
+    q = np.zeros(len(a))
+    q[inside] = mesh.face_discharges(inside,head[a[inside]],low,head[b[inside]],low,.04)
+    # The receiver is 9 mm below the lip, with 24 mm of downstream head
+    # loss but more stored depth than that. Both sides can sustain a section.
+    edge, = np.flatnonzero((x[u]==250)&(x[v]==350)&(z[u]==350)&(z[v]==350))
+    assert q[edge]>0 and volume[b[edge]]/state['cell_metrics'][b[edge],2]>.024
+    surface = mesh.flow_surface_geometry(head,volume,q)[:,2:].reshape(-1,3,4)
+    shared = np.flatnonzero((t[:,:3]==u[edge]).any(1)&(t[:,:3]==v[edge]).any(1))
+    assert len(shared)==2
+    for ti in shared:
+        at = np.isin(t[ti,:3],[u[edge],v[edge]])
+        np.testing.assert_allclose(surface[ti,at,3]-surface[ti,at,2],.015,atol=1e-9)
+    np.testing.assert_allclose(stored(state,surface[:,:,3]),volume,atol=1e-8)
+
+
 def test_slow_lake_margin_stays_level_when_a_higher_trickle_enters_it():
     _, col = np.indices((7, 7))
     mesh = fixture(2, 100. + 4. * col, levels=np.full((6, 6), 2, dtype=np.uint8))

@@ -235,9 +235,19 @@ void join_flow_sections(const LocalMesh& m,const std::vector<SurfaceCell>& cells
     std::vector<int> open;
     for (size_t i=0;i<m.faces.size();++i) {
         const auto& f=m.faces[i];
-        if (f.b<0 || flux[i]==0 || !throughflow(cells[f.a]) || !throughflow(cells[f.b])) continue;
+        const double q=flux[i];
+        if (f.b<0 || q==0) continue;
+        const int from=q>0?f.a:f.b, to=q>0?f.b:f.a;
+        if (!throughflow(cells[from])) continue;
         const double invert=std::min(m.nodes[f.u].rock+m.nodes[f.u].soil,m.nodes[f.v].rock+m.nodes[f.v].soil);
-        if (std::min(head[f.a],head[f.b])<=invert && std::max(head[f.a],head[f.b])>invert) open.push_back(int(i));
+        if (head[from]<=invert || head[to]>invert) continue;
+        const auto& receiver=cells[to];
+        // A slow, deep reach can receive a real current across a dry storage
+        // edge. Its dominant inlet may be joined if its measured downstream
+        // head loss spans that deficit. A retained pool keeps its level.
+        if (!throughflow(receiver) && (receiver.retained || std::abs(q)!=receiver.inlet_q ||
+            receiver.outgoing_flux_drop<=(invert-head[to])*receiver.outgoing_flux)) continue;
+        open.push_back(int(i));
     }
     std::stable_sort(open.begin(),open.end(),[&](int a,int b){return std::abs(flux[a])>std::abs(flux[b]);});
     std::unordered_map<int,PinnedStages> pinned;
@@ -268,7 +278,12 @@ void join_flow_sections(const LocalMesh& m,const std::vector<SurfaceCell>& cells
         const double wa=distance(e.b),wb=distance(e.a);
         if (wa+wb==0) continue;
         const double d=(wa*da+wb*db)/(wa+wb),relief=std::abs(u.bed-v.bed);
-        const double level=low+(2*d<relief?std::sqrt(2*d*relief):d+.5*relief);
+        double level=low+(2*d<relief?std::sqrt(2*d*relief):d+.5*relief);
+        const int to=flux[fi]>0?e.b:e.a;
+        if (!throughflow(cells[to])) {
+            const auto& receiver=cells[to];
+            level=std::min(level,head[to]+receiver.outgoing_flux_drop/receiver.outgoing_flux);
+        }
         auto lp=pinned[e.a],rp=pinned[e.b];
         bool conflict=false;
         for (int node:{e.u,e.v}) {
