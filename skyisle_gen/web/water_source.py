@@ -38,12 +38,28 @@ class Archive:
         if len(data) < header.size:
             raise ValueError(f"{path.name} 文件头不完整")
         kind, group, signature, size = header.unpack_from(data)
-        if (kind, group, signature) != (magic, node, profile.encode("ascii")):
+        compact = magic == b"ZWB1" and kind == b"ZWB2"
+        if (not compact and kind != magic) or group != node or signature != profile.encode("ascii"):
             raise ValueError(f"{path.name} 格式、岛群或配置指纹不符，请核对真实产物")
         self.crc = zlib.crc32(data)
         self.raw = zlib.decompress(data[header.size:])
         if len(self.raw) != size:
             raise ValueError(f"{path.name} 解压长度不符")
+        if compact:
+            self.raw = bytearray(self.raw)
+            self.offset = struct.calcsize("<iiddB9d")
+            for _ in range(2):
+                self.array()
+            def restore(count, width):
+                values = self.array("u1", count * width)
+                for pos in range(0, len(values), 4096 * width):
+                    block = values[pos:pos + 4096 * width]
+                    block[:] = block.reshape(width, -1).T.copy().reshape(-1)
+            restore(self.take("I")[0], 84)
+            restore(self.take("I")[0], 8)
+            self.take("I")
+            restore((len(self.raw) - self.offset) // 4, 4)
+            self.finish()
         self.offset = 0
 
     def take(self, fmt):
@@ -174,10 +190,15 @@ def saved_frame(folder, entry, flat, island):
 
 def registered_source(ctx, catalog, node, island, year, day, seconds):
     ctx = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
+    entry = catalog.get("runs", {}).get(ctx.out_dir.name, {})
+    review = entry.get("review")
+    if review and (node, island, year) != (review["node"], review["island"], 0):
+        raise ValueError(f"此样板登记了第 0 年的 {review['node']} 群 {review['island']} 号岛，请选择登记岛查看水情")
+    if "profile" in entry:
+        ctx = with_island_profile(ctx, catalog["root"] / entry["profile"])
     settings = resolve_island_settings(ctx)
     flat = flat_config(settings.island)
     run = ctx.out_dir
-    entry = catalog.get("runs", {}).get(run.name, {})
     profile = hashlib.sha256(json.dumps(settings.island, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     if (entry and year == 0 and profile == catalog["settings_sha256"]
             and matches_manifest(run / "manifest.json", entry)):
@@ -192,14 +213,22 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
                     raise ValueError("剧情群包与所选行星或配置不符")
                 files = [group / "stamp.json", folder / "weather.bin", folder / f"bed-{island}.bin",
                          folder / f"state-{island}.bin"]
-                return [p for p in files if p.is_file()], lambda report, preview: published_frame(
-                    folder, entry["island_sha1"], flat, node, island, day, seconds, report, preview)
+                def read_published(report, preview):
+                    mesh, frame, pipes, label, config = published_frame(
+                        folder, entry["island_sha1"], flat, node, island, day, seconds, report, preview)
+                    if entry.get("source_label"):
+                        label = f"{entry['source_label']} · {label}"
+                    return mesh, frame, pipes, label, config
+                return [p for p in files if p.is_file()], read_published
         for sample in entry.get("snapshots", []):
             if (sample["node"], sample["island"], sample["day"], sample["seconds"]) != (node, island, day, seconds):
                 continue
             folder = root / sample["directory"]
             if folder.is_dir():
                 return [folder / k for k in sample["sha256"]], lambda report, preview: saved_frame(folder, sample, flat, island)
+
+    if review:
+        raise ValueError("样板注册的行星、配置或正式床面不匹配，请重新准备验收目录")
 
     def generate_frame(report, preview):
         from .. import _core

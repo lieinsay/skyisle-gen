@@ -20,6 +20,31 @@ def write_array(stream, array, dtype):
     stream.write(np.ascontiguousarray(array, dtype=dtype).data)
 
 
+def measure_stations(stations, xyz, triangles, depths):
+    """在原生双精度三角面内取样；共有边和游戏一样取最高水面。"""
+    answer = []
+    for station in stations:
+        x, z = station["x"], station["z"]
+        ground, stage = np.inf, -np.inf
+        for start in range(0, len(triangles), 65536):
+            points = xyz[triangles[start:start + 65536, :3]]
+            a, b, c = points.transpose(1, 0, 2)
+            bx, bz, cx, cz = b[:, 0]-a[:, 0], b[:, 2]-a[:, 2], c[:, 0]-a[:, 0], c[:, 2]-a[:, 2]
+            det = bx*cz - bz*cx
+            u = ((x-a[:, 0])*cz - (z-a[:, 2])*cx)/det
+            v = (bx*(z-a[:, 2]) - bz*(x-a[:, 0]))/det
+            weights = np.column_stack((1-u-v, u, v))
+            hits = np.flatnonzero(np.min(weights, axis=1) >= -1e-10)
+            if len(hits):
+                bed = points[hits, :, 1]
+                ground = min(ground, np.sum(weights[hits]*bed, axis=1).min())
+                if depths is not None:
+                    stage = max(stage, np.sum(weights[hits]*(bed+depths[start+hits]), axis=1).max())
+        if np.isfinite(ground):
+            answer.append(dict(station, bed_m=float(ground), depth_m=max(0., float(stage-ground)) if depths is not None else None))
+    return answer
+
+
 def publish_view(target, selection, load, report):
     if (target/"scene.json").is_file():
         return
@@ -216,6 +241,8 @@ def export_view(directory, selection, source, report):
                 format=VIEW_FORMAT, catchments=catchments, channel_edges=len(surface["channels"]), lake_count=int(large.sum()),
                 small_basin_count=int(len(bodies)-large.sum()),
                 water_vertices=water_at, split_shores=split_shores, cell_count=topo["cell_count"], chunks=chunks, pipes=pipes)
+    if "review_points" in selection:
+        info["review_points"] = measure_stations(selection["review_points"], xyz, tri, None if missing else surface["depth"])
     (directory/"scene.json").write_text(json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf8")
 
 
@@ -247,6 +274,9 @@ class WaterViews:
         if day >= days:
             raise ValueError(f"本行星年内日期应在 0 至 {days-1} 之间")
         sel = dict(run=rid, seed=ctx.seed, node=node, island=island, year=year, day=day, seconds=seconds)
+        review = self.catalog.get("runs", {}).get(rid, {}).get("review", {})
+        if (review.get("node"), review.get("island")) == (node, island):
+            sel["review_points"] = review["points"]
         files, source = registered_source(ctx, self.catalog, node, island, year, day, seconds)
         # 产物身份绑定到行星、成熟源、生产者和显示格式。新源或新内核不会沿用旧画面。
         from .. import _core

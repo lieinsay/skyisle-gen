@@ -298,7 +298,7 @@ class Handler(BaseHTTPRequestHandler):
         ctx = self.app.ctx(rid)
         out = ctx.out_dir / "islands" / str(node)
         from ..island import generate, products_stale
-        if force or products_stale(ctx, node, year):
+        if self._island_needs_generation(ctx, node, year, force):
             with self.app.island_lock:
                 generate(ctx, node, year=year, log=lambda *a: None)
         J = json.loads((out / "island.json").read_text(encoding="utf-8"))
@@ -311,11 +311,19 @@ class Handler(BaseHTTPRequestHandler):
                 "weather": C.get("weather", {}), "preview": f"/api/island/preview?run={rid}&node={node}&t={int(time.time())}",
                 "preview_main": f"/api/island/preview?run={rid}&node={node}&main=1&t={int(time.time())}", "dir": str(out)}
 
+    def _island_needs_generation(self, ctx, node, year, force):
+        from ..island import products_stale
+        stale = products_stale(ctx, node, year)
+        review = self.app.water.catalog.get("runs", {}).get(ctx.out_dir.name, {}).get("review", {})
+        if review.get("node") == node and (stale or force):
+            raise ValueError(f"已发布地形样板须从同一游戏包准备总览。{stale or '重新制包后可更新'}")
+        return bool(stale or force)
+
     def _island_data(self, rid, node, year, force=False, sets=None):
         ctx = self.app.ctx(rid)
         out = ctx.out_dir / "islands" / str(node)
         from ..island import generate, products_stale, resolve_island_settings
-        if force or products_stale(ctx, node, year):
+        if self._island_needs_generation(ctx, node, year, force):
             with self.app.island_lock:
                 generate(ctx, node, year=year, sets=list(sets or []), log=lambda *a: None)
         J = json.loads((out / "island.json").read_text(encoding="utf-8"))
@@ -350,6 +358,13 @@ class Handler(BaseHTTPRequestHandler):
         out = {"rows": int(hq.shape[0]), "cols": int(hq.shape[1]), "step": step,
                "height_u16": base64.b64encode(hq.tobytes()).decode("ascii"),
                "island_id_i16": base64.b64encode(pick(arrs["island_id"]).astype(np.int16).tobytes()).decode("ascii")}
+        review = self.app.water.catalog.get("runs", {}).get(rid, {}).get("review", {})
+        if review.get("node") == node:
+            wet = np.load(f.parent/"sample_wet.npy", allow_pickle=False)
+            if wet.shape != (H, W):
+                raise ValueError("样板湿格与地形的范围不同")
+            out["sample_wet_u8"] = base64.b64encode(pick(wet).astype("u1").tobytes()).decode("ascii")
+            out["height_f32"] = base64.b64encode(h.astype("<f4").tobytes()).decode("ascii")
         # P6b：landcover_natural = 没有人以前的地表（码同 landcover），landuse = 人工改造（0 没动过 … 7 采场，island/waterworks.py 的 LANDUSE_CLASSES）
         for k, dt in (("landcover", np.uint8), ("river", np.uint8), ("stream", np.uint8), ("lake", np.uint8), ("arable", np.uint8), ("cliff", np.uint8),
                       ("floodplain", np.uint8), ("terrain_zone", np.uint8), ("resource", np.uint8), ("landcover_natural", np.uint8), ("landuse", np.uint8),

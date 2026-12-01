@@ -969,6 +969,13 @@ async function request(url) {
 function installScene(next, resetCamera) {
   if (next.format !== 8) throw Error('当前端口仍在运行旧版服务，请打开新版水系调试台。');
   scene = next;
+  $('review').hidden = !scene.review_points?.length;
+  $('review-stations').replaceChildren(...(scene.review_points ?? []).map((point, index) => {
+    const button = document.createElement('button');
+    button.textContent = point.name;
+    button.onclick = () => focusStation(index);
+    return button;
+  }));
   scene.numberedCount=scene.catchments.filter(r=>r.number).length;
   scene.mainCount=scene.catchments.filter(r=>r.number && r.major_scale).length;
   scene.smallCount=scene.numberedCount-scene.mainCount;
@@ -996,9 +1003,28 @@ async function asset(view, part) {
   return (await request('/api/island/water/asset?' + new URLSearchParams({view, part}))).arrayBuffer();
 }
 function restoreRequestedView() {
+  if (params.has('station') && scene.review_points?.length) {
+    focusStation(Number(params.get('station')) - 1);
+    return;
+  }
   if (params.get('view') === 'side') setAngle('侧视');
   if (params.get('view') === 'top') setAngle('俯视');
   if (params.get('view') === 'region' && activeCatchment) focusCatchment();
+}
+function focusStation(index) {
+  const p = scene.review_points?.[index];
+  if (!p) return;
+  selectPipe(null, false);
+  camera.target = [p.x, p.bed_m, p.z];
+  camera.distance = p.span_m / (2 * tangent * Math.min(1, width / height));
+  camera.pitch = .82;
+  camera.mode = '验收点';
+  const depth = p.depth_m == null ? '水情载入中' : '水深 ' + number(p.depth_m, 3) + ' 米';
+  $('review-reading').textContent = p.name + ' · X ' + number(p.x) + '，Z ' + number(p.z) + ' · 床高 ' + number(p.bed_m,3) + ' 米 · ' + depth;
+  const url = new URL(location.href);
+  url.searchParams.set('station', String(index+1));
+  history.replaceState(null, '', url);
+  redraw();
 }
 async function start() {
   const opening = Number(query.get('seconds')), hh = Math.floor(opening / 3600),

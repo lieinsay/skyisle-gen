@@ -194,6 +194,7 @@ function selectWaterIsland(id) {
   link.href = '/water.html?' + params;
   link.textContent = '岛 ' + id + ' · 水系 3D 透视 ↗';
   link.hidden = false;
+  if (D?.island.meta.terrain_sample && id!==D.island.meta.terrain_sample.island) link.hidden=true;
   $('islandList').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.i === id));
   if (waterDay == null) params.delete('day');
   if (!q.has('seconds')) params.delete('seconds');
@@ -250,6 +251,9 @@ async function load(force = false, sets = null){
       conf: rr.confine_u8 ? b64(rr.confine_u8, Uint8Array) : null, fw: rr.floor_w_u8 ? b64(rr.floor_w_u8, Uint8Array) : null };   // C2 限制度、谷底宽
 
     R.res_m = D.island.raster.res_m * R.step;
+    if (rr.height_f32) R.h = b64(rr.height_f32,Float32Array).map(h=>Number.isFinite(h)?h+1:0);
+    R.sampleWet = rr.sample_wet_u8 ? b64(rr.sample_wet_u8,Uint8Array) : null;
+    configureSampleLayers();
     buildWarp(); refined = null;
     // 汇流点（别的线的终点，落在这条线的中段）平滑时不动：各线各自平滑时干流上的汇流点被挪开、支流的终点还在原处，放大后汇流处断开一截（用户 09-30 看出来的）
     const junc = new Set(D.rivers ? D.rivers.lines.map(L => { const e = L.pts[L.pts.length - 1]; return e[0] + ',' + e[1]; }) : []);
@@ -266,11 +270,28 @@ async function load(force = false, sets = null){
       const warm = D.climate.seasons.reduce((a, b) => (b.temp_c > a.temp_c ? b : a)); day = Math.round((warm.days[0] + warm.days[1]) / 2); $('daySl').value = day; renderDay(); draw(); }
     dayChosen = true;
     updateWaterDay();
+    if (D.island.meta.terrain_sample) selectWaterIsland(D.island.meta.terrain_sample.island);
     const captureName = D.island.meta.capture_model === 'topographic-v1' ? `地形竞争试验 ${D.island.meta.capture_passes} 轮` : '原有水系';
     const channelName = D.island.meta.channel_model === 'reach-gravel-v1' ? '连续河段水沙试验' : '原有河槽';
     setStatus(`就绪：${run} #${node} · ${R.rows}×${R.cols} @ ${R.res_m} m${R.step > 1 ? '（抽稀 ' + R.step + '×）' : ''} · ${captureName} · ${channelName} · 生成 ${D.island.meta.seconds} s`);
+    if (R.sampleWet) setStatus("快速地貌样板 · 群图显示游戏源栅格，选择岛 1 的 3D 透视可核对逐面床高与当刻水深");
   } catch (e) { setStatus('出错：' + e); console.error(e); }
   $('loading').style.display = 'none';
+}
+
+function configureSampleLayers(){
+  const sample = D.island.meta.terrain_sample;
+  for (const id of ['ovLive','ovVec','ovRiverScale','ovFlood','ovSpring','btnRegen','btnYear','btnCaptureTrial','btnCaptureLegacy','btnReachTrial','btnReachLegacy']) {
+    const element=$(id);
+    if (!element) continue;
+    if (sample && element.type==='checkbox') element.checked=false;
+    element.disabled=!!sample;
+  }
+  for (const option of $('baseSel').options)
+    option.disabled=!!sample && ['flowacc','slope','wt'].includes(option.value);
+  if ($('baseSel').selectedOptions[0]?.disabled) $('baseSel').value='terrain';
+  $('ovWater').parentElement.lastChild.textContent=sample?' 开局水面所在的源格（第 85 天 07:30）':' 河 / 溪涧 / 湖';
+  for (const id of ['hydro','rivers','riverProbe']) $(id).closest('.sec').hidden=!!sample;
 }
 
 // ------------------------------------------------------------ 侧栏
@@ -362,6 +383,7 @@ const REFINE_MIN_S = 1.5, CONT_MODES = ['terrain', 'hill', 'slope', 'temp', 'flo
 let refined = null, refineTimer = null, warpX = null, warpY = null;
 function rng32(a){ return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 function buildWarp(){
+  if (R.sampleWet) { warpX=warpY=null; return; }
   const { rows, cols } = R; warpX = new Float32Array(rows * cols); warpY = new Float32Array(rows * cols);
   for (const [span, amp, salt] of [[4, 0.42, 1], [2, 0.22, 2]]) {
     const lr = Math.ceil(rows / span) + 2, lc = Math.ceil(cols / span) + 2, rnd = rng32(node * 7919 + salt);
@@ -375,7 +397,7 @@ function buildWarp(){
   }
 }
 function refineKey(){ const cv = $('map'); return [view.s, view.tx, view.ty, cv.width, cv.height, base ? base._v : 0, liveDraw() && dayLayer ? dayLayer._v : -1].join(','); }
-function scheduleRefine(){ clearTimeout(refineTimer); refineTimer = setTimeout(() => { if (!R || !base || playing) return; refined = { key: refineKey(), img: renderRefined() }; draw(); }, 140); }
+function scheduleRefine(){ clearTimeout(refineTimer); refineTimer = setTimeout(() => { if (!R || !base || playing || R.sampleWet) return; refined = { key: refineKey(), img: renderRefined() }; draw(); }, 140); }
 // 4 邻格按双线性权重投票（RGBA 相同的算同一类），返回胜出格的 RGBA 下标
 function vote(A, u, v, rows, cols){
   const a = Math.min(cols - 1.001, Math.max(0, u)), c = Math.min(rows - 1.001, Math.max(0, v));
@@ -629,6 +651,9 @@ function buildBase(){
   }
   // 叠加层直接画进 base（栅格级）
   const vec = vecOn();
+  if ($('ovWater').checked && R.sampleWet) for (let p=0;p<rows*cols;p++) {
+    if (R.sampleWet[p]) {const o=4*p;d[o]=(d[o]+45)/2;d[o+1]=(d[o+1]+166)/2;d[o+2]=(d[o+2]+185)/2;}
+  }
   if ($('ovWater').checked && R.river && !liveDraw()) for (let p = 0; p < rows * cols; p++) { const o = p * 4; if (vec && !(R.lake && R.lake[p])) continue; if (R.lake && R.lake[p]) { d[o]=30; d[o+1]=80; d[o+2]=200; } else if (R.river[p]) { const v = R.river[p]; d[o]=40; d[o+1]=90+20*v; d[o+2]=200+15*v; } else if (R.stream && R.stream[p]) { d[o]=(d[o]+120)/2; d[o+1]=(d[o+1]+170)/2; d[o+2]=(d[o+2]+255)/2; } }
   if ($('ovFlood').checked && R.flood && !liveDraw()) for (let p = 0; p < rows * cols; p++) if (R.flood[p]) { const o = p * 4; d[o]=(d[o]+110)/2; d[o+1]=(d[o+1]+200)/2; d[o+2]=(d[o+2]+190)/2; }
   if ($('ovArable').checked && R.arable && !['resource', 'natural', 'landuse'].includes(mode)) for (let p = 0; p < rows * cols; p++) { const a = R.arable[p]; if (!a) continue; const o = p * 4; const c = FARM_RGB[a]; const w = a === 1 ? 0.25 : 0.67; d[o]=d[o]*(1-w)+c[0]*w; d[o+1]=d[o+1]*(1-w)+c[1]*w; d[o+2]=d[o+2]*(1-w)+c[2]*w; }
@@ -664,7 +689,7 @@ function draw(){
   if (cv.width !== cv.clientWidth || cv.height !== cv.clientHeight) { cv.width = cv.clientWidth; cv.height = cv.clientHeight; }
   if (!base) buildBase();
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#05070d'; ctx.fillRect(0, 0, cv.width, cv.height);
-  ctx.imageSmoothingEnabled = view.s < 1 || ['terrain', 'hill', 'slope', 'temp', 'flowacc'].includes($('baseSel').value);   // 连续量底图拉近时双线性，分类图（地表 / 地形区 / 资源 / 岛号）保持格子
+  ctx.imageSmoothingEnabled = view.s < 1 || (!R.sampleWet && ['terrain', 'hill', 'slope', 'temp', 'flowacc'].includes($('baseSel').value));   // 样板放大时可逐格核对游戏源高程
   const lk = lodK();
   if (liveDraw() && (!dayLayer || dayLayerDay !== day || dayLayer.lod !== lk)) buildDayLayer(day, lk);
   const rkey = refineKey();
@@ -672,7 +697,7 @@ function draw(){
   else {
     ctx.setTransform(view.s, 0, 0, view.s, view.tx, view.ty); ctx.drawImage(base, 0, 0);
     if (liveDraw()) ctx.drawImage(dayLayer, 0, 0, dayLayer.width * dayLayer.lod, dayLayer.height * dayLayer.lod);
-    if (view.s >= REFINE_MIN_S && !playing) scheduleRefine();
+    if (view.s >= REFINE_MIN_S && !playing && !R.sampleWet) scheduleRefine();
   }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (vecOn()) drawRivers(ctx);
