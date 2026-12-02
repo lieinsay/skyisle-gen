@@ -160,6 +160,35 @@ uint64_t edge_key(int a, int b) {
     return bin_key(std::min(a, b), std::max(a, b));
 }
 
+// Directional curvature changes with section azimuth. Fold reversed edges
+// together, retaining enough precision to identify parallel survey lines.
+int section_direction(V2 d) {
+    constexpr int half_turn = 10000000;
+    int angle = int(std::lround(std::atan2(d[1], d[0]) * half_turn / std::acos(-1.)));
+    return (angle + half_turn) % half_turn;
+}
+
+struct CurvatureWindow {
+    std::vector<double> samples;
+    V2 lo{INFINITY, INFINITY}, hi{-INFINITY, -INFINITY};
+    double median = 0.;
+    void add(V2 center, double value) {
+        samples.push_back(value);
+        for (int j = 0; j < 2; ++j) {
+            lo[j] = std::min(lo[j], center[j]);
+            hi[j] = std::max(hi[j], center[j]);
+        }
+    }
+    void finish() {
+        std::sort(samples.begin(), samples.end());
+        median = (samples[(samples.size() - 1) / 2] + samples[samples.size() / 2]) * .5;
+    }
+    bool brackets(V2 center) const {
+        return samples.size() >= 2 && center[0] >= lo[0] && center[0] <= hi[0] &&
+               center[1] >= lo[1] && center[1] <= hi[1];
+    }
+};
+
 // Unit height at the actual edge midpoint. The edge trace has zero end
 // gradients; its transverse derivative is zero on that edge from either
 // side. Both derivatives vanish on the other two edges. Subtracting the
@@ -242,15 +271,12 @@ struct TerrainStudy::Impl {
             throw std::invalid_argument("地形调查需要有效的原生岩土床面");
         if (observations.size() != values.size())
             throw std::invalid_argument("岩土边观测数量不符");
-        std::unordered_map<uint64_t, double> measured_tangent;
         for (size_t i = 0; i < observations.size(); ++i) {
             const auto [a, b] = observations[i];
             const auto h = values[i];
             if (a < 0 || b < 0 || a == b || size_t(a) >= m.nodes.size() || size_t(b) >= m.nodes.size() ||
                 h[3] < 0 || !std::all_of(h.begin(), h.end(), [](double v) { return std::isfinite(v); }))
                 throw std::invalid_argument("无效的同址岩土观测");
-            if (h[3] > 0)
-                measured_tangent[edge_key(a, b)] = 2 * ((h[1] - h[0]) + (h[1] - h[2]));
         }
         box = {INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY};
         for (size_t i = 0; i < m.nodes.size(); ++i) {
@@ -272,20 +298,13 @@ struct TerrainStudy::Impl {
                 const auto &other = m.nodes[m.adjacent[p]];
                 const V2 v = diff(xy(other), xy(n));
                 const double w = 1. / dot(v, v), dh = top(other) - h;
-                double rise = dh;
-                // The derivative at either endpoint, directed into its edge,
-                // is the coarse chord plus four times the independently
-                // observed midpoint departure (quadratic three-site profile).
-                if (!measured_tangent.empty() && n.soil > 0 && other.soil > 0) {
-                    auto it = measured_tangent.find(edge_key(int(i), m.adjacent[p]));
-                    if (it != measured_tangent.end())
-                        rise += it->second;
-                }
+                // The coarse slope is the predictor. A fine midpoint tests
+                // it and constrains its own edge; it must not train this slope.
                 xx += w * v[0] * v[0];
                 xz += w * v[0] * v[1];
                 zz += w * v[1] * v[1];
-                bx += w * v[0] * rise;
-                bz += w * v[1] * rise;
+                bx += w * v[0] * dh;
+                bz += w * v[1] * dh;
                 if (dh != 0.)
                     ring.emplace_back(std::atan2(v[1], v[0]), dh > 0 ? 1 : -1);
             }
@@ -367,8 +386,15 @@ struct TerrainStudy::Impl {
                 if (!(sites[f.ids[j]].anchors & (Rock | Rim))) {
                     const auto &g = sites[f.ids[j]].gradient;
                     const double strength = sites[f.ids[j]].support;
-                    f.dof[2 * j] = strength * (dot(g, diff(p[1], p[0])) - (h[1] - h[0]));
-                    f.dof[2 * j + 1] = strength * (dot(g, diff(p[2], p[0])) - (h[2] - h[0]));
+                    // A mixed soil/outcrop edge has no surveyed pinch-out
+                    // location. Preserve its chord, while the covered edge
+                    // of the same face can still follow its inferred slope.
+                    Bary departure{};
+                    for (int k = 0; k < 3; ++k)
+                        if (k != j && !(sites[f.ids[k]].anchors & (Rock | Rim)))
+                            departure[k] = dot(g, diff(p[k], p[j])) - (h[k] - h[j]);
+                    f.dof[2 * j] = strength * (departure[1] - departure[0]);
+                    f.dof[2 * j + 1] = strength * (departure[2] - departure[0]);
                 }
             double cap = 1.;
             if (f.dof != Weights{}) {
@@ -474,22 +500,70 @@ struct TerrainStudy::Impl {
                                const std::unordered_map<uint64_t, unsigned> &gates) {
         struct Observation {
             double offset, gain = 1.;
-            bool seen = false, allowed = true;
+            bool seen = false, allowed = true, surveyed = true;
         };
         std::unordered_map<uint64_t, Observation> obs;
+        using Window = std::array<int, 4>; // parent X, Z, underlying rock, section azimuth
+        std::map<Window, CurvatureWindow> windows;
+        auto lith = [&](const LocalNode &n) {
+            return bed.strat.on ? int(lith_at(n.rock, n.top, n.floor, bed.strat)) : 0;
+        };
+        auto key_at = [&](V2 center, int rock, V2 d) {
+            return Window{bin(center[0]), bin(center[1]), rock, section_direction(d)};
+        };
+        auto soft_edge = [&](int u, int v) {
+            return !((sites[u].anchors | sites[v].anchors) & (Rock | Rim));
+        };
         observation_counts[0] = edges.size();
         for (size_t i = 0; i < edges.size(); ++i) {
             auto [u, v] = edges[i];
             auto h = values[i];
             const auto key = edge_key(u, v);
             auto gate = gates.find(key);
-            bool allowed = h[3] > 0 && !((sites[u].anchors | sites[v].anchors) & (Rock | Rim)) &&
-                           (gate == gates.end() || gate->second == 3);
-            if (!obs.emplace(key, Observation{(h[1] - h[0]) * .5 + (h[1] - h[2]) * .5, 1., false, allowed}).second)
+            bool allowed = h[3] > 0 && soft_edge(u, v) && (gate == gates.end() || gate->second == 3);
+            double offset = (h[1] - h[0]) * .5 + (h[1] - h[2]) * .5;
+            if (!obs.emplace(key, Observation{offset, 1., false, allowed}).second)
                 throw std::invalid_argument("岩土边观测重复");
+            const auto &a = bed.nodes[u], &b = bed.nodes[v];
+            if (!allowed || lith(a) != lith(b))
+                continue;
+            V2 center{(a.x + b.x) * .5, (a.z + b.z) * .5}, d = diff(xy(b), xy(a));
+            Window w = key_at(center, lith(a), d);
+            // Midpoint departure from a chord scales with the squared length
+            // on a locally quadratic section. Retain the sign and physical units.
+            const double curvature = offset / dot(d, d);
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dz = -1; dz <= 1; ++dz)
+                    windows[{w[0] + dx, w[1] + dz, w[2], w[3]}].add(center, curvature);
         }
         if (obs.empty())
             return;
+        for (auto &item : windows)
+            item.second.finish();
+        for (const auto &edge : bed.edges) {
+            const int u = edge.a, v = edge.b;
+            const auto key = edge_key(u, v);
+            if (!soft_edge(u, v) || obs.count(key))
+                continue;
+            const auto &a = bed.nodes[u], &b = bed.nodes[v];
+            auto gate = gates.find(key);
+            if ((gate != gates.end() && gate->second != 3) || lith(a) != lith(b))
+                continue;
+            V2 center{(a.x + b.x) * .5, (a.z + b.z) * .5}, d = diff(xy(b), xy(a));
+            auto window = windows.find(key_at(center, lith(a), d));
+            if (window == windows.end() || !window->second.brackets(center))
+                continue;
+            double chord = top(b) - top(a);
+            const auto &s = sites[u], &t = sites[v];
+            double coarse = (s.gain * (dot(s.gradient, d) - chord) - t.gain * (dot(t.gradient, d) - chord)) / 8.;
+            double roundoff = 64 * std::numeric_limits<double>::epsilon() * std::max({1.,std::abs(top(a)),std::abs(top(b))});
+            if (std::abs(coarse) <= roundoff)
+                continue;
+            double offset = window->second.median * dot(d, d);
+            if (coarse * offset <= 0.)
+                offset = 0.; // conflicting evidence supports only the known chord
+            obs.emplace(key, Observation{offset, 1., false, true, false});
+        }
         for (auto &f : faces) {
             std::array<Observation *, 3> source{};
             Bary heights{}, soils{};
@@ -530,6 +604,8 @@ struct TerrainStudy::Impl {
             const auto &o = kv.second;
             if (!o.seen)
                 throw std::invalid_argument("观测不在登记的三角网边上");
+            if (!o.surveyed)
+                continue;
             observation_counts[1] += o.allowed;
             observation_counts[2] += o.allowed && o.gain > 0.;
         }

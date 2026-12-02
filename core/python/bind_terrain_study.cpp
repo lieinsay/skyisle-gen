@@ -8,7 +8,7 @@ using skyisle::island::LocalMesh;
 using skyisle::island::TerrainStudy;
 
 void bind_terrain_study(nb::module_ &m) {
-    m.attr("TERRAIN_STUDY_VERSION") = "hct-cover-profile-1";
+    m.attr("TERRAIN_STUDY_VERSION") = "hct-cover-profile-2";
     nb::class_<TerrainStudy>(m, "TerrainStudy")
         .def(nb::init<const LocalMesh &>(), nb::keep_alive<1, 2>(), nb::call_guard<nb::gil_scoped_release>())
         .def(nb::init<const LocalMesh &, const std::vector<std::array<int, 2>> &,

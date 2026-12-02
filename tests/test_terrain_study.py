@@ -82,8 +82,46 @@ def test_independent_midpoint_changes_soft_geometry_and_stays_shared():
     q=trial.points([mid.tolist()])[0]
     assert q[2]==pytest.approx(measured,abs=1e-9)
     assert list(trial.observation_counts)==[1,1,1]
+    # A registered bend on a planar slope cannot establish a bend on its
+    # other edges. Their endpoint slopes must be independent of this survey.
+    adjacent=edges[np.isin(edges,edge).sum(axis=1)==1]
+    other=trial.points(xy[adjacent].mean(axis=1).tolist())
+    np.testing.assert_allclose(other[:,8],0.,atol=1e-10)
     out=trial.map([30.,30.,43.,43.],False,108.)
     assert out['max_volume_error']<1e-10 and out['max_change']>=.0019
+
+
+def test_unlocated_soil_outcrop_contact_keeps_its_source_profile():
+    m=bed(lambda x,z:100.+.004*x*x+.11*z, lambda x,z:np.where(x<35.,0.,3.))
+    state=m.state();nodes=state['nodes'];edges=state['edges']
+    mixed=(nodes[edges[:,0],3]>0)!=(nodes[edges[:,1],3]>0)
+    contact=nodes[edges[mixed],:2]
+    assert len(contact)>0
+    along=np.linspace(0.,1.,7)[None,:,None]
+    coords=contact[:,0,None,:]+along*(contact[:,1,None,:]-contact[:,0,None,:])
+    study=_core.TerrainStudy(m)
+    np.testing.assert_allclose(study.points(coords.reshape(-1,2).tolist())[:,8],0.,atol=1e-10)
+    assert study.map([40.,20.,55.,40.],False,110.)['max_change']>.001
+
+
+def test_agreeing_parallel_profiles_support_a_bracketed_missing_bend():
+    m=bed(lambda x,z:100.+.002*x*x+.25*x+.15*z,lambda x,z:np.full_like(x,5.))
+    state=m.state();nodes=state['nodes'];edges=state['edges']
+    xy=nodes[edges,:2];mid=xy.mean(axis=1)
+    horizontal=np.isclose(xy[:,0,1],xy[:,1,1])
+    target=np.flatnonzero(horizontal)[np.argmin(np.linalg.norm(mid[horizontal]-[35.,35.],axis=1))]
+    row=np.flatnonzero(horizontal&np.isclose(mid[:,1],mid[target,1]))
+    row=row[np.argsort(mid[row,0])]
+    k=row.tolist().index(target)
+    witnesses=row[[k-1,k+1]]
+    before=_core.TerrainStudy(m).points([mid[target].tolist()])[0,8]
+    observed=2*before
+    end=nodes[edges[witnesses],2:4].sum(axis=2)
+    profiles=np.column_stack((end[:,0],end.mean(axis=1)+observed,end[:,1],[5.,5.]))
+    model=_core.TerrainStudy(m,edges[witnesses].tolist(),profiles.tolist())
+    after=model.points([mid[target].tolist()])[0,8]
+    assert before<-.001 and abs(after-observed)<abs(before-observed)
+    assert model.observation_counts[0]==2
 
 
 def test_bowl_keeps_its_spill_and_zero_head_is_dry():
