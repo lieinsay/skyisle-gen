@@ -1021,11 +1021,17 @@ function focusStation(index) {
   camera.mode = '验收点';
   if (p.reference_camera) {
     const fixed=p.reference_camera;
+    selectCatchment(0);
     camera.target=[p.x,fixed.level_m,p.z];
     camera.yaw=fixed.yaw;
     camera.pitch=fixed.pitch;
     camera.distance=fixed.distance_m*Math.max(1,fixed.aspect/(width/height));
     $('show-network').checked=$('show-surface').checked=$('solid-classes').checked=true;
+    $('show-pipes').checked=false;
+    if (Number.isFinite(fixed.terrain_transparency_pct)) {
+      $('alpha').value=String(fixed.terrain_transparency_pct);
+      $('alpha-value').textContent=$('alpha').value+'%';
+    }
     for (let i=0;i<waterClasses.length;i++) $('class-'+i).checked=true;
     updateSurface();
   }
