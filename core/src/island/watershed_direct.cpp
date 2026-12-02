@@ -61,6 +61,8 @@ void weather_column(LocalNode& v,const StratRec& strat,const Material& p,double 
 }
 
 void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger) {
+    const bool creep=c.get("watershed.direct_creep",0)!=0;
+    if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
     const auto count=m.nodes.size();
     std::vector<double> ground(count), initial(count), source(count);
     for (size_t k=0;k<count;++k) ground[k]=m.nodes[k].rock+m.nodes[k].soil;
@@ -158,6 +160,7 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
         m.nodes[k].soil+=distribution.thickness[k];
         ledger.direct_alluvium_m[k]+=distribution.thickness[k];
     }
+    if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
     if (c.get("local.loose_repose",0)!=0) local_relax_loose(m,c,ledger);
     ledger.max_forming_water_error_m3yr=std::max(ledger.max_forming_water_error_m3yr,water.max_budget_difference_m3yr);
 }

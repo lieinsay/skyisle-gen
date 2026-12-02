@@ -310,7 +310,13 @@ void local_relax_loose(LocalMesh&m,const Config&c,LocalSolidLedger&ledger,const 
             if(b.boundary){ledger.gravity_out+=moved*solid;ledger.bed_out+=moved*solid;}
             else {b.soil+=moved/b.area;modified(lo);}modified(hi);
             const double from=solid*a.area*(before_a-a.soil),to=b.boundary?solid*moved:solid*b.area*(b.soil-before_b);
-            const double residual=std::fabs(from-to),roundoff=64*std::numeric_limits<double>::epsilon()*solid*(a.area*(before_a+a.soil)+(b.boundary?moved:b.area*(before_b+b.soil)));
+            // At subnormal thicknesses a relative roundoff bound can itself
+            // be zero. Converting one depth ulp on each side back to volume
+            // sets the absolute precision of this conservation check.
+            const double min_depth=std::numeric_limits<double>::denorm_min();
+            const double subnormal_bound=min_depth*(4.+2.*solid*(a.area+(b.boundary?0.:b.area)));
+            const double residual=std::fabs(from-to),roundoff=subnormal_bound+
+                64*std::numeric_limits<double>::epsilon()*solid*(a.area*(before_a+a.soil)+(b.boundary?moved:b.area*(before_b+b.soil)));
             ledger.max_loose_transfer_residual_m3=std::max(ledger.max_loose_transfer_residual_m3,residual);
             if(residual>roundoff){std::ostringstream message;message.precision(17);message<<"local loose transport: face inventory transfer lost material; from="<<from<<" to="<<to<<" residual="<<residual<<" roundoff="<<roundoff<<" hi="<<hi<<" lo="<<lo<<" area_a="<<a.area<<" area_b="<<b.area<<" soil_a0="<<before_a<<" soil_a1="<<a.soil<<" soil_b0="<<before_b<<" soil_b1="<<b.soil<<" moved="<<moved;throw std::runtime_error(message.str());}
             ledger.loose_face_transfer+=moved*solid;++ledger.loose_transfers;

@@ -118,6 +118,8 @@ struct LocalSolidLedger {
     // gravity_out is a subset of bed_out; loose_face_transfer counts every
     // conservative face transfer, including repeated passage of material.
     double gravity_out=0,loose_face_transfer=0,max_loose_slope_excess_m=0;
+    double creep_solid_transfer_m3=0;
+    int64_t creep_substeps=0;
     double max_loose_transfer_residual_m3=0;
     int64_t loose_transfers=0;
     // Diagnostic before the fast loose transfer, never a final water depth.
@@ -151,6 +153,7 @@ struct LocalSolidLedger {
 };
 LocalSolidLedger local_evolve(LocalMesh& mesh,const Config& cfg,uint64_t seed,
     const std::function<void(int,double)>& progress={});
+void transport_hillslope_soil(LocalMesh& mesh,const Config& config,double years,LocalSolidLedger& ledger);
 void local_relax_loose(LocalMesh&,const Config&,LocalSolidLedger&,const std::vector<int>* disturbed=nullptr,
                        std::vector<int>* changed=nullptr);
 double local_coefficient_bound(const LocalMesh& mesh,const Config& cfg,double dt);

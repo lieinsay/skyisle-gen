@@ -1160,6 +1160,42 @@ int main() try {
         }
     }
     {
+        island::LocalMesh slope;
+        slope.nodes.resize(9);
+        for (int i=0;i<9;++i) {
+            auto& v=slope.nodes[i];v.x=i;v.area=i==4?2.:1.;v.boundary=i==0||i==8;
+            slope.offsets.push_back(int(slope.adjacent.size()));
+            if (i) { slope.adjacent.push_back(i-1);slope.edge_index.push_back(i-1); }
+            if (i<8) { slope.adjacent.push_back(i+1);slope.edge_index.push_back(i);slope.edges.push_back({i,i+1,1.,1.}); }
+        }
+        slope.offsets.push_back(int(slope.adjacent.size()));
+        slope.nodes[4].soil=1.;
+        island::LocalSolidLedger ledger;
+        ledger.direct_alluvium_m.assign(9,0.);ledger.direct_alluvium_m[4]=1.;
+        skyisle::Config material;
+        material.num={{"surface.creep_d_m2_yr",.0032},{"surface.creep_sc",1.25},{"surface.creep_smax",.9},
+                      {"surface.creep_h_m",.5},{"surface.lake_tol_m",.001}};
+        auto pond=slope;pond.nodes[0].rock=pond.nodes[8].rock=2.;
+        island::LocalSolidLedger pond_ledger;
+        island::transport_hillslope_soil(pond,material,500.,pond_ledger);
+        CHECK(pond.nodes[4].soil==1. && pond_ledger.creep_solid_transfer_m3==0.);
+        island::transport_hillslope_soil(slope,material,500.,ledger);
+        double volume=0.;
+        for (int i=0;i<9;++i) {
+            CHECK(slope.nodes[i].rock==0. && slope.nodes[i].soil>=0.);
+            CHECK(std::abs(slope.nodes[i].soil-slope.nodes[8-i].soil)<1e-12);
+            volume+=slope.nodes[i].area*slope.nodes[i].soil;
+        }
+        CHECK(std::abs(volume-2.)<1e-12 && slope.nodes[3].soil>0. && slope.nodes[4].soil<1.);
+        CHECK(ledger.creep_substeps>1 && ledger.creep_solid_transfer_m3>0. && ledger.labeled_solid_removed_m3>0.);
+        for (auto& v:slope.nodes) v.soil=0.;
+        slope.nodes[4].rock=3.;slope.nodes[4].area=13.020833333333334;slope.nodes[3].area=26.041666666666664;
+        slope.nodes[4].soil=5.*std::numeric_limits<double>::denorm_min();
+        material.num["surface.slide_friction_deg"]=38.;material.num["surface.gs_tol_m"]=.001;
+        island::local_relax_loose(slope,material,ledger);
+        CHECK(slope.nodes[4].soil==0. && slope.nodes[3].soil>0.);
+    }
+    {
         island::Group source;
         source.H = source.W = 9;
         source.res_km = .1;
