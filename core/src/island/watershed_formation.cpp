@@ -43,6 +43,8 @@ WatershedReplay prepare_watershed_replay(const LocalMesh& bed, const Config& for
         passages = local_project_passages(bed, *finer_terrain, projection, passages);
     }
     WatershedReplay result;
+    if (forming_config.get("watershed.direct_formation",0)>=2)
+        result.runoff_manning_n=forming_config.get("hydro.reach_manning_n");
     result.terrain = local_hydraulic_mesh(finer_terrain ? *finer_terrain : bed, passages.portal_nodes);
     result.passages = std::move(passages.pipes);
     return result;

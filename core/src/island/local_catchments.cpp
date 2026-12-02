@@ -72,7 +72,7 @@ double wet_fraction(std::array<double,3> d) {
 }
 
 void rank_catchment_channels(const LocalMesh& mesh,const LocalRoute& routes,const std::vector<double>& contributing_m2,
-        double min_m2,LocalCatchments& survey) {
+        double min_m2,LocalCatchments& survey,const std::vector<uint8_t>* surveyed_edges) {
     struct Branch {
         int max_order=0,heads=0;
         bool tied=false;
@@ -85,21 +85,27 @@ void rank_catchment_channels(const LocalMesh& mesh,const LocalRoute& routes,cons
     for (auto it=routes.order.rbegin();it!=routes.order.rend();++it) {
         const int v=*it,next=routes.receiver[v],index=survey.vertex_id[v]-1;
         const auto& branch=branches[v];
+        auto& r=survey.regions[index];
+        if (surveyed_edges) r.longest_channel_m=std::max(r.longest_channel_m,branch.length);
         if (next<0) {
-            auto& r=survey.regions[index];
             r.stream_order=branch.heads ? branch.order() : 0;
-            r.headwaters=branch.heads; r.longest_channel_m=branch.length;
+            r.headwaters=branch.heads;
+            if (!surveyed_edges) r.longest_channel_m=branch.length;
             continue;
         }
-        if (contributing_m2[v]<min_m2) continue;
-        has_channel[index]=true;
+        const bool surveyed=surveyed_edges ? (*surveyed_edges)[v]!=0 : contributing_m2[v]>=min_m2;
+        // Tributaries can still drain through a lake to the same island outlet.
+        // Carry their order, but do not add the virtual crossing to reach length.
+        if (!surveyed && (!surveyed_edges || !branch.heads)) continue;
+        if (surveyed) has_channel[index]=true;
         auto& downstream=branches[next];
         const int order=branch.order();
         if (order>downstream.max_order) {downstream.max_order=order;downstream.tied=false;}
         else if (order==downstream.max_order) downstream.tied=true;
         downstream.heads+=std::max(1,branch.heads);
         const auto &a=mesh.nodes[v],&b=mesh.nodes[next];
-        downstream.length=std::max(downstream.length,branch.length+std::hypot(a.x-b.x,a.z-b.z));
+        if (surveyed)
+            downstream.length=std::max(downstream.length,branch.length+std::hypot(a.x-b.x,a.z-b.z));
     }
     std::vector<LocalCatchment*> ranked;
     for (size_t i=0;i<survey.regions.size();++i) {

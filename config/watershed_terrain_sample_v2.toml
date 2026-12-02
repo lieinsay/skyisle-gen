@@ -1,0 +1,10 @@
+# 与 watershed_group.toml 叠用。固定窗口和第一版相同，窗外的源河谷与湖盆也按调查结果分档。
+[island.watershed]
+direct_formation = 2
+compact_files = true
+group_refinement = 4
+detail_refinement = 8
+survey_windows_m = [22850, -25750, 23550, -25050, 23950, -33100, 25450, -31700]
+
+[island.local]
+facet_flow = 1

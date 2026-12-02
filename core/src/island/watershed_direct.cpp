@@ -151,7 +151,9 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
             if (outgoing*part>0) donor[next]=std::min(donor[next],ground[k]);
         });
     }
-    const auto distribution=lake.bed_increment(zero,fill);
+    auto distribution=lake.bed_increment(zero,fill);
+    if (c.get("watershed.direct_formation",0)>=2)
+        ledger.backwater_reassigned_solid_m3+=p.solid*place_backwater_load(m,wet,sill,ground,distribution.thickness);
     for (size_t k=0;k<count;++k) {
         m.nodes[k].soil+=distribution.thickness[k];
         ledger.direct_alluvium_m[k]+=distribution.thickness[k];

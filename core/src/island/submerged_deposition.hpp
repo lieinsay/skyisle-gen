@@ -2,6 +2,8 @@
 #include "skyisle/island/local_watershed.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <numeric>
 
 namespace skyisle::island {
 
@@ -73,4 +75,60 @@ public:
         return result;
     }
 };
+
+// In a long formative interval the old sediment path ceases to drain when
+// aggradation downstream reaches the supplying bed. The balance of that
+// event occupies backwater accommodation on the connected submerged contact.
+// Only the newly retained load is available. Keep the old substrate and the
+// volume of each merged control; a dry ridge or a different spill isolates it.
+inline double place_backwater_load(const LocalMesh& mesh, const std::vector<uint8_t>& wet,
+        const std::vector<double>& spill, const std::vector<double>& bed, std::vector<double>& added) {
+    const size_t count = mesh.nodes.size();
+    std::vector<int> parent(count), size(count, 1), order;
+    std::iota(parent.begin(), parent.end(), 0);
+    std::vector<double> volume(count), capacity(count), level(count);
+    std::vector<double> initial = added;
+    for (size_t i = 0; i < count; ++i) {
+        if (wet[i]) order.push_back(int(i));
+        level[i] = bed[i] + added[i];
+    }
+    auto root = [&](int i) {
+        while (parent[i] != i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+    };
+    for (;;) {
+        bool merged = false;
+        for (const auto& edge : mesh.edges) {
+            int a = edge.a, b = edge.b;
+            if (!wet[a] || !wet[b] || spill[a] != spill[b]) continue;
+            if (bed[a] < bed[b]) std::swap(a,b);
+            const double roundoff = 64.*std::numeric_limits<double>::epsilon()*std::max(1.,std::abs(spill[a]));
+            if (bed[a]-bed[b] <= roundoff || level[b]-level[a] <= roundoff) continue;
+            int ga = root(a), gb = root(b);
+            if (ga == gb) continue;
+            if (size[ga] < size[gb]) std::swap(ga,gb);
+            parent[gb] = ga; size[ga] += size[gb]; merged = true;
+        }
+        if (!merged) break;
+        std::fill(volume.begin(), volume.end(), 0.);
+        std::fill(capacity.begin(), capacity.end(), 0.);
+        for (int i : order) {
+            const int g = root(i);
+            volume[g] += mesh.nodes[i].area*initial[i];
+            capacity[g] += mesh.nodes[i].area*(spill[i]-bed[i]);
+        }
+        // Retain the existing accommodation-fraction closure on the enlarged
+        // control. For a common spill, a partially filled pair keeps the sign
+        // of its original relief; only full capacity yields a level terrace.
+        for (int i : order) {
+            const int g = parent[i];
+            if (size[g] == 1) continue;
+            added[i] = (spill[i]-bed[i])*std::clamp(volume[g]/capacity[g],0.,1.);
+            level[i] = bed[i]+added[i];
+        }
+    }
+    double moved = 0.;
+    for (int i : order) moved += mesh.nodes[i].area*std::max(0.,added[i]-initial[i]);
+    return moved;
+}
 }

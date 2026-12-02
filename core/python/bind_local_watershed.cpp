@@ -545,7 +545,8 @@ void bind_local_watershed(nb::module_& module) {
                 for (const auto& e:edges) indices.insert(indices.end(),e.begin(),e.end());
                 if (observed) {
                     const auto basins=survey_local_basins(mesh);
-                    auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow,&basins);
+                    const double roughness=cfg.get("watershed.direct_formation",0)>=2?cfg.get("hydro.reach_manning_n"):0.;
+                    auto faces=local_flow_surface(mesh,water.moment_stage,water.moment_volume,flow,&basins,roughness);
                     lakes=measure_local_lakes(mesh,basins,water,faces,&bodies);
                     mark_local_channel_flow(mesh,channels,flow,faces,&catchments);
                     measure_catchment_wet_area(mesh,faces,catchments);
@@ -592,14 +593,14 @@ void bind_local_watershed(nb::module_& module) {
             result["lake_area_m2"]=LAKE_AREA_M2;
             return result;
         },nb::arg("config"),nb::arg("stage").none(),nb::arg("volume").none(),nb::arg("flow").none())
-        .def("flow_surface_geometry",[](const LocalMesh&m,nb::handle heads,nb::handle volumes,nb::handle fluxes){
+        .def("flow_surface_geometry",[](const LocalMesh&m,nb::handle heads,nb::handle volumes,nb::handle fluxes,double roughness){
             const auto h=anyvec<double>(heads),v=anyvec<double>(volumes),q=anyvec<double>(fluxes);
             std::vector<WaterBedFace> faces;
-            {nb::gil_scoped_release release;faces=local_flow_surface(m,h,v,q);}
+            {nb::gil_scoped_release release;faces=local_flow_surface(m,h,v,q,nullptr,roughness);}
             std::vector<double> values;values.reserve(faces.size()*14);
             for(const auto& f:faces){values.insert(values.end(),{double(f.island),double(f.kind)});for(const auto& p:f.v)values.insert(values.end(),{p.x,p.z,p.bed,p.stage});}
             return to_np(std::move(values),{faces.size(),14});
-        })
+        },nb::arg("stage"),nb::arg("volume"),nb::arg("flow"),nb::arg("runoff_manning_n")=0.)
         .def("terrain_appearance",[](const LocalMesh&m,nb::handle traced,double scale){
             const auto thickness=anyvec<double>(traced);std::vector<std::array<float,5>> values;
             {nb::gil_scoped_release release;values=local_terrain_appearance(m,thickness,scale);}

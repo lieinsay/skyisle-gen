@@ -33,6 +33,7 @@
 #include "../src/island/layout_footprint.hpp"
 #include "../src/island/territory_capacity.hpp"
 #include "../src/island/submerged_deposition.hpp"
+#include "../src/island/bed_channel_routes.hpp"
 
 using namespace skyisle;
 
@@ -53,6 +54,41 @@ static int fails = 0;
     } while (0)
 
 int main() try {
+    {
+        using namespace island;
+        LocalMesh mesh;mesh.nodes.resize(7);
+        const std::vector<double> z={0.,2.,5.,1.,2.,3.,4.};
+        mesh.offsets.push_back(0);
+        for(int k=0;k<7;++k){
+            mesh.nodes[k].x=k;mesh.nodes[k].area=1.;mesh.nodes[k].boundary=k==0;
+            if(k>0){mesh.adjacent.push_back(k-1);mesh.edge_index.push_back(k-1);}
+            if(k<6){mesh.adjacent.push_back(k+1);mesh.edge_index.push_back(k);mesh.edges.push_back({k,k+1,1,1});}
+            mesh.offsets.push_back(int(mesh.adjacent.size()));
+        }
+        const auto flow=bed_channel_routes(mesh,z);
+        CHECK(flow.drainage.receiver[3]==2 && flow.drainage.receiver[2]==1 && flow.pool_reach[3]);
+        CHECK(flow.contributing_m2[0]==7 && flow.contributing_m2[1]==6 && flow.contributing_m2[3]==4);
+        std::vector<int> position(7);
+        for(int k=0;k<7;++k) position[flow.drainage.order[k]]=k;
+        for(int k=1;k<7;++k) CHECK(position[flow.drainage.receiver[k]]<position[k]);
+    }
+    {
+        using namespace island;
+        LocalMesh mesh;
+        mesh.nodes.resize(5);
+        for (auto& n:mesh.nodes) n.area=1.;
+        mesh.nodes[0].area=2.;
+        mesh.edges={{0,1,1.,1.},{1,2,1.,1.},{2,3,1.,1.},{3,4,1.,1.}};
+        // New load at the lower station would block the old descent. Only
+        // this connected wet pair shares it, at their common fill fraction.
+        std::vector<double> load={0.,4.5,0.,.5,1.};
+        const double moved=place_backwater_load(mesh,{1,1,0,1,1},{6,6,9,6,7},{2,0,9,1,0},load);
+        CHECK(moved>0 && std::abs(2.*load[0]+load[1]-4.5)<1e-12);
+        CHECK(2.+load[0]>load[1] && std::abs(load[0]/4.-load[1]/6.)<1e-14);
+        CHECK(load[2]==0 && load[3]==.5 && load[4]==1.);
+        std::vector<double> supported={.2,.1,0,.5,.1},old=supported;
+        CHECK(place_backwater_load(mesh,{1,1,0,1,1},{6,6,9,6,7},{2,0,9,1,0},supported)==0 && supported==old);
+    }
     {
         island::Group group;group.H=group.W=10;group.res_km=.1;group.x0=group.y0=0.;
         Config config;

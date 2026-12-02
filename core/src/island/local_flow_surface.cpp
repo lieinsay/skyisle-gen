@@ -183,6 +183,106 @@ double section_depth(double low,double high) {
     return .5*high*(high/(high-low));
 }
 
+struct RunoffOpening {
+    InterfaceSection section;
+    double discharge, length, perimeter, hydraulic_grade, surface_grade;
+    bool free_outlet;
+};
+
+// The inventory alone does not determine wetted width. Test the proposed
+// section with the same Manning roughness and actual signed boundary flow.
+// Taking the larger of the measured head gradient and local surface slope is
+// a generous capacity bound. A section that fails it cannot carry this flow.
+double runoff_capacity(const RunoffOpening& e,double d0,double d1,double tilt,double manning) {
+    const double high=std::max(d0,d1),low=std::min(d0,d1);
+    if (high<=0.) return 0.;
+    const double wet=low>=0.?1.:high/(high-low),bottom=std::max(0.,low);
+    if (e.free_outlet) {
+        const double ratio=bottom/high;
+        const double mean=ratio==0.?.4:ratio==1.?1.:-std::expm1(2.5*std::log(ratio))/(2.5*(1.-ratio));
+        return std::sqrt(9.81)*std::pow(2./3.,1.5)*e.length*wet*high*std::sqrt(high)*mean;
+    }
+    const double mean=.5*(high+bottom),radius=e.length*mean/e.perimeter;
+    const double conveyance=e.length*wet*mean*std::cbrt(radius*radius)/manning;
+    return conveyance*std::sqrt(std::max(e.hydraulic_grade,tilt*e.surface_grade));
+}
+
+void constrain_runoff(const LocalMesh& m,const std::vector<SurfaceCell>& cells,const std::vector<double>& head,
+        const std::vector<double>& volume,const std::vector<double>& flow,double manning,std::vector<WaterBedFace>& faces) {
+    std::vector<uint8_t> moving(cells.size());
+    for (size_t t=0;t<faces.size();++t) if (faces[t].kind==3) moving[m.triangles[t].cell]=1;
+    std::vector<std::vector<RunoffOpening>> openings(cells.size());
+    auto ground=[&](int k){return m.nodes[k].rock+m.nodes[k].soil;};
+    for (size_t i=0;i<m.faces.size();++i) {
+        const auto& edge=m.faces[i];
+        if (flow[i]==0.) continue;
+        const int donor=flow[i]>0?edge.a:edge.b, next=flow[i]>0?edge.b:edge.a;
+        if (donor<0 || !moving[donor]) continue;
+        const double a=ground(edge.u),b=ground(edge.v);
+        const auto section=section_of(m,donor,edge);
+        const auto& p=faces[section.triangle].v;
+        const double dx=p[1].x-p[0].x,dz=p[1].z-p[0].z,ex=p[2].x-p[0].x,ez=p[2].z-p[0].z;
+        const double dh=p[1].stage-p[0].stage,eh=p[2].stage-p[0].stage;
+        const double grade=std::hypot(dh*ez-eh*dz,dx*eh-ex*dh)/std::abs(dx*ez-dz*ex);
+        const double tail=next<0?std::min(a,b):std::max(std::min(a,b),head[next]);
+        openings[donor].push_back({section,std::abs(flow[i]),edge.length,std::hypot(edge.length,b-a),
+            std::max(0.,head[donor]-tail)/edge.distance,grade,next<0});
+    }
+    for (size_t i=0;i<cells.size();++i) {
+        if (!moving[i] || openings[i].empty()) continue;
+        const double h=head[i];
+        auto depth=[&](const InterfaceSection& sec,int corner,double t,double lift) {
+            const auto& f=faces[sec.triangle];const auto& p=f.v[corner];
+            return h-p.bed+(f.kind==3?t*(p.stage-h)+lift:0.);
+        };
+        std::vector<InterfaceSection> crests;
+        for (int e:cells[i].dry_crests) crests.push_back(section_of(m,int(i),m.faces[e]));
+        auto supported=[&](double t,double lift) {
+            for (const auto& s:crests)
+                if (std::max(depth(s,s.u,t,lift),depth(s,s.v,t,lift))>1e-9) return false;
+            for (const auto& e:openings[i]) {
+                const auto& s=e.section;
+                if (runoff_capacity(e,depth(s,s.u,t,lift),depth(s,s.v,t,lift),t,manning)
+                        <e.discharge*(1.-1e-8)) return false;
+            }
+            return true;
+        };
+        if (supported(1.,0.)) continue;
+        auto inventory=[&](double t,double lift) {
+            double sum=0.;
+            for (int ti:m.cells[i].triangles) {
+                const auto& f=faces[ti];
+                std::array<double,3> d;
+                for (int k=0;k<3;++k) d[k]=h-f.v[k].bed+(f.kind==3?t*(f.v[k].stage-h)+lift:0.);
+                sum+=m.triangles[ti].area*mean_positive(d);
+            }
+            return sum;
+        };
+        double bound=0.;
+        for (int ti:m.cells[i].triangles) if (faces[ti].kind==3)
+            for (const auto& p:faces[ti].v) bound=std::max(bound,h-p.stage);
+        double lo=0.,hi=1.,accepted_lift=0.;
+        // Both endpoints have the same inventory. Convexity of positive
+        // depth bounds the intermediate vertical correction between 0 and
+        // the shift needed to restore every originally wet corner.
+        if (supported(0.,0.)) for (int step=0;step<32;++step) {
+            const double t=.5*(lo+hi);
+            double lower=0.,upper=t*bound;
+            for (int solve=0;solve<45;++solve) {
+                const double lift=.5*(lower+upper);
+                if (inventory(t,lift)<volume[i]) lower=lift; else upper=lift;
+            }
+            const double lift=.5*(lower+upper);
+            if (supported(t,lift)) {lo=t;accepted_lift=lift;} else hi=t;
+        }
+        for (int ti:m.cells[i].triangles) if (faces[ti].kind==3) {
+            auto& f=faces[ti];
+            for (auto& p:f.v) p.stage=h+lo*(p.stage-h)+accepted_lift;
+            if (lo==0.) f.kind=1;
+        }
+    }
+}
+
 // Pin the shared section while conserving the accepted stock. Away from the
 // section keep the signed dry relief and scale the existing wet columns.
 // This preserves downstream wet low points. Reject a contact if the existing
@@ -378,7 +478,8 @@ void preserve_submerged_edges(const LocalMesh& m,const std::vector<double>& head
 }
 
 std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vector<double>& head,
-        const std::vector<double>& volume,const std::vector<double>& flux,const LocalBasinSurvey* basins) {
+        const std::vector<double>& volume,const std::vector<double>& flux,const LocalBasinSurvey* basins,
+        double runoff_manning_n) {
     if (head.size()!=m.cells.size() || volume.size()!=m.cells.size() || flux.size()!=m.faces.size())
         throw std::invalid_argument("flow surface: incomplete accepted state");
     auto result=local_faces(m,head);
@@ -502,6 +603,7 @@ std::vector<WaterBedFace> local_flow_surface(const LocalMesh& m,const std::vecto
             for (auto& v:face.v) v.stage=v.bed+depth;
         }
     }
+    if (runoff_manning_n>0.) constrain_runoff(m,cells,head,volume,flux,runoff_manning_n,result);
     preserve_submerged_edges(m,head,result);
     if (std::none_of(cells.begin(),cells.end(),throughflow)) return result;
     LocalBasinSurvey measured;

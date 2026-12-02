@@ -88,7 +88,7 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
                 initial.skel_top.v[k] -= dz;
             }
         }
-        const auto survey_levels=watershed_survey_levels(initial,options.watershed_refinement,reference);
+        const auto survey_levels=watershed_survey_levels(initial,options.watershed_refinement,reference,&survey);
         for (int island = 0; island < static_cast<int>(supported.size()); ++island) {
             if (!supported[island]) continue;
             std::vector<double>* sampled = column_shift ? &mesh_shifts.emplace_back() : nullptr;

@@ -52,7 +52,7 @@ std::vector<uint8_t> pool_support(const LocalMesh& mesh, const std::vector<doubl
 }
 }
 
-std::vector<uint8_t> watershed_survey_levels(const Group& source,int refinement,const Config& config) {
+std::vector<uint8_t> watershed_survey_levels(const Group& source,int refinement,const Config& config,const Group* drainage) {
     if (!config.has_list("watershed.survey_windows_m")) return {};
     const auto& windows=config.list("watershed.survey_windows_m");
     if (windows.empty() || windows.size()%4 || refinement<1 || refinement>64 || (refinement&(refinement-1)))
@@ -63,13 +63,22 @@ std::vector<uint8_t> watershed_survey_levels(const Group& source,int refinement,
             throw std::invalid_argument("watershed survey needs finite west, north, east, south bounds");
     const double spacing=source.res_km*1000.;
     std::vector<uint8_t> levels(size_t(source.H-1)*(source.W-1),1);
+    const bool regional=drainage && config.get("watershed.direct_formation",0)>=2;
     for (int r=0;r+1<source.H;++r) for (int c=0;c+1<source.W;++c) {
+        auto& current=levels[size_t(r)*(source.W-1)+c];
+        if (regional) {
+            // The two independent early-rock surveys cover the island. Sample
+            // their first finer scale also on native channels and lake margins.
+            for (int k : {r*source.W+c,r*source.W+c+1,(r+1)*source.W+c,(r+1)*source.W+c+1}) {
+                if ((drainage->river.size() && drainage->river.v[k]) ||
+                        (drainage->lake.size() && drainage->lake.v[k])) current=uint8_t(std::min(2,refinement));
+            }
+        }
         const double x=source.x0*1000.+(c+1)*spacing, z=-source.y0*1000.+(r+1)*spacing;
         for (size_t i=0;i<windows.size();i+=4) {
             const double distance=std::max({windows[i]-x,x-windows[i+2],windows[i+1]-z,z-windows[i+3],0.});
             int level=refinement;
             for (double padding=.5*spacing;level>1 && distance>padding;padding+=spacing) level/=2;
-            auto& current=levels[size_t(r)*(source.W-1)+c];
             current=std::max(current,uint8_t(level));
         }
     }
@@ -114,14 +123,19 @@ std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::
     for (size_t quad = 0; quad < count; ++quad) {
         if (subdivisions[quad]) levels[quad] = uint8_t(std::lround(std::sqrt(subdivisions[quad])));
     }
+    const bool surveyed=config.has_list("watershed.survey_windows_m");
+    const bool regional=surveyed && config.get("watershed.direct_formation",0)>=2;
+    std::vector<uint8_t> channels;
+    if (regional) channels=pilot_valley_stations(mesh,config);
     for (const auto& face : mesh.triangles) {
         const size_t cell = index(mesh.cells[face.cell].source_cell);
-        const bool surveyed=config.has_list("watershed.survey_windows_m");
-        if (surveyed && subdivisions[cell] < early.refinement*early.refinement) continue;
+        const bool outside=surveyed && subdivisions[cell] < early.refinement*early.refinement;
+        if (outside && !regional) continue;
         for (int node : {face.a, face.b, face.c}) {
-            if (annual[node] >= minimum_runoff || final_pools[node] || early_pools[node] ||
-                    (surveyed && std::fabs(registered_rock[node])>relief_tolerance)) {
-                levels[cell] = uint8_t(refinement);
+            if ((regional ? channels[node]!=0 : annual[node]>=minimum_runoff) || final_pools[node] || early_pools[node] ||
+                    (surveyed && !outside && std::fabs(registered_rock[node])>relief_tolerance)) {
+                const int base=int(std::lround(std::sqrt(subdivisions[cell])));
+                levels[cell] = uint8_t(outside ? std::min({refinement,2*base,4}) : refinement);
                 break;
             }
         }

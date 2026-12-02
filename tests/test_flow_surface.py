@@ -74,6 +74,31 @@ def test_flowing_film_on_a_plane_reaches_both_ends_of_its_flow_path():
     np.testing.assert_allclose(stored(s,geom[:,:,3]),volume,rtol=1e-9,atol=1e-8)
     assert (mesh.geometry(stage)[:,2:].reshape(-1,3,4)[interior,:,3]-geom[interior,:,2]).min() < 0
 
+    # At small measured discharges the same plane can actually carry the film.
+    # When the edges carry more, the same water needs a deeper, narrower section.
+    weak=mesh.flow_surface_geometry(stage,volume,flux*.001,.035)[:,2:].reshape(-1,3,4)
+    np.testing.assert_allclose(weak[interior,:,3]-weak[interior,:,2],thickness,rtol=0,atol=1e-9)
+    constrained=mesh.flow_surface_geometry(stage,volume,flux,.035)[:,2:].reshape(-1,3,4)
+    np.testing.assert_allclose(stored(s,constrained[:,:,3]),volume,rtol=1e-8,atol=1e-7)
+    assert np.any(np.min(constrained[interior,:,3]-constrained[interior,:,2],axis=1)<0)
+
+
+def test_bed_channel_survey_needs_a_trough_and_keeps_the_descending_valley():
+    from skyisle_gen import _core
+    m=fixture(2); state=m.state(); nodes=state["nodes"]
+    x,z=nodes[:,:2].T
+    cfg=_core.make_config(dict(num={"local.facet_flow":1.,"watershed.direct_formation":2.,
+                                    "hydro.stream_min_km2":0.,"surface.lake_tol_m":.001},vec={},str={}))
+    nodes[:,2]=150.-.031*x-.019*z; nodes[:,3]=0.
+    plane=_core.local_mesh_restore(state)
+    assert len(plane.water_view_surface(cfg,None,None,None)["channels"])==0
+    nodes[:,2]=150.-.031*x+.15*np.abs(z-350.)
+    valley=_core.local_mesh_restore(state)
+    links=valley.water_view_surface(cfg,None,None,None)["channels"]
+    assert len(links)>2 and len(np.unique(links[:,0]))==len(links)
+    assert np.all(nodes[links[:,0],2]>nodes[links[:,1],2])
+    assert np.any((z[links[:,0]]==350.)&(z[links[:,1]]==350.))
+
 
 def test_standing_water_dry_banks_and_no_flow_keep_the_original_surface():
     mesh=fixture(2);s=mesh.state();h=np.maximum(mesh.dry_levels(),102.)

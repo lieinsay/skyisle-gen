@@ -1,4 +1,6 @@
 #include "skyisle/island/local_watershed.hpp"
+#include "skyisle/island/local_passages.hpp"
+#include "bed_channel_routes.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,6 +10,108 @@
 #include <tuple>
 
 namespace skyisle::island {
+namespace {
+
+// A facet can apportion runoff to both ends of the edge hit by its fall line.
+// Surveying a bed channel needs a longitudinal descent and a transverse trough.
+// A numerical receiver on a virtual spill surface supplies neither observation.
+std::vector<uint8_t> surveyed_valleys(const LocalMesh& mesh,const LocalRoute& routes,
+        const std::vector<double>& area,const std::vector<double>& bed,double minimum,double tolerance,
+        const BedChannelRoutes* drainage=nullptr) {
+    const size_t count=mesh.nodes.size();
+    std::vector<uint8_t> sides(count),supported(count),wide(count);
+    std::vector<double> length(count);
+    for (const auto& t:mesh.triangles) {
+        const int id[]={t.a,t.b,t.c};
+        for (int k=0;k<3;++k) {
+            const int from=id[k],to=routes.receiver[from];
+            if (to<0 || area[from]<minimum || (bed[from]-bed[to]<=tolerance && !(drainage && drainage->pool_reach[from])) ||
+                    (drainage && drainage->spill_link[from])) continue;
+            const int next=(k+1)%3,prev=(k+2)%3;
+            if (id[next]!=to && id[prev]!=to) continue;
+            const int other=id[id[next]==to?prev:next];
+            const auto& a=mesh.nodes[from]; const auto& b=mesh.nodes[to]; const auto& p=mesh.nodes[other];
+            const double dx=b.x-a.x,dz=b.z-a.z,l2=dx*dx+dz*dz;
+            const double along=((p.x-a.x)*dx+(p.z-a.z)*dz)/l2;
+            const double side=bed[other]-(bed[from]+along*(bed[to]-bed[from]));
+            if (side>tolerance) ++sides[from];
+            length[from]=std::sqrt(l2);
+        }
+    }
+    LocalBankSurvey banks(mesh);
+    for (size_t i=0;i<count;++i) {
+        if (length[i]==0.) continue;
+        if (sides[i]==2 && !(drainage && drainage->pool_reach[i])) { supported[i]=1; continue; }
+        const int j=routes.receiver[i];
+        const auto& a=mesh.nodes[i]; const auto& b=mesh.nodes[j];
+        const double x=.5*(a.x+b.x),z=.5*(a.z+b.z),base=.5*(bed[i]+bed[j]);
+        const double nx=-(b.z-a.z)*mesh.source_res/length[i],nz=(b.x-a.x)*mesh.source_res/length[i];
+        wide[i]=banks.elevation(x+nx,z+nz,bed)>base+tolerance &&
+                banks.elevation(x-nx,z-nz,bed)>base+tolerance;
+        if (drainage && drainage->pool_reach[i] && sides[i]==2) wide[i]=1;
+    }
+    // Continue across a sampled broad bottom only between surveyed bed reaches,
+    // with two banks at the native survey spacing. An unconfined plane, an
+    // uphill crossing or an unsurveyed long gap cannot seed a new river.
+    const double infinity=std::numeric_limits<double>::infinity();
+    std::vector<double> downstream(count,infinity),upstream(count,infinity);
+    if (drainage) {
+        const auto anchor=supported;
+        // A persistent surveyed reach may enter a real bed hollow or end at
+        // the island rim. Wider valley sections still supply bank evidence.
+        // Only unconfined portions spend the geometrical interpolation span.
+        for (int i:routes.order) {
+            const int j=routes.receiver[i];
+            if (anchor[i] || j<0 || drainage->spill_link[i]) downstream[i]=0.;
+            else if (length[i]>0.) downstream[i]=(wide[i]?0.:length[i])+downstream[j];
+        }
+        for (auto it=routes.order.rbegin();it!=routes.order.rend();++it) {
+            const int i=*it,j=routes.receiver[i];
+            if (length[i]<=0.) continue;
+            if (drainage->receiving_spill[i] && wide[i]) upstream[i]=0.;
+            if (anchor[i]) upstream[j]=0.;
+            else {
+                if (upstream[i]+downstream[i]<=mesh.source_res) supported[i]=1;
+                upstream[j]=std::min(upstream[j],upstream[i]+(wide[i]?0.:length[i]));
+            }
+        }
+        std::vector<uint8_t> incoming(count);
+        for (size_t i=0;i<count;++i) if (supported[i]) incoming[routes.receiver[i]]=1;
+        for (size_t i=0;i<count;++i) if (supported[i]) {
+            const int j=routes.receiver[i];
+            if (!incoming[i] && !supported[j] && !mesh.nodes[j].boundary)
+                supported[i]=0; // A single unconnected cross section is a trough observation, not a river.
+        }
+        return supported;
+    }
+    for (int i:routes.order) {
+        if (supported[i]) downstream[i]=0.;
+        else if (wide[i]) downstream[i]=length[i]+downstream[routes.receiver[i]];
+    }
+    for (auto it=routes.order.rbegin();it!=routes.order.rend();++it) {
+        const int i=*it,j=routes.receiver[i];
+        if (j<0) continue;
+        if (supported[i]) upstream[j]=0.;
+        else if (wide[i]) {
+            if (upstream[i]+downstream[i]<=mesh.source_res) supported[i]=1;
+            upstream[j]=std::min(upstream[j],upstream[i]+length[i]);
+        }
+    }
+    return supported;
+}
+}
+
+std::vector<uint8_t> pilot_valley_stations(const LocalMesh& mesh,const Config& config) {
+    std::vector<double> ground,area;
+    for (const auto& v:mesh.nodes) {ground.push_back(v.rock+v.soil);area.push_back(v.area);}
+    const auto routes=config.get("local.facet_flow",0)!=0 ? local_facet_routes(mesh,ground) : local_routes(mesh,ground);
+    for (auto it=routes.order.rbegin();it!=routes.order.rend();++it) routes.deliver(*it,area[*it],area);
+    const auto supported=surveyed_valleys(mesh,routes,area,ground,
+        config.get("hydro.stream_min_km2")*1e6,config.get("surface.lake_tol_m"));
+    auto stations=supported;
+    for (size_t i=0;i<stations.size();++i) if (supported[i]) stations[routes.receiver[i]]=1;
+    return stations;
+}
 
 std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config,
         std::vector<std::array<int,2>>* channel_edges,LocalCatchments* catchments) {
@@ -18,21 +122,31 @@ std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Con
         ground.push_back(v.rock+v.soil);
         area.push_back(v.area);
     }
-    const auto routes=config.get("local.facet_flow",0)!=0 ? local_facet_routes(mesh,ground) : local_routes(mesh,ground);
-    for (auto i=routes.order.rbegin();i!=routes.order.rend();++i) routes.deliver(*i,area[*i],area);
+    const bool bed_survey=config.get("watershed.direct_formation",0)>=2;
+    BedChannelRoutes network;
+    if (bed_survey) {
+        network=bed_channel_routes(mesh,ground);
+        area=std::move(network.contributing_m2);
+    } else {
+        network.drainage=config.get("local.facet_flow",0)!=0 ? local_facet_routes(mesh,ground) : local_routes(mesh,ground);
+        for (auto i=network.drainage.order.rbegin();i!=network.drainage.order.rend();++i)
+            network.drainage.deliver(*i,area[*i],area);
+    }
+    const auto& routes=network.drainage;
     const double min_m2=config.get("hydro.stream_min_km2")*1e6;
+    const auto supported=bed_survey?surveyed_valleys(mesh,routes,area,ground,min_m2,config.get("surface.lake_tol_m"),&network):std::vector<uint8_t>{};
     if (catchments) {
         *catchments=delineate_local_catchments(mesh,routes);
-        rank_catchment_channels(mesh,routes,area,min_m2,*catchments);
+        rank_catchment_channels(mesh,routes,area,min_m2,*catchments,bed_survey?&supported:nullptr);
     }
     std::vector<DrainagePoint> points;
     if (channel_edges) channel_edges->clear();
     for (size_t i=0;i<area.size();++i) {
-        if (area[i]<min_m2 || routes.receiver[i]<0) continue;
+        if (area[i]<min_m2 || routes.receiver[i]<0 || (bed_survey && !supported[i])) continue;
         DrainagePoint station{mesh.nodes[i].x,mesh.nodes[i].z,area[i]*1e-6,int(i)};
         int branch=0;
         routes.receivers(int(i),[&](int to,double fraction) {
-            if (fraction<=0.) return;
+            if (fraction<=0. || (bed_survey && to!=routes.receiver[i])) return;
             station.downstream[branch++]=to;
             if (channel_edges) channel_edges->push_back({int(i),to});
         });

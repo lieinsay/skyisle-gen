@@ -90,10 +90,11 @@ struct LocalCatchments {
 };
 LocalCatchments delineate_local_catchments(const LocalMesh& mesh,const LocalRoute& routes);
 void rank_catchment_channels(const LocalMesh& mesh,const LocalRoute& routes,const std::vector<double>& contributing_m2,
-        double min_m2,LocalCatchments& survey);
+        double min_m2,LocalCatchments& survey,const std::vector<uint8_t>* surveyed_edges=nullptr);
 void measure_catchment_wet_area(const LocalMesh& mesh,const std::vector<WaterBedFace>& faces,LocalCatchments& survey);
 std::vector<DrainagePoint> survey_local_channels(const LocalMesh& mesh,const Config& config,
         std::vector<std::array<int,2>>* channel_edges=nullptr,LocalCatchments* catchments=nullptr);
+std::vector<uint8_t> pilot_valley_stations(const LocalMesh& mesh,const Config& config);
 void mark_local_channel_flow(const LocalMesh& mesh,const std::vector<DrainagePoint>& channels,
         const std::vector<double>& flow,std::vector<WaterBedFace>& faces,LocalCatchments* survey=nullptr);
 struct LocalDepression {double spill_level=0,bottom=0;std::vector<int> nodes;};
@@ -106,6 +107,7 @@ struct LocalSlideRecord {
     double scar_m2=0,rock_m3=0,loose_solid_m3=0,deposit_m3=0,export_m3=0;
 };
 struct LocalSolidLedger {
+    double backwater_reassigned_solid_m3=0; // Part of retained incoming sediment, not a new source.
     double lateral_rock_m3=0,lateral_loose_m3=0,lateral_fines_m3=0;
     int64_t lateral_contacts=0;
     double years=0,rock0=0,rock1=0,soil0=0,soil1=0;
@@ -279,7 +281,8 @@ std::vector<WaterBedFace> local_faces(const LocalMesh& mesh,const std::vector<do
 // Output keeps the original bed and storage per control. Kind 3 denotes slope runoff.
 struct LocalBasinSurvey;
 std::vector<WaterBedFace> local_flow_surface(const LocalMesh& mesh, const std::vector<double>& head,
-    const std::vector<double>& volume, const std::vector<double>& signed_flux,const LocalBasinSurvey* basins=nullptr);
+    const std::vector<double>& volume, const std::vector<double>& signed_flux,const LocalBasinSurvey* basins=nullptr,
+    double runoff_manning_n=0.);
 // Horizontal mean velocity (m/s) and whether the measured faces resolve both components.
 std::vector<std::array<double,3>> local_surface_current(const LocalMesh& mesh,
     const std::vector<double>& head,const std::vector<double>& volume,const std::vector<double>& signed_flux);
