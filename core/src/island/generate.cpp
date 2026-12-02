@@ -33,6 +33,15 @@ void prepare_watershed_initial(GeneratedGroup& output, const NodeInputs& inp, co
     reference.num["watershed.enabled"] = 1;
     reference.num["hydro.capture_topographic_v1"] = 0;
     reference.num["hydro.reach_geometry_v1"] = 0;
+    if (config.get("watershed.structural_start",0)!=0) {
+        // The direct bed consumes the two structural epochs' weathering,
+        // discharge and sediment once. The legacy raster sculptor already
+        // cuts single-receiver valleys and has no corresponding solid ledger.
+        // Preserve island layout, stratigraphy, regional deformation and the
+        // native coast while observing pre-incision rock at all three scales.
+        reference.num["terrain.carve_rounds_main"]=0.;
+        reference.num["terrain.carve_rounds_small"]=0.;
+    }
     const bool growing_fold = options.watershed_formation_spinup && config.get("watershed.fold_growth_years", 0) > 0;
     Group initial = build_terrain(inp, pv, reference, options.res_m, options.threads, false, nullptr,
         growing_fold ? &regional_shift : nullptr, &output.group);
