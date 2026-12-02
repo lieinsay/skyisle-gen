@@ -200,7 +200,7 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
     flat = flat_config(settings.island)
     run = ctx.out_dir
     profile = hashlib.sha256(json.dumps(settings.island, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    if (entry and year == 0 and profile == catalog["settings_sha256"]
+    if (entry and year == 0 and profile == entry.get("settings_sha256", catalog.get("settings_sha256"))
             and matches_manifest(run / "manifest.json", entry)):
         root = catalog["root"]
         if "groups" in entry:

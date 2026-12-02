@@ -1019,6 +1019,16 @@ function focusStation(index) {
   camera.distance = p.span_m / (2 * tangent * Math.min(1, width / height));
   camera.pitch = .82;
   camera.mode = '验收点';
+  if (p.reference_camera) {
+    const fixed=p.reference_camera;
+    camera.target=[p.x,fixed.level_m,p.z];
+    camera.yaw=fixed.yaw;
+    camera.pitch=fixed.pitch;
+    camera.distance=fixed.distance_m*Math.max(1,fixed.aspect/(width/height));
+    $('show-network').checked=$('show-surface').checked=$('solid-classes').checked=true;
+    for (let i=0;i<waterClasses.length;i++) $('class-'+i).checked=true;
+    updateSurface();
+  }
   const depth = p.depth_m == null ? '水情载入中' : '水深 ' + number(p.depth_m, 3) + ' 米';
   $('review-reading').textContent = p.name + ' · X ' + number(p.x) + '，Z ' + number(p.z) + ' · 床高 ' + number(p.bed_m,3) + ' 米 · ' + depth;
   const url = new URL(location.href);
