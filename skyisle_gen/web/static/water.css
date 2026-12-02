@@ -15,6 +15,7 @@
   font: 14px/1.55 "Segoe UI","Microsoft YaHei",sans-serif;
 }
 
+#terrain-review { margin-left: auto; }
 body {
   margin: 0;
   color: var(--ink);

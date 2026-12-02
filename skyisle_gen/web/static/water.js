@@ -6,6 +6,13 @@ for (const [key, fallback] of Object.entries(
          {run: 'seed42', node: '0', island: '0', year: '0', day: '85', seconds: '27000'}))
   query.set(key, params.get(key) ?? fallback);
 $('back').href = '/island.html?' + query;
+const terrainSource = {'seed42-terrain-v3': 'terrain-sample-v3', 'seed42-terrain': 'terrain-sample'}[query.get('run')];
+if (terrainSource && ['127.0.0.1', 'localhost'].includes(location.hostname)) {
+  const terrain = $('terrain-review');
+  terrain.href = 'http://127.0.0.1:8648/?' + new URLSearchParams(
+      {source: terrainSource, node: query.get('node'), island: query.get('island'), station: 'shore', mode: 'base'});
+  terrain.hidden = false;
+}
 const number = (n, digits = 2) => new Intl.NumberFormat('zh-CN', {maximumFractionDigits: digits}).format(n);
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
 const sub = (a, b) => a.map((v, i) => v - b[i]);
