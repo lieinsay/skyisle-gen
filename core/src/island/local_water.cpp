@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <iostream>
+#include <sstream>
 #include <limits>
 #include <chrono>
 #include <cstring>
@@ -63,8 +64,14 @@ struct VolumeCurve {
             A.push_back(area);V.push_back(volume);B.push_back(b);C.push_back(c);
         }
     }
-    std::array<double,3> at(Head h)const {
-        if(h<=Head(z.front()))return {0,0,0};const size_t j=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;const double d=h.difference(Head(z[j]));
+    std::array<double,3> at(Head h,bool storage_tangent=false)const {
+        if(h<=Head(z.front())){
+            // The dry footprint supplies no evaporation. For a positive Newton
+            // displacement a flat bottom accepts dV/dh equal to its actual area.
+            if(storage_tangent && h==Head(z.front()))return {0,A.front(),B.front()};
+            return {0,0,0};
+        }
+        const size_t j=std::upper_bound(z.begin(),z.end(),h)-z.begin()-1;const double d=h.difference(Head(z[j]));
         return {std::max(0.0,V[j]+A[j]*d+.5*B[j]*d*d+C[j]*d*d*d/3),std::clamp(A[j]+B[j]*d+C[j]*d*d,0.0,total_area),std::max(0.0,B[j]+2*C[j]*d)};
     }
     Head level(double volume)const {
@@ -195,8 +202,8 @@ struct CompositeStorage {
     bool exact_cache=false;
     mutable std::atomic<int64_t>dry_member_queries{0};
     static constexpr size_t block_size=64;
-    std::array<double,3> measure(const std::vector<int>&cells,Head h,const std::vector<double>*blocks=nullptr)const {
-        if(cells.size()==1)return geometry[cells[0]]->at(h);
+    std::array<double,3> measure(const std::vector<int>&cells,Head h,const std::vector<double>*blocks=nullptr,bool storage_tangent=false)const {
+        if(cells.size()==1)return geometry[cells[0]]->at(h,storage_tangent);
         std::array<double,3>sum{},error{};
         auto add=[&](const std::array<double,3>&v){for(int i=0;i<3;++i){const double y=v[i]-error[i],t=sum[i]+y;error[i]=(t-sum[i])-y;sum[i]=t;}};
         if(blocks && !blocks->empty()){
@@ -209,12 +216,12 @@ struct CompositeStorage {
                     // only identical repetitions. No approximation or cutoff.
                     for(size_t p=first;p<last;++p){const auto before_sum=sum,before_error=error;add({});if(std::memcmp(sum.data(),before_sum.data(),sizeof(double)*3)==0 && std::memcmp(error.data(),before_error.data(),sizeof(double)*3)==0)break;}
                     skipped+=int64_t(last-first);
-                }else for(size_t p=first;p<last;++p)add(geometry[cells[p]]->at(h));
+                }else for(size_t p=first;p<last;++p)add(geometry[cells[p]]->at(h,storage_tangent));
             }dry_member_queries.fetch_add(skipped,std::memory_order_relaxed);
-        }else for(int k:cells)add(geometry[k]->at(h));
+        }else for(int k:cells)add(geometry[k]->at(h,storage_tangent));
         return sum;
     }
-    std::array<double,3> at(int owner,Head h)const {return measure(members[owner],h,exact_cache?&block_minimum[owner]:nullptr);}
+    std::array<double,3> at(int owner,Head h,bool storage_tangent=false)const {return measure(members[owner],h,exact_cache?&block_minimum[owner]:nullptr,storage_tangent);}
     Head inverse(const std::vector<int>&cells,double lower,double volume,Head hint,const std::vector<double>*blocks=nullptr)const {
         if(volume<=0)return Head(lower);
         if(cells.size()==1)return geometry[cells[0]]->level(volume);
@@ -467,6 +474,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         }
     }
     const bool scc_linear=c.get("local.water_scc_linear",LOCAL_WATER_SCC_LINEAR_DEFAULT)!=0;
+    const bool resolve_wetting_front=c.get("watershed.direct_formation",0)>=2;
     const bool exact_cache=c.get("local.water_exact_evaluation_cache",LOCAL_WATER_EXACT_CACHE_DEFAULT)!=0;
     const int evaluation_threads=std::clamp(int(c.get("local.water_threads",1)),1,32);
     auto independent=[&](size_t count,auto&&fn){
@@ -843,8 +851,9 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         node_edges.assign(ids.size(),{});for(size_t k=0;k<edges.size();++k){node_edges[edges[k].a].push_back(int(k));if(edges[k].b>=0)node_edges[edges[k].b].push_back(int(k));}
         active_order.clear();std::vector<uint8_t>seen(ids.size());for(int k:order)if(cell_index[k]>=0 && !seen[cell_index[k]]){seen[cell_index[k]]=1;active_order.push_back(cell_index[k]);}
     };rebuild();
-    const bool trace=c.get("local.water_trace",0)!=0;
-    if(trace)std::cerr<<"local-water V4 cells="<<nc<<" controls="<<ids.size()<<" surface_faces="<<edges.size()<<" conduit_junctions="<<next_junction-int(nc)<<std::endl;
+    const bool trace_all=c.get("local.water_trace",0)!=0;
+    const double trace_step=c.get("local.water_trace_max_dt_s",0);
+    if(trace_all)std::cerr<<"local-water V4 cells="<<nc<<" controls="<<ids.size()<<" surface_faces="<<edges.size()<<" conduit_junctions="<<next_junction-int(nc)<<std::endl;
     using Clock=std::chrono::steady_clock;auto progress_time=Clock::now();
     double step=w.initial_step_seconds>0?std::min(max_step,w.initial_step_seconds):std::min(max_step,w.day_seconds);
     auto capture_moment=[&](int day){
@@ -893,6 +902,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             if(progress && std::chrono::duration<double>(Clock::now()-progress_time).count()>30){progress(int(day),std::accumulate(volume.begin(),volume.end(),0.0),elapsed);progress_time=Clock::now();}
             double stop=interval_stop;if(day>=size_t(std::max(0,w.evaluation_start_day)) && elapsed<w.day_seconds*.5-1e-6)stop=std::min(stop,w.day_seconds*.5);if(int(day)==w.moment_day && elapsed<w.moment_seconds-1e-6)stop=std::min(stop,w.moment_seconds);
             const double dt=std::min(step,stop-elapsed),fraction=dt/w.day_seconds;const size_t n=ids.size();
+            const bool trace=trace_all || (trace_step>0. && dt<=trace_step);
             std::vector<double>old(n),input(n),loss(n),requested_loss(n),physical_input(nc),requested_evap(nc),requested_seep(nc);std::vector<Head>h(n);
             std::vector<double>runoff_source(nc);
             independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)if(included[k]){
@@ -949,7 +959,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             }});
             if(dt>1 && std::accumulate(old.begin(),old.end(),0.0)==0 && std::accumulate(input.begin(),input.end(),0.0)>0){step=1;continue;}
             auto scalar=[&](int j,Head head) {
-                const auto v=storage.at(ids[j],head);double f=v[0]-old[j]-input[j]+loss[j],derivative=v[1],gross=v[0]+old[j]+input[j]+loss[j];
+                const auto v=storage.at(ids[j],head,resolve_wetting_front);double f=v[0]-old[j]-input[j]+loss[j],derivative=v[1],gross=v[0]+old[j]+input[j]+loss[j];
                 for(int ei:node_edges[j]){const auto&e=edges[ei];const auto&fg=face_geometry[e.face];const Head a=e.a==j?head:h[e.a],b=e.b==j?head:(e.b>=0?h[e.b]:Head(e.invert));const auto q_=edge_flux(e,fg,a,b);
                     gross+=dt*std::fabs(q_[0]);if(e.a==j){f+=dt*q_[0];derivative+=dt*q_[1];}else{f-=dt*q_[0];derivative-=dt*q_[2];}}
                 return std::array<double,3>{f,derivative,gross};
@@ -973,7 +983,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
             double merit=0;
             auto evaluate=[&](const std::vector<Head>&x,bool jacobian) {
                 independent(edges.size(),[&](size_t first,size_t last){for(size_t j=first;j<last;++j){const auto&e=edges[j];const auto f=edge_flux(e,face_geometry[e.face],x[e.a],e.b>=0?x[e.b]:Head(e.invert));q[j]=f[0];if(jacobian){qa[j]=dt*f[1];qb[j]=dt*f[2];}}});
-                independent(n,[&](size_t first,size_t last){for(size_t j=first;j<last;++j){const auto f=storage.at(ids[j],x[j]);double value=f[0]-old[j]-input[j]+loss[j],diagonal=std::max(1e-9,f[1]),scale=std::max(1.0,old[j]+input[j]);
+                independent(n,[&](size_t first,size_t last){for(size_t j=first;j<last;++j){const auto f=storage.at(ids[j],x[j],jacobian && resolve_wetting_front);double value=f[0]-old[j]-input[j]+loss[j],diagonal=std::max(1e-9,f[1]),scale=std::max(1.0,old[j]+input[j]);
                     // Incident edges retain the original ascending edge order.
                     // Rows are independent; every addition and the final norm
                     // reduction keep their serial floating-point order.
@@ -1039,7 +1049,16 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 if(within_roundoff()){converged=true;break;}
                 bool seeded=false;
                 smoothing_start=Clock::now();
-                for(auto it=active_order.rbegin();it!=active_order.rend();++it){const int j=*it;if(h[j]<=bottom[ids[j]]+1e-10 && res[j]<-1e-12){const auto before=h[j];local_root(j);seeded|=before!=h[j];}}
+                for(auto it=active_order.rbegin();it!=active_order.rend();++it){
+                    const int j=*it;
+                    const double depth=h[j]-Head(bottom[ids[j]]);
+                    // At a newly wetted triangular toe the storage area grows
+                    // quadratically with depth. A tangent step larger than the
+                    // entire wet column extrapolates that small area too far.
+                    if(res[j]<-1e-12 && (h[j]<=bottom[ids[j]]+1e-10 || (resolve_wetting_front && -res[j]>diag[j]*depth))){
+                        const Head before=h[j];local_root(j);seeded|=before!=h[j];
+                    }
+                }
                 result.smoothing_seconds+=std::chrono::duration<double>(Clock::now()-smoothing_start).count();
                 if(seeded)continue;
                 const auto linear_start=Clock::now();
@@ -1102,9 +1121,37 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 }
                 result.line_search_seconds+=std::chrono::duration<double>(Clock::now()-line_start).count();
                 if(trace && nonlinear%10==0)std::cerr<<"local-water minimum line scale="<<*std::min_element(scale.begin(),scale.end())<<" accepted="<<accepted<<std::endl;
-                if(!accepted){smoothing_start=Clock::now();for(auto it=active_order.rbegin();it!=active_order.rend();++it)local_root(*it);for(int j:active_order)local_root(j);result.smoothing_seconds+=std::chrono::duration<double>(Clock::now()-smoothing_start).count();evaluate(h,false);if(merit<old_merit)continue;break;}
+                if(!accepted){
+                    smoothing_start=Clock::now();
+                    auto correct_row=[&](int j){
+                        if(!resolve_wetting_front){local_root(j);return;}
+                        const auto f=scalar(j,h[j]);
+                        if(std::abs(f[0])>1e-13*std::max(1.,old[j]+input[j])+32*std::numeric_limits<double>::epsilon()*f[2])local_root(j);
+                    };
+                    for(auto it=active_order.rbegin();it!=active_order.rend();++it)correct_row(*it);
+                    for(int j:active_order)correct_row(j);
+                    result.smoothing_seconds+=std::chrono::duration<double>(Clock::now()-smoothing_start).count();
+                    evaluate(h,resolve_wetting_front);
+                    if(resolve_wetting_front && within_roundoff()){converged=true;break;}
+                    if(merit<old_merit)continue;
+                    break;
+                }
             }
-            if(!converged){guess=level;step=dt*.5;++result.retries;if(step<.25)throw std::runtime_error("local water: implicit surface/conduit solve failed");continue;}
+            if(!converged){
+                guess=level;step=dt*.5;++result.retries;
+                if(step<.25){
+                    evaluate(h,true);
+                    size_t worst=0;
+                    for(size_t j=1;j<n;++j) if(std::abs(res[j]/scaling[j])>std::abs(res[worst]/scaling[worst])) worst=j;
+                    std::ostringstream message;
+                    message.precision(17);
+                    message<<"local water: implicit surface/conduit solve failed at day "<<day<<" seconds "<<elapsed<<" dt "<<dt;
+                    if(n) message<<" cell "<<ids[worst]<<" residual_m3 "<<res[worst]<<" head "<<h[worst].hi<<" + "<<h[worst].lo
+                                 <<" bottom "<<bottom[ids[worst]]<<" stock_m3 "<<old[worst]<<" input_m3 "<<input[worst]<<" loss_m3 "<<loss[worst];
+                    throw std::runtime_error(message.str());
+                }
+                continue;
+            }
             evaluate(h,false);std::vector<double>next=old,divergence(nc);double surface_out=0;
             for(size_t j=0;j<n;++j)next[j]+=input[j];
             const size_t surface_edges=edges.size()-pipes.size();
@@ -1133,7 +1180,31 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
                 else {const double excess=candidate_level[g]-candidate_level[s];if(excess>1e-10){joined[s]=1;switched=true;++result.spring_mode_changes;}else head_violation=std::max(head_violation,std::max(0.0,excess));junction_error=std::max(junction_error,std::fabs(spring_transfer[s]));spring_transfer[s]=0;}
             }
             if(switched){guess=candidate_level;rebuild();if(++mode_rounds>128){guess=level;step=dt*.5;++result.retries;mode_rounds=0;if(step<.25)throw std::runtime_error("local water: spring active set did not converge");}continue;}
-            bool expanded=false;for(size_t fi=0;fi<m.faces.size();++fi){const auto&f=m.faces[fi];if(f.b<0 || !included[f.a] || !included[f.b])continue;const int a=cell_index[f.a],b=cell_index[f.b];if(a>=0 && b<0 && !sink[f.b] && candidate_level[f.a]>face_geometry[fi].lo+1e-7){normal_active[f.b]=1;expanded=true;}if(b>=0 && a<0 && !sink[f.a] && candidate_level[f.b]>face_geometry[fi].lo+1e-7){normal_active[f.a]=1;expanded=true;}}
+            // Admit the connected dry area below an advancing head together.
+            // This only constructs unknowns for the next implicit solve. No
+            // neighbour receives water until its own stock/flux equation closes.
+            std::priority_queue<std::pair<Head,int>> front;
+            auto admit=[&](int cell,Head donor,int face){
+                if(cell>=0 && included[cell] && cell_index[cell]<0 && !sink[cell] && donor>face_geometry[face].lo+1e-7)
+                    front.emplace(donor,cell);
+            };
+            for(size_t fi=0;fi<m.faces.size();++fi){
+                const auto& f=m.faces[fi];
+                if(f.b<0 || !included[f.a] || !included[f.b])continue;
+                if(cell_index[f.a]>=0)admit(f.b,candidate_level[f.a],int(fi));
+                if(cell_index[f.b]>=0)admit(f.a,candidate_level[f.b],int(fi));
+            }
+            const bool expanded=!front.empty();
+            while(!front.empty()){
+                const auto [driving,cell]=front.top();front.pop();
+                if(normal_active[cell])continue;
+                normal_active[cell]=1;
+                if(!resolve_wetting_front)continue;
+                for(int fi:incident[cell]){
+                    const auto& f=m.faces[fi];const int other=f.a==cell?f.b:f.a;
+                    if(other>=0 && !normal_active[other])admit(other,driving,fi);
+                }
+            }
             if(expanded){guess=candidate_level;rebuild();continue;}
             std::set<int>expand_basins;for(int fi:divide_faces){const auto&f=m.faces[fi];const int a=included[f.a]?f.a:f.b,b=included[f.a]?f.b:f.a;if(candidate_volume[a]<=1e-10)continue;const double freeboard=Head(face_geometry[fi].lo)-candidate_level[a];if(freeboard<-1e-7)expand_basins.insert(basin[b]);result.minimum_divide_freeboard_m=std::min(result.minimum_divide_freeboard_m,freeboard);++result.divide_tests;}
             if(!expand_basins.empty()){std::string error="local water: expand_basins=";for(int root:expand_basins)error+=std::to_string(root)+",";throw std::runtime_error(error);}

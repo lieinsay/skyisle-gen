@@ -310,6 +310,25 @@ def test_empty_extra_surface_controls_do_not_move_catchment_runoff():
             np.testing.assert_allclose(result[key],sparse[key],rtol=1e-9,atol=1e-6)
 
 
+def test_wetting_front_on_a_flat_floor_matches_the_full_storage_domain():
+    mesh=fixture(1);state=mesh.state();nodes=state['nodes']
+    # A level floor meets shallow sloping triangles at real high-altitude heads.
+    nodes[:,2]=1207.0280157518002+np.maximum(nodes[:,0]-350.,0.)*1e-6
+    nodes[:,3]=0.;nodes[:,7:10]=0.
+    mesh=_core.local_mesh_restore(state)
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:
+        options=flat_config(tomllib.load(stream)['island'])
+    options['num'].update({'watershed.direct_formation':2.,'hydro.stream_min_km2':1000.})
+    cfg=_core.make_config(options)
+    xy=state['cell_metrics'][:,:2];volume=np.zeros(len(xy));volume[np.argmin(((xy-[350.,350.])**2).sum(axis=1))]=100.
+    w=forcing(1);w.update(rain_mm=[0.],initial_volumes=volume,day_seconds=60.,resolve_surface=False,source_passages=True)
+    sparse=mesh.water(w,cfg,[0],max_step_seconds=5.)
+    full=mesh.water(dict(w,resolve_surface=True),cfg,[0],max_step_seconds=5.)
+    assert np.count_nonzero(np.asarray(full['volumes'][0])>1e-7)>1
+    assert abs(sparse['residual'])<1e-8 and abs(full['residual'])<1e-8
+    np.testing.assert_allclose(sparse['volumes'],full['volumes'],rtol=1e-9,atol=1e-7)
+
+
 def test_block_linear_solver_recovers_independent_manufactured_directions():
     error=_core.local_water_block_linear_probe()
     assert error[2]==1 and error[0]<1e-11 and error[1]<1e-11
