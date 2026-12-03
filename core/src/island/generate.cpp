@@ -145,6 +145,10 @@ LocalWaterForcing collect_watershed_weather(const Group& group, const Config& co
     forcing.reference_temp_c = group.daily.temp_c;
     forcing.rain_mm = group.weather.precip_mm;
     forcing.temp_c = group.weather.temp_c;
+    if(config.get("watershed.lake_banks",0)!=0) {
+        forcing.wind_from_deg=group.weather.wind_from_deg;
+        forcing.wind_ms=group.weather.wind_ms;
+    }
     extend_watershed_weather(forcing, group, config, size_t(years)*forcing.reference_temp_c.size());
     return forcing;
 }
@@ -180,6 +184,10 @@ void extend_watershed_weather(LocalWaterForcing& forcing, const Group& group, co
         if (year.precip_mm.size()!=year_days || year.temp_c.size()!=year_days) throw std::logic_error("incomplete weather year");
         forcing.rain_mm.insert(forcing.rain_mm.end(), year.precip_mm.begin(), year.precip_mm.end());
         forcing.temp_c.insert(forcing.temp_c.end(), year.temp_c.begin(), year.temp_c.end());
+        if(!forcing.wind_ms.empty()) {
+            forcing.wind_ms.insert(forcing.wind_ms.end(),year.wind_ms.begin(),year.wind_ms.end());
+            forcing.wind_from_deg.insert(forcing.wind_from_deg.end(),year.wind_from_deg.begin(),year.wind_from_deg.end());
+        }
     }
 }
 

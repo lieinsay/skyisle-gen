@@ -55,13 +55,14 @@ LateralErosion::LateralErosion(const LocalMesh& m,const Config& c):
 LateralSupply LateralErosion::detach(const LocalRoute&r,const std::vector<double>&Q,
     const std::vector<uint8_t>& wet,const std::vector<uint8_t>& losing,const std::array<double,LI_COUNT>& kr,
     const std::array<double,LI_COUNT>& fines,const std::vector<uint8_t>& lith,double runoff,double dt,
-    std::vector<double>& rock,std::vector<double>& soil,std::vector<double>& z,bool record_fines) const {
+        std::vector<double>& rock,std::vector<double>& soil,std::vector<double>& z,bool record_fines,bool survey_inner_banks) const {
     const auto& m=mesh;const size_t n=m.nodes.size();const double solid=1-m.porosity;
     std::vector<int> donor(n,-1);std::vector<double> incoming(n);
     for(size_t k=0;k<n;++k)r.receivers(int(k),[&](int j,double fraction){
         if(fraction*Q[k]>incoming[j]){incoming[j]=fraction*Q[k];donor[j]=int(k);}
     });
     struct Contact {int bank,channel;double bulk;};
+    LateralSupply result;
     std::vector<Contact> contact;std::vector<double> demand(n),toe(n,-INFINITY);
     for(size_t k=0;k<n;++k){
         if(m.nodes[k].boundary || wet[k] || losing[k] || Q[k]<minimum_area*runoff || r.receiver[k]<0 || donor[k]<0)continue;
@@ -74,14 +75,21 @@ LateralSupply LateralErosion::detach(const LocalRoute&r,const std::vector<double
         const double dx=std::copysign(1.,curvature)*(ay+by)/center,dy=-std::copysign(1.,curvature)*(ax+bx)/center;
         const double depth=.4*std::pow(Q[k]/seconds_per_year,.35)*depth_moment;
         const double contact_length=.5*(r.length[k]+r.length[donor[k]]);
-        for(int ti:incident[k]){
+        auto section=[&](double nx,double ny,auto visit) {
+          for(int ti:incident[k]){
             const auto& t=m.triangles[ti];const int u=t.a==int(k)?t.b:t.a,v=t.c==int(k)?t.b:t.c;
-            const auto& a=m.nodes[u];const auto& b=m.nodes[v];const double ex=b.x-a.x,ey=b.z-a.z,den=det(dx,dy,ex,ey);
+            const auto& a=m.nodes[u];const auto& b=m.nodes[v];const double ex=b.x-a.x,ey=b.z-a.z,den=det(nx,ny,ex,ey);
             if(std::abs(den)<1e-14)continue;
-            const double x=a.x-ch.x,y=a.z-ch.y,travel=det(x,y,ex,ey)/den,w=det(x,y,dx,dy)/den;
+            const double x=a.x-ch.x,y=a.z-ch.y,travel=det(x,y,ex,ey)/den,w=det(x,y,nx,ny)/den;
             if(travel<=0 || w < -1e-9 || w>1.+1e-9)continue;
             for(auto [j,weight]:{std::pair<int,double>{u,1.-std::clamp(w,0.,1.)},{v,std::clamp(w,0.,1.)}}){
-                if(weight<=0 || m.nodes[j].boundary || z[j]<=ch.h || kr[lith[j]]<=0 || Q[j]>=Q[k])continue;
+                if(weight>0 && !m.nodes[j].boundary && Q[j]<Q[k])visit(j,weight);
+            }
+            break;
+          }
+        };
+        section(dx,dy,[&](int j,double weight){
+                if(z[j]<=ch.h || kr[lith[j]]<=0)return;
                 const double bank=z[j]-ch.h;
                 // Langston & Tucker (2018), eq. 13b. The weak-bank
                 // undercutting endmember can release the overlying column;
@@ -90,11 +98,14 @@ LateralSupply LateralErosion::detach(const LocalRoute&r,const std::vector<double
                 const double height=slump?bank:std::min(bank,depth);
                 const double bulk=weight*ratio*kr[lith[j]]*(Q[k]/runoff)*slope*std::abs(curvature)*dt*contact_length*height;
                 if(bulk>0){demand[j]+=bulk;toe[j]=std::max(toe[j],ch.h);contact.push_back({j,int(k),bulk});}
-            }
-            break;
-        }
+        });
+        if(survey_inner_banks && depth>0.)section(-dx,-dy,[&](int j,double weight){
+            const double submerged=ch.h+depth-z[j];
+            if (!wet[j] && z[j]>=ch.h && submerged>0.)
+                result.inner_banks.push_back({int(k),j,weight*std::min(1.,submerged/depth),ch.h+depth});
+        });
     }
-    LateralSupply result;result.feed.assign(n,0.);
+    result.feed.assign(n,0.);
     std::vector<double> coarse(n),fine(record_fines?n:0);if(record_fines)result.fine_feed.resize(n);
     for(size_t j=0;j<n;++j)if(demand[j]>0){
         const double a=m.nodes[j].area,cut=std::min(demand[j]/a,std::max(0.,z[j]-toe[j]));

@@ -106,6 +106,14 @@ struct LocalSlideRecord {
     double year=0,toe_x=0,toe_z=0,deposit_x=0,deposit_z=0,distance_m=0;
     double scar_m2=0,rock_m3=0,loose_solid_m3=0,deposit_m3=0,export_m3=0;
 };
+struct ShoreExchange {
+    double rock_m3=0,loose_m3=0,settled_m3=0,exported_m3=0,bar_m3=0;
+    double peak_cut_m=0,peak_x=0,peak_z=0;
+    int64_t contacts=0;
+    void observe_cut(const LocalNode& node,double cut) {
+        if(cut>peak_cut_m){peak_cut_m=cut;peak_x=node.x;peak_z=node.z;}
+    }
+};
 struct LocalSolidLedger {
     double backwater_reassigned_solid_m3=0; // Part of retained incoming sediment, not a new source.
     double lateral_rock_m3=0,lateral_loose_m3=0,lateral_fines_m3=0;
@@ -120,6 +128,9 @@ struct LocalSolidLedger {
     double gravity_out=0,loose_face_transfer=0,max_loose_slope_excess_m=0;
     double creep_solid_transfer_m3=0;
     int64_t creep_substeps=0;
+    int64_t shore_weather_steps=0;
+    ShoreExchange river_banks,lake_banks;
+    double lake_max_fetch_m=0,lake_max_shields=0;
     double max_loose_transfer_residual_m3=0;
     int64_t loose_transfers=0;
     // Diagnostic before the fast loose transfer, never a final water depth.
@@ -217,6 +228,8 @@ struct LocalWaterForcing {
     // rainfall / hillslope inlets stay fixed while the surface is released.
     std::vector<int> closed_return_cells;
     std::vector<LocalPipeSpec> finite_pipes;
+    // Weather observations used only by the formative wave survey.
+    std::vector<double> wind_from_deg,wind_ms;
     bool source_passages=false;
 };
 struct LocalWaterRegionLedger {

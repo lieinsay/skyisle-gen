@@ -39,6 +39,7 @@ add_library(skyisle_core STATIC
     src/island/watershed_geometry.cpp
     src/island/local_watershed.cpp
     src/island/hillslope_creep.cpp
+    src/island/lake_shore.cpp
     src/island/local_passages.cpp
     src/island/local_runout.cpp
     src/island/local_bedload.cpp

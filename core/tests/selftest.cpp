@@ -12,6 +12,7 @@
 #include "skyisle/island/landforms.hpp"
 #include "skyisle/island/channel_evolution.hpp"
 #include "skyisle/island/lake_storage.hpp"
+#include "skyisle/island/lake_shore.hpp"
 #include "skyisle/island/structural_basins.hpp"
 #include "skyisle/island/watershed_season.hpp"
 #include "skyisle/island/watershed_formation.hpp"
@@ -1209,6 +1210,42 @@ int main() try {
             for (int col = 2; col <= 6; ++col) source.height(row,col) = 100.;
         }
         const auto early = island::local_mesh(source, source, 0, 1);
+        {
+            // A wind-exposed bowl with a single low outlet. Keep identical
+            // topography when turning off the wind, thaw or mobile stock.
+            auto bowl=early;
+            double cx=0.,cz=0.;
+            for(const auto& node:bowl.nodes){cx+=node.x;cz+=node.z;}
+            cx/=bowl.nodes.size();cz/=bowl.nodes.size();
+            for(auto& node:bowl.nodes){
+                node.soil=10.;
+                node.rock=90.+.012*(std::hypot(node.x-cx,node.z-cz)-275.);
+                if(node.boundary)node.rock=node.z<cz && std::abs(node.x-cx)<60.?90.:95.;
+            }
+            auto run_wave=[&](double speed,double temperature,double stock){
+                auto mesh=bowl;
+                Config climate;
+                climate.num={{"local.seconds_per_year",336.*86400.},{"surface.slide_friction_deg",38.},
+                             {"local.shore_reference_m",100.},{"local.shore_lapse_c_km",6.5}};
+                climate.vec={{"local.shore_wind_ms",{speed}},{"local.shore_from_deg",{270.}},
+                             {"local.shore_temp_c",{temperature}},{"hydro.reach_lith_grain_mm",{4.,4.,4.,4.,4.}}};
+                island::LocalSolidLedger ledger;ledger.direct_alluvium_m.assign(mesh.nodes.size(),stock);
+                island::rework_lake_shores(mesh,climate,100000.,ledger);
+                double change=0.;
+                for(size_t i=0;i<mesh.nodes.size();++i){
+                    const auto& node=mesh.nodes[i];CHECK(node.rock==bowl.nodes[i].rock && node.soil>=0.);
+                    change+=(node.soil-bowl.nodes[i].soil)*node.area;
+                }
+                CHECK(std::abs(change)<1e-7);
+                CHECK(std::abs(ledger.lake_banks.loose_m3-ledger.lake_banks.settled_m3)<1e-7);
+                return ledger.lake_banks;
+            };
+            CHECK(run_wave(0.,10.,10.).loose_m3==0.);
+            CHECK(run_wave(18.,-5.,10.).loose_m3==0.);
+            CHECK(run_wave(18.,10.,0.).loose_m3==0.);
+            const auto active=run_wave(18.,10.,10.);
+            CHECK(active.contacts>0 && active.loose_m3>0. && active.peak_cut_m<2.);
+        }
         island::WatershedBed bed;
         bed.terrain = early;
         for (auto& node : bed.terrain.nodes) node.rock = 100. + node.x * .02;

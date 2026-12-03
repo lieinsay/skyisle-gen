@@ -92,6 +92,15 @@ Config local_forming_weather(const LocalMesh& mesh, const Config& cfg, const Loc
     constexpr std::array<double,9> edges{0, .25, .5, .75, .9, .97, .99, .997, 1};
     Config result = cfg;
     result.num["local.seconds_per_year"] = weather.reference_temp_c.size() * weather.day_seconds;
+    if(cfg.get("watershed.lake_banks",0)!=0) {
+        if(weather.wind_ms.size()!=weather.rain_mm.size() || weather.wind_from_deg.size()!=weather.wind_ms.size())
+            throw std::invalid_argument("lake shore formation requires corresponding wind and temperature days");
+        result.vec["local.shore_wind_ms"].assign(weather.wind_ms.begin()+spinup_days,weather.wind_ms.end());
+        result.vec["local.shore_from_deg"].assign(weather.wind_from_deg.begin()+spinup_days,weather.wind_from_deg.end());
+        result.vec["local.shore_temp_c"].assign(weather.temp_c.begin()+spinup_days,weather.temp_c.end());
+        result.num["local.shore_reference_m"]=weather.reference_height_m;
+        result.num["local.shore_lapse_c_km"]=weather.lapse_c_km;
+    }
     auto& means = result.vec["local.forming_flow_factors"];
     auto& weights = result.vec["local.forming_flow_weights"];
     means.clear();
