@@ -364,3 +364,5 @@ Python 取指定时刻可调用 `generate(ctx, node, write=False, watershed_repl
 `config/watershed_terrain_sample_v5.toml` 保留 v4 的构造岩面与测窗，另外开启 `watershed.shore_weathering`、`river_banks`、`lake_banks`（后三者同属 watershed 配置段）。风化使用岩层、径流和原有风化残留率。河岸使用河道流量、曲率、岸脚岩性和本批沉积库存。湖岸读取同一组逐日风速、来向及温度，在成形配置中使用。湖盆在其溢口水位上的迎风距离由三角面求交得到；结冰期按岸边气温小于等于零停算。
 
 制包戳的 `shore_weather_substeps` 是整个成形窗口内重算风化淹没面积的次数。`river_banks` 和 `lake_banks` 分别列出原位侵蚀、沉积与输出的固体体积。河弯的 `inner_bar_solid_m3` 是本次已沉积床沙的重新摆放量；`peak_cut_m` 是单次作用造成的最大柱高下降。湖岸 `max_fetch_m` 和 `max_shields` 记录实际参与调查的风区长度与考察颗粒的最大无量纲切应力。ZWB2 存储最终岩面、覆土和剩余原生河积层，同一份床面供水力重算及游戏碰撞使用。
+
+`watershed_terrain_sample_v6.toml` 的 `watershed.inherit_growth_bed` 沿用岸坡修订前的构造生长期规则，`watershed.recharge_weathering` 在成熟阶段使用原生调查间距和同层岩体的有限补给。制包戳新增的 `submerged_lime_recharge_m3` 与 `submerged_lime_dissolved_m3` 分别记录分到淹水部分并实际用于化学反应的水量、对应的溶解岩石体积。`max_recharge_survey_error_m3yr` 是原生补给汇入与分配后的最大体积流率差。它们属于成形总账中的分项。季节验收样本另存于开发目录，游戏的 ZWB2、ZWW1 和 ZWC1 格式沿用原契约。

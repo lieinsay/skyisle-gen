@@ -34,6 +34,7 @@
 #include "../src/island/layout_footprint.hpp"
 #include "../src/island/territory_capacity.hpp"
 #include "../src/island/submerged_deposition.hpp"
+#include "../src/island/shore_recharge.hpp"
 #include "../src/island/bed_channel_routes.hpp"
 
 using namespace skyisle;
@@ -1210,6 +1211,55 @@ int main() try {
             for (int col = 2; col <= 6; ++col) source.height(row,col) = 100.;
         }
         const auto early = island::local_mesh(source, source, 0, 1);
+        {
+            // A closed limestone floor below the rim cannot be incised by the
+            // dry stream operator. Isolate renewal of the chemical water supply.
+            Config c;
+            c.num={{"surface.window_yr",10.},{"surface.porosity",.3},{"surface.k_ref",1e-8},
+                   {"surface.tensile_ref_mpa",15.},{"surface.k_sed_ratio",1.},{"surface.soil_h0_m",.5},
+                   {"surface.soil_p0_m_yr",0.},{"surface.lime_c_kg_m3",.15},{"surface.rho_rock",2700.},
+                   {"surface.lime_residue",0.},{"surface.deposit_g",0.},{"surface.h_star_m",.1},
+                   {"surface.lake_tol_m",.001},{"surface.spl_m",.5},{"hydro.stream_min_km2",1.},
+                   {"hydro.reach_manning_n",.035},{"local.passage_side_m",0.},{"local.passage_manning_n",.035},
+                   {"local.seconds_per_year",336.*86400.},{"local.forming_days_per_year",336.},
+                   {"watershed.shore_weathering",1.},{"watershed.recharge_weathering",1.}};
+            c.vec={{"surface.fines",{0,0,0,0,0}},{"surface.tensile_mpa",{0,0,0,0,0}},
+                   {"surface.weather_cdf",{1,1,1,1,1}},{"hydro.reach_lith_grain_mm",{50,50,50,50,50}},
+                   {"local.forming_flow_factors",{1}},{"local.forming_flow_weights",{1}}};
+            for(double seep: {0.,.0005,.5}) {
+                auto bowl=early;
+                bowl.strat.on=true;bowl.strat.t_cap=1000.;bowl.strat.scale=1.;
+                for(auto& n:bowl.nodes)n.runoff_mm=1000.;
+                c.vec["local.seep_m_day"]={0.,seep,0.,0.,0.,0.};
+                const auto ledger=island::direct_watershed_bed(bowl,c,{});
+                double cx=0.,cz=0.;
+                for(const auto& v:bowl.nodes){cx+=v.x;cz+=v.z;}
+                cx/=bowl.nodes.size();cz/=bowl.nodes.size();
+                auto center=std::min_element(bowl.nodes.begin(),bowl.nodes.end(),[&](const auto& a,const auto& b){
+                    return std::hypot(a.x-cx,a.z-cz)<std::hypot(b.x-cx,b.z-cz);
+                });
+                // No fresh carbonate recharge at this submerged interior
+                // footprint, even with high permeability.
+                CHECK(std::abs(center->rock-100.)<1e-8);
+                CHECK(seep>0. || ledger.submerged_lime_recharge_m3==0.);
+                CHECK(std::abs(ledger.submerged_lime_dissolved_m3-ledger.submerged_lime_recharge_m3*.15/2700.)<1e-8);
+            }
+            island::LocalMesh strip;strip.source_res=100.;strip.nodes.resize(3);
+            strip.offsets={0,1,3,4};strip.adjacent={1,0,2,1};
+            for(int i=0;i<3;++i){auto& v=strip.nodes[i];v.area=1.;v.x=50.*i;v.runoff_mm=1000.;}
+            auto survey=[&](std::vector<int> rock,std::vector<double> wet,double cap){
+                island::LocalSolidLedger ledger;
+                return island::survey_carbonate_recharge(strip,rock,wet,cap,ledger);
+            };
+            const auto supplied=survey({0,0,0},{0.,1.,1.},2.);
+            CHECK(std::abs(supplied[0].metres_per_year-2./3.)<1e-12);
+            CHECK(std::abs(supplied[1].inundated_metres_per_year-1./3.)<1e-12 && supplied[2].metres_per_year==0.);
+            const auto limited=survey({0,0,0},{0.,1.,1.},.1);
+            CHECK(limited[1].inundated_metres_per_year>0. && limited[1].inundated_metres_per_year<=.1);
+            CHECK(survey({0,0,0},{0.,1.,1.},0.)[1].metres_per_year==0.);
+            CHECK(survey({0,1,1},{0.,1.,1.},2.)[1].metres_per_year==0.);
+            CHECK(survey({0,0,0},{1.,1.,1.},2.)[0].metres_per_year==0.);
+        }
         {
             // A wind-exposed bowl with a single low outlet. Keep identical
             // topography when turning off the wind, thaw or mobile stock.

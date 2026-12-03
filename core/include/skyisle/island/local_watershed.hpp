@@ -129,6 +129,8 @@ struct LocalSolidLedger {
     double creep_solid_transfer_m3=0;
     int64_t creep_substeps=0;
     int64_t shore_weather_steps=0;
+    double submerged_lime_recharge_m3=0,submerged_lime_dissolved_m3=0;
+    double max_recharge_survey_error_m3yr=0;
     ShoreExchange river_banks,lake_banks;
     double lake_max_fetch_m=0,lake_max_shields=0;
     double max_loose_transfer_residual_m3=0;

@@ -5,6 +5,7 @@
 #include "skyisle/island/lake_shore.hpp"
 #include "submerged_bedload.hpp"
 #include "submerged_deposition.hpp"
+#include "shore_recharge.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -42,13 +43,18 @@ struct Material {
     std::array<double,LI_COUNT> k{}, fines{}, residue{};
 };
 
-void weather_column(LocalNode& v,const StratRec& strat,const Material& p,double years,LocalSolidLedger& ledger) {
+void weather_column(LocalNode& v,const StratRec& strat,const Material& p,double years,LocalSolidLedger& ledger,
+                    double dry_area=1.,double seep_m_yr=0.,ColumnRecharge surveyed={}) {
     while (years>0 && v.rock>v.floor) {
         const auto layer=exposed(v,strat);
         if (layer.lith==LI_PUMICE) return;
         const bool lime=layer.lith==LI_LIME;
         const double residue=lime?p.lime_residue:p.residue[layer.lith];
-        const double rate=lime?v.runoff_mm*.001*p.lime_rate:p.soil_rate*std::exp(-v.soil/p.weather_depth);
+        const double runoff=v.runoff_mm*.001;
+        const double wet_supply=std::min(runoff,seep_m_yr);
+        const double contact=surveyed.metres_per_year>=0.?surveyed.metres_per_year:wet_supply+(runoff-wet_supply)*dry_area;
+        const double wet_contact=surveyed.metres_per_year>=0.?surveyed.inundated_metres_per_year:(1.-dry_area)*wet_supply;
+        const double rate=lime?contact*p.lime_rate:dry_area*p.soil_rate*std::exp(-v.soil/p.weather_depth);
         if (!(rate>0)) return;
         const double a=lime?0.:residue/(p.solid*p.weather_depth);
         const double change=a>0?std::log1p(a*rate*years)/a:rate*years;
@@ -57,6 +63,13 @@ void weather_column(LocalNode& v,const StratRec& strat,const Material& p,double 
         v.rock=depth<change?layer.bottom:v.rock-depth;
         v.soil+=depth*residue/p.solid;
         ledger.weather+=depth*v.area; ledger.dissolved+=depth*v.area*(1.-residue);
+        if(lime && wet_contact>0.) {
+            // The same local water parcel has one chemical capacity. Count
+            // only its inundated share and only while limestone is exposed.
+            const double water=depth/rate*v.area*wet_contact;
+            ledger.submerged_lime_recharge_m3+=water;
+            ledger.submerged_lime_dissolved_m3+=water*p.lime_rate*(1.-residue);
+        }
         if (depth>=change) return;
         years-=a>0?std::expm1(a*depth)/(a*rate):depth/rate;
     }
@@ -68,6 +81,15 @@ void weather_column(LocalNode& v,const StratRec& strat,const Material& p,double 
 void weather_shore(LocalMesh& m,const Material& p,const Config& c,double years,LocalSolidLedger& ledger) {
     const double cover_scale=c.get("surface.h_star_m"),tol=c.get("surface.lake_tol_m");
     if (!(cover_scale>0 && std::isfinite(cover_scale))) throw std::invalid_argument("shore weather: invalid cover scale");
+    const bool recharge=c.get("watershed.recharge_weathering",0)!=0;
+    double seep_m_yr=0.;
+    if(recharge) {
+        const auto& seep=c.list("local.seep_m_day");
+        const double days=c.get("local.forming_days_per_year");
+        if(seep.size()!=LI_COUNT || !(days>0.) || !(seep[LI_LIME]>=0.) || !std::isfinite(days*seep[LI_LIME]))
+            throw std::invalid_argument("shore weather: invalid carbonate recharge or calendar");
+        seep_m_yr=seep[LI_LIME]*days;
+    }
     double rate=0.;
     for(int lith=1;lith<LI_COUNT;++lith)
         if(lith!=LI_LIME && lith!=LI_PUMICE)
@@ -78,6 +100,7 @@ void weather_shore(LocalMesh& m,const Material& p,const Config& c,double years,L
     if (!(needed<std::numeric_limits<int>::max())) throw std::length_error("shore weather: time resolution");
     const int steps=std::max(1,int(needed));
     std::vector<double> h(m.nodes.size()),submerged(m.nodes.size());
+    std::vector<ColumnRecharge> surveyed;
     for(int step=0;step<steps;++step) {
         for(size_t i=0;i<h.size();++i)h[i]=m.nodes[i].rock+m.nodes[i].soil;
         const auto level=local_escape_levels(m,h);
@@ -90,10 +113,23 @@ void weather_shore(LocalMesh& m,const Material& p,const Config& c,double years,L
             const auto share=local_wet_vertex_areas(t,z,level[id[low]]);
             for(int j=0;j<3;++j)submerged[id[j]]+=share[j];
         }
+        if(recharge && surveyed.empty()) {
+            std::vector<int> strata(h.size(),-1);
+            for(size_t i=0;i<h.size();++i){
+                const auto& n=m.nodes[i];
+                if(n.boundary || exposed(n,m.strat).lith!=LI_LIME)continue;
+                const double depth=(n.top-n.rock+1e-8)/m.strat.scale;
+                strata[i]=depth<m.strat.t_cap?0:1+int(std::floor((depth-m.strat.t_cap+m.strat.bed_phase)/
+                                                                  (m.strat.bed_lime+m.strat.bed_marl)));
+            }
+            surveyed=survey_carbonate_recharge(m,strata,submerged,seep_m_yr,ledger);
+        }
         for(size_t i=0;i<h.size();++i) {
             auto& n=m.nodes[i];
             const double dry=std::clamp(1.-submerged[i]/n.area,0.,1.);
-            if(!n.boundary && dry>0.)weather_column(n,m.strat,p,years/steps*dry,ledger);
+            if(n.boundary)continue;
+            if(recharge)weather_column(n,m.strat,p,years/steps,ledger,dry,seep_m_yr,surveyed[i]);
+            else if(dry>0.)weather_column(n,m.strat,p,years/steps*dry,ledger);
         }
         ++ledger.shore_weather_steps;
     }
@@ -105,7 +141,7 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
     const auto count=m.nodes.size();
     std::vector<double> ground(count), initial(count), source(count);
     const double tolerance=c.get("surface.lake_tol_m");
-    if (c.get("watershed.shore_weathering",0)!=0) {
+    if (c.get("watershed.shore_weathering",0)!=0 || c.get("watershed.recharge_weathering",0)!=0) {
         weather_shore(m,p,c,years,ledger);
     } else {
         for(size_t k=0;k<count;++k)ground[k]=m.nodes[k].rock+m.nodes[k].soil;
@@ -299,7 +335,14 @@ LocalSolidLedger direct_watershed_bed(LocalMesh& m,const Config& c,const std::fu
     }
     p.runoff=std::max(1e-6,runoff/area);p.settling=c.get("surface.deposit_g")*p.runoff;
     if (shift) {
-        integrate_epoch(m,c,p,growth,ledger);
+        if(c.get("watershed.inherit_growth_bed",0)!=0) {
+            // Keep the registered valley's tectonic growth history. New
+            // shoreline processes act on the inherited post-growth material.
+            Config history=c;
+            history.num["watershed.shore_weathering"]=0.;history.num["watershed.recharge_weathering"]=0.;
+            history.num["watershed.river_banks"]=0.;history.num["watershed.lake_banks"]=0.;
+            integrate_epoch(m,history,p,growth,ledger);
+        }else integrate_epoch(m,c,p,growth,ledger);
         for(size_t k=0;k<m.nodes.size();++k) {
             const double dz=.5*(*shift)[k];auto& v=m.nodes[k];v.rock+=dz;v.top+=dz;v.floor+=dz;
         }
