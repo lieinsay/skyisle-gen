@@ -219,8 +219,10 @@ def test_curved_rock_banks_release_and_route_actual_material():
     ledger=mesh.evolve(_core.make_config(cfg),42,None); after=mesh.state()['nodes']
     assert ledger['lateral_contacts']>0 and ledger['lateral_rock_m3']>0
     cfg['vec'].update({'local.forming_flow_factors':[.5,1.5],'local.forming_flow_weights':[.5,.5]})
+    legacy=_core.local_mesh_restore(state).evolve(_core.make_config(cfg),42,None)
+    cfg['num']['watershed.river_banks']=1.
     varied=_core.local_mesh_restore(state).evolve(_core.make_config(cfg),42,None)
-    assert varied['lateral_rock_m3']!=pytest.approx(ledger['lateral_rock_m3'],abs=1e-10)
+    assert varied['lateral_rock_m3']!=pytest.approx(legacy['lateral_rock_m3'],abs=1e-10)
     assert ledger['lateral_fines_m3']<=ledger['lateral_rock_m3']+ledger['lateral_loose_m3']
     assert abs(ledger['residual'])<1e-5 and np.all(after[:,2]>=base[:,5]-1e-9)
 
