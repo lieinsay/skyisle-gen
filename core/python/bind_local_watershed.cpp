@@ -379,7 +379,13 @@ void bind_local_watershed(nb::module_& module) {
         .def("forming_weather", [](const LocalMesh& mesh, nb::dict weather, nb::handle config, int spinup_days) {
             Config tmp, formed;
             const auto& cfg = cfg_of(config, tmp);
-            const auto forcing = climate_forcing(weather);
+            auto forcing = climate_forcing(weather);
+            if(cfg.get("watershed.lake_banks",0)!=0) {
+                if(!weather.contains("wind_ms") || !weather.contains("wind_from_deg"))
+                    throw std::invalid_argument("lake shore formation requires daily wind speed and direction");
+                forcing.wind_ms=nb::cast<std::vector<double>>(weather["wind_ms"]);
+                forcing.wind_from_deg=nb::cast<std::vector<double>>(weather["wind_from_deg"]);
+            }
             {
                 nb::gil_scoped_release release;
                 formed = local_forming_weather(mesh, cfg, forcing, spinup_days);
@@ -388,6 +394,11 @@ void bind_local_watershed(nb::module_& module) {
             result["seconds_per_year"] = formed.get("local.seconds_per_year");
             result["factors"] = nb::cast(formed.list("local.forming_flow_factors"));
             result["weights"] = nb::cast(formed.list("local.forming_flow_weights"));
+            if(formed.has_list("local.shore_wind_ms")) {
+                result["wind_ms"]=nb::cast(formed.list("local.shore_wind_ms"));
+                result["wind_from_deg"]=nb::cast(formed.list("local.shore_from_deg"));
+                result["temp_c"]=nb::cast(formed.list("local.shore_temp_c"));
+            }
             return result;
         })
         .def("fast_supply",[](const LocalMesh&m,nb::dict weather,nb::handle config,const std::vector<int>&gauges){

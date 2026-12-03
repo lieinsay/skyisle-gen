@@ -45,7 +45,7 @@ LateralErosion::LateralErosion(const LocalMesh& m,const Config& c):
        std::fabs(c.get("surface.spl_m")-.5)>1e-9)
         throw std::invalid_argument("lateral erosion: incompatible stream power or material");
     for(size_t i=0;i<m.triangles.size();++i){const auto& t=m.triangles[i];for(int k:{t.a,t.b,t.c})incident[k].push_back(int(i));}
-    if(c.has("local.forming_flow_factors")){
+    if(c.has_list("local.forming_flow_factors")){
         const auto factors=c.list("local.forming_flow_factors"),weights=c.list("local.forming_flow_weights");
         if(factors.empty() || weights.size()!=factors.size())throw std::invalid_argument("lateral erosion: flow classes missing");
         double mean=0.,moment=0.;for(size_t k=0;k<factors.size();++k){mean+=weights[k]*factors[k];moment+=weights[k]*std::pow(factors[k],1.35);}

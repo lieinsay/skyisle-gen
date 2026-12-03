@@ -595,6 +595,18 @@ def test_forming_weather_preserves_the_mean_after_spinup():
     assert np.dot(formed['factors'], formed['weights']) == pytest.approx(expected.mean())
     assert formed['factors'] == sorted(formed['factors'])
 
+    with (Path(__file__).resolve().parents[1]/'config/default.toml').open('rb') as stream:
+        flat=flat_config(tomllib.load(stream)['island'])
+    flat['num']['watershed.lake_banks']=1.
+    shore=_core.make_config(flat)
+    with pytest.raises(ValueError,match='daily wind'):
+        mesh.forming_weather(weather,shore,spinup)
+    weather['wind_ms']=np.linspace(0.,12.,336).tolist()
+    weather['wind_from_deg']=(np.arange(336)*13%360).tolist()
+    observed=mesh.forming_weather(weather,shore,spinup)
+    for field in ('wind_ms','wind_from_deg','temp_c'):
+        assert observed[field]==weather[field][spinup:]
+
 
 def test_lake_supply_removes_shore_runoff_and_intercepts_each_external_parcel_once():
     mesh=fixture(1);s=mesh.state();r=mesh.routing()['receiver'];mouths=np.flatnonzero(r<0)
