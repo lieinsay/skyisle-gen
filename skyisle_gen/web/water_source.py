@@ -38,8 +38,10 @@ class Archive:
         if len(data) < header.size:
             raise ValueError(f"{path.name} 文件头不完整")
         kind, group, signature, size = header.unpack_from(data)
+        self.kind = kind
         compact = magic == b"ZWB1" and kind == b"ZWB2"
-        if (not compact and kind != magic) or group != node or signature != profile.encode("ascii"):
+        history = magic == b"ZWW1" and kind == b"ZWW2"
+        if (not compact and not history and kind != magic) or group != node or signature != profile.encode("ascii"):
             raise ValueError(f"{path.name} 格式、岛群或配置指纹不符，请核对真实产物")
         self.crc = zlib.crc32(data)
         self.raw = zlib.decompress(data[header.size:])
@@ -77,6 +79,19 @@ class Archive:
     def finish(self):
         if self.offset != len(self.raw):
             raise ValueError("水文归档尾部与记录长度不符")
+
+
+def published_weather(source):
+    seconds,rain,reference,lapse = source.take("4d")
+    forcing = dict(day_seconds=seconds,climate_rain_mm=rain,reference_height_m=reference,lapse_c_km=lapse,
+                   rain_mm=source.array().tolist(),temp_c=source.array().tolist(),reference_temp_c=source.array().tolist())
+    if source.kind == b"ZWW2":
+        rain,temp = source.array(),source.array()
+        if not (len(rain) and len(rain)==len(temp) and np.isfinite(rain).all() and np.isfinite(temp).all() and (rain>=0).all()):
+            raise ValueError("水文归档中的开局前天气无效")
+        forcing.update(antecedent_rain_mm=rain.tolist(),antecedent_temp_c=temp.tolist())
+    source.finish()
+    return forcing
 
 
 def published_bed(source, island, flat):
@@ -119,13 +134,11 @@ def published_frame(folder, profile, flat, node, island, day, seconds, report, p
     if absent:
         return mesh, {}, mapping["pipes"], "剧情成熟床面 · 缺少"+"、".join(absent), cfg
     weather = Archive(folder / "weather.bin", b"ZWW1", node, profile)
-    date_length, rain, reference, lapse = weather.take("4d")
-    forcing = dict(day_seconds=date_length, climate_rain_mm=rain, reference_height_m=reference, lapse_c_km=lapse,
-                   rain_mm=weather.array().tolist(), temp_c=weather.array().tolist(),
-                   reference_temp_c=weather.array().tolist(), seep_m_day=flat["vec"]["local.seep_m_day"],
+    if weather.kind == b"ZWW2" and getattr(_core,"watershed_weather_archive_version",1)<2:
+        raise ValueError("当前原生水文核无法读取前期雨雪，请使用此样板配套的内核")
+    forcing = dict(**published_weather(weather), seep_m_day=flat["vec"]["local.seep_m_day"],
                    resolve_surface=False, source_passages=True, finite_pipes=mapping["pipes"],
                    evaluation_start_day=0, end_at_moment=True, moment_day=day, moment_seconds=seconds)
-    weather.finish()
     checkpoint = Archive(folder / f"state-{island}.bin", b"ZWC1", node, profile)
     if checkpoint.take("iII") != (island, bed_crc, weather.crc):
         raise ValueError("检查点与岛号、成熟床面或逐日天气不匹配")

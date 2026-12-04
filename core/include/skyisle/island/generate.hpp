@@ -54,6 +54,7 @@ GenerationOptions resolve_group_watershed(const Config& config, GenerationOption
 WatershedReplayOptions watershed_moment(const Config& config, int day, double seconds);
 // 从同一群的四季曲线和按年随机流追加整年天气，已有历史逐值保留。
 void extend_watershed_weather(LocalWaterForcing& weather, const Group& group, const Config& config, size_t days);
+void attach_previous_weather_year(LocalWaterForcing& weather, const Group& group, const Config& config);
 
 [[nodiscard]] GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& options);
 

@@ -70,6 +70,8 @@ void seek_watershed(WatershedReplay& replay, const Config& forming_config, const
     forcing.rain_mm = weather.rain_mm;
     forcing.temp_c = weather.temp_c;
     forcing.reference_temp_c = weather.reference_temp_c;
+    forcing.antecedent_rain_mm = weather.antecedent_rain_mm;
+    forcing.antecedent_temp_c = weather.antecedent_temp_c;
     forcing.climate_rain_mm = weather.climate_rain_mm;
     forcing.reference_height_m = weather.reference_height_m;
     forcing.lapse_c_km = weather.lapse_c_km;

@@ -174,6 +174,17 @@ Config growing_fold_config(const Config& config, const LocalMesh& mesh, std::vec
 }
 }  // namespace
 
+void attach_previous_weather_year(LocalWaterForcing& weather, const Group& group, const Config& config) {
+    if (weather.reference_temp_c.empty() || weather.reference_temp_c != group.daily.temp_c ||
+            group.year == std::numeric_limits<int>::min())
+        throw std::invalid_argument("antecedent year needs the same watershed climate and a valid calendar year");
+    auto previous = build_weather_year(group, config, group.year-1);
+    if (previous.precip_mm.size() != weather.reference_temp_c.size() || previous.temp_c.size() != previous.precip_mm.size())
+        throw std::logic_error("incomplete preceding weather year");
+    weather.antecedent_rain_mm = std::move(previous.precip_mm);
+    weather.antecedent_temp_c = std::move(previous.temp_c);
+}
+
 void extend_watershed_weather(LocalWaterForcing& forcing, const Group& group, const Config& config, size_t days) {
     const size_t year_days = forcing.reference_temp_c.size();
     if (!year_days || group.daily.temp_c != forcing.reference_temp_c || forcing.rain_mm.size() != forcing.temp_c.size() ||

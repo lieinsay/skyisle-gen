@@ -199,6 +199,9 @@ struct LocalPipeRecord {
 };
 struct LocalWaterForcing {
     std::vector<double> rain_mm,temp_c,reference_temp_c;
+    // Observed days before calendar day zero, for snow and delayed land runoff.
+    std::vector<double> antecedent_rain_mm,antecedent_temp_c;
+    void validate_antecedent() const;
     double climate_rain_mm=0,reference_height_m=0,lapse_c_km=0,day_seconds=86400;
     int evaluation_start_day=0;
     int start_day=0;

@@ -17,6 +17,14 @@ LocalBankSurvey::LocalBankSurvey(const LocalMesh&m):ox(INFINITY),oz(INFINITY),sp
         if(std::fabs(i-u)<1e-7 && std::fabs(j-v)<1e-7)nodes[j*columns+i]=int(k);
     }
 }
+void LocalWaterForcing::validate_antecedent() const {
+    if (antecedent_rain_mm.size() != antecedent_temp_c.size())
+        throw std::invalid_argument("watershed antecedent rain and temperature counts differ");
+    for (size_t i = 0; i < antecedent_rain_mm.size(); ++i)
+        if (!(antecedent_rain_mm[i] >= 0.) || !std::isfinite(antecedent_rain_mm[i]) || !std::isfinite(antecedent_temp_c[i]))
+            throw std::invalid_argument("watershed antecedent weather must have finite temperature and nonnegative finite rainfall");
+}
+
 double LocalBankSurvey::elevation(double x,double z,const std::vector<double>&ground)const{
     const double u=(x-ox)/spacing,v=(z-oz)/spacing;
     const int i=int(std::floor(u)),j=int(std::floor(v));
@@ -32,6 +40,7 @@ double LocalBankSurvey::elevation(double x,double z,const std::vector<double>&gr
 std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const LocalWaterForcing&w,
         std::vector<int>*node_bands,std::vector<std::vector<double>>*daily_band_response){
     const size_t days=w.rain_mm.size();
+    w.validate_antecedent();
     if(!days || days!=w.temp_c.size() || !(w.climate_rain_mm>0) || w.reference_temp_c.empty())
         throw std::invalid_argument("forming flow: missing actual climate history");
     for(size_t d=0;d<days;++d)if(!(w.rain_mm[d]>=0) || !std::isfinite(w.rain_mm[d]+w.temp_c[d]))
@@ -62,16 +71,21 @@ std::vector<double> local_runoff_factors(const LocalMesh&m,const Config&c,const 
         const double tau=recession[std::clamp(int(i)/bands-1,0,int(recession.size())-1)];
         const double slow_fraction=-std::expm1(-1/std::max(1.,tau));
         double snow=0,fast=0,slow=0;
-        for(size_t day=0;day<days;++day){
-            const double t=w.temp_c[day]+w.lapse_c_km*(w.reference_height_m-z)/1000;
-            double liquid=w.rain_mm[day];
+        auto advance = [&](double rain, double temperature) {
+            const double t=temperature+w.lapse_c_km*(w.reference_height_m-z)/1000;
+            double liquid=rain;
             if(t<=c.get("rivers.snow_t_c")){snow+=liquid;liquid=0;}
             const double melt=std::min(snow,c.get("rivers.ddf_mm")*std::max(0.,t-c.get("rivers.melt_t_c")));
             snow-=melt;liquid=(liquid+melt)/w.climate_rain_mm;
             fast+=(1-base)*liquid;slow+=base*liquid;
             const double delivered=fast_fraction*fast+slow_fraction*slow;
-            if(daily_band_response)(*daily_band_response)[i][day]=delivered;
             fast*=1-fast_fraction;slow*=1-slow_fraction;
+            return delivered;
+        };
+        for(size_t d=0;d<w.antecedent_rain_mm.size();++d)advance(w.antecedent_rain_mm[d],w.antecedent_temp_c[d]);
+        for(size_t day=0;day<days;++day){
+            const double delivered=advance(w.rain_mm[day],w.temp_c[day]);
+            if(daily_band_response)(*daily_band_response)[i][day]=delivered;
             factors[day]+=g.annual/annual*delivered*double(w.reference_temp_c.size());
         }
     }

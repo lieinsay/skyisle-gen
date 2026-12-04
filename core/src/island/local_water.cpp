@@ -461,6 +461,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         throw std::invalid_argument("local water: invalid source forcing or material scenarios");
     if(c.has("local.passage_side_m") && !w.source_passages)
         throw std::invalid_argument("local water: finite formation requires its source passage network");
+    w.validate_antecedent();
     for(double v:w.rain_mm)if(!(v>=0) || !std::isfinite(v))throw std::invalid_argument("local water: invalid rainfall");
     for(int day:snapshots)if(day<0 || day>=int(nd))throw std::invalid_argument("local water: snapshot day outside forcing");
     if(!(w.duration_seconds>=0) || !std::isfinite(w.duration_seconds) || (w.duration_seconds>0 && !snapshots.empty()))throw std::invalid_argument("local water: bounded interval requires finite duration and no end-of-day snapshots");
@@ -717,7 +718,20 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
     for(size_t k=0;k<nc;++k){bin[k]=lith[k]*bands+std::min(bands-1,int(bands*(height[k]-minheight)/std::max(1.0,maxheight-minheight)));weight[bin[k]]+=annual[k];hsum[bin[k]]+=annual[k]*height[k];bsum[bin[k]]+=annual[k]*bfi[k];}
     std::vector<std::vector<double>> response(nb,std::vector<double>(nd));const auto recession=c.list("water.recession_days");
     for(int b=0;b<nb;++b)if(weight[b]>0){const double bh=hsum[b]/weight[b],bf=std::clamp(bsum[b]/weight[b],0.0,1.0),tau=recession[std::clamp(b/bands-1,0,int(recession.size())-1)],af=1-std::exp(-1/c.get("rivers.quick_min_days")),as=1-std::exp(-1/std::max(1.0,tau));double snow=0,fast=0,slow=0;
-        for(size_t d=0;d<nd;++d){const double t=w.temp_c[d]+lapse*(w.reference_height_m-bh)/1000;double liquid=t<=c.get("rivers.snow_t_c")?0:w.rain_mm[d];if(t<=c.get("rivers.snow_t_c"))snow+=w.rain_mm[d];const double melt=std::min(snow,c.get("rivers.ddf_mm")*std::max(0.0,t-c.get("rivers.melt_t_c")));snow-=melt;liquid+=melt;fast+=(1-bf)*liquid/w.climate_rain_mm;slow+=bf*liquid/w.climate_rain_mm;response[b][d]=af*fast+as*slow;fast*=1-af;slow*=1-as;}}
+        auto advance = [&](double rain_mm, double temperature) {
+            const double t=temperature+lapse*(w.reference_height_m-bh)/1000;
+            double liquid=rain_mm;
+            if(t<=c.get("rivers.snow_t_c")){snow+=rain_mm;liquid=0.;}
+            const double melt=std::min(snow,c.get("rivers.ddf_mm")*std::max(0.0,t-c.get("rivers.melt_t_c")));
+            snow-=melt;liquid+=melt;
+            fast+=(1-bf)*liquid/w.climate_rain_mm;slow+=bf*liquid/w.climate_rain_mm;
+            const double released=af*fast+as*slow;
+            fast*=1-af;slow*=1-as;
+            return released;
+        };
+        for(size_t d=0;d<w.antecedent_rain_mm.size();++d)advance(w.antecedent_rain_mm[d],w.antecedent_temp_c[d]);
+        for(size_t d=0;d<nd;++d)response[b][d]=advance(w.rain_mm[d],w.temp_c[d]);
+    }
     std::vector<double>heat(nc);independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)for(double t:w.reference_temp_c)heat[k]+=std::pow(std::max(0.0,t+lapse*(w.reference_height_m-height[k])/1000),1.514);});
     LocalWaterResult result;result.snapshot_days=snapshots;std::sort(result.snapshot_days.begin(),result.snapshot_days.end());result.snapshot_days.erase(std::unique(result.snapshot_days.begin(),result.snapshot_days.end()),result.snapshot_days.end());
     std::unique_ptr<AcceptedBedload> sediment;

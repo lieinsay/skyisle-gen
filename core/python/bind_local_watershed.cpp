@@ -43,6 +43,8 @@ LocalWaterForcing climate_forcing(const nb::dict&weather){
     LocalWaterForcing w;w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);
     w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);
     w.climate_rain_mm=num(weather,"climate_rain_mm");w.lapse_c_km=num(weather,"lapse_c_km");w.reference_height_m=num(weather,"reference_height_m");
+    if(weather.contains("antecedent_rain_mm"))w.antecedent_rain_mm=dv(weather,"antecedent_rain_mm");
+    if(weather.contains("antecedent_temp_c"))w.antecedent_temp_c=dv(weather,"antecedent_temp_c");
     if(weather.contains("day_seconds"))w.day_seconds=num(weather,"day_seconds");
     return w;
 }
@@ -164,6 +166,7 @@ void watershed_sediment_fields(nb::dict& fields, const LocalSolidLedger& ledger)
 }
 
 void bind_local_watershed(nb::module_& module) {
+    module.attr("watershed_weather_archive_version")=2;
     module.attr("WATER_VIEW_FORMAT")=8;
     module.def("carbonate_remaining_deficit",&carbonate_remaining_deficit);
     module.def("survey_reach_water",[](nb::handle station,nb::handle lateral,nb::handle bed,double q,double roughness,double slope){
@@ -629,7 +632,7 @@ void bind_local_watershed(nb::module_& module) {
         })
         .def("dry_levels",[](const LocalMesh&m){std::vector<double>h(m.cells.size(),1e100);for(const auto&t:m.triangles)for(int k:{t.a,t.b,t.c})h[t.cell]=std::min(h[t.cell],m.nodes[k].rock+m.nodes[k].soil);return arr(h);})
         .def("water",[](const LocalMesh&m,nb::dict weather,nb::handle config,const std::vector<int>&snapshots,double initial,double max_step,nb::object progress,nb::object frame){
-            LocalWaterForcing w;w.rain_mm=nb::cast<std::vector<double>>(weather["rain_mm"]);w.temp_c=nb::cast<std::vector<double>>(weather["temp_c"]);w.reference_temp_c=nb::cast<std::vector<double>>(weather["reference_temp_c"]);
+            LocalWaterForcing w=climate_forcing(weather);
             w.climate_rain_mm=num(weather,"climate_rain_mm");w.reference_height_m=num(weather,"reference_height_m");w.lapse_c_km=num(weather,"lapse_c_km");w.day_seconds=num(weather,"day_seconds");w.evaluation_start_day=nb::cast<int>(weather["evaluation_start_day"]);w.seep_m_day=nb::cast<std::vector<double>>(weather["seep_m_day"]);
             if(weather.contains("initial_level_z"))w.initial_level_z=num(weather,"initial_level_z");
             if(weather.contains("start_day"))w.start_day=nb::cast<int>(weather["start_day"]);
