@@ -418,6 +418,23 @@ def forcing(days=8):
         climate_rain_mm=1000.,reference_height_m=100.,lapse_c_km=6.5,day_seconds=86400.,evaluation_start_day=0,seep_m_day=[0.]*6)
 
 
+def test_previous_weather_lists_keep_game_dates_and_match_chronological_land_response():
+    mesh,cfg=fixture(1),water_config()
+    base=forcing(2)
+    prior_rain,prior_temp=[40.,15.,0.,28.],[-5.,-3.,8.,10.]
+    warm=dict(base,antecedent_rain_mm=prior_rain,antecedent_temp_c=prior_temp)
+    full=dict(base,rain_mm=prior_rain+base['rain_mm'],temp_c=prior_temp+base['temp_c'])
+    np.testing.assert_array_equal(mesh.forming_daily_factors(warm,cfg),mesh.forming_daily_factors(full,cfg)[len(prior_rain):])
+    def at(weather,start):
+        return mesh.water(dict(weather,start_day=start,moment_day=start,moment_seconds=27000.,end_at_moment=True),cfg,[])
+    carried,witness=at(warm,0),at(full,len(prior_rain))
+    assert carried['moment_day']==0 and carried['input']>at(base,0)['input']
+    for name in ('moment_stage','moment_volume','moment_flow'):
+        np.testing.assert_array_equal(carried[name],witness[name])
+    with pytest.raises(ValueError,match='counts differ'):
+        mesh.forming_daily_factors(dict(warm,antecedent_temp_c=[]),cfg)
+
+
 def test_formed_watershed_seeks_with_the_same_surface_and_underground_inventory():
     from skyisle_gen.config import CONFIG_DIR, load_config
     settings = load_config([CONFIG_DIR / 'watershed_group.toml'])['island']
