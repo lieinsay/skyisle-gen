@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>岛屿水系 3D 透视 · 舟渚</title>
-<link rel="stylesheet" href="/water.css"><script defer src="/water-catchments.js"></script><script defer src="/water.js"></script>
+<link rel="stylesheet" href="/water.css"><script defer src="/water-catchments.js"></script><script defer src="/water-calendar.js"></script><script defer src="/water.js"></script>
 </head>
 <body>
 <header><a id="back" href="/island.html">‹ 岛群调试台</a><span class="divider"></span><span id="place"></span><a id="terrain-review" hidden target="_blank" rel="noopener">地形调查台 ↗</a></header>
@@ -22,6 +22,22 @@
       <div class="stage-foot"><span id="scale"></span><span id="cutaway" hidden>局部剖视 · 已切去前方地形</span><span>左键旋转 · 右键平移 · 滚轮缩放 · 双指平移或缩放</span></div>
     </section>
     <aside>
+      <section id="water-calendar" hidden><h2>按历日看水</h2><nav id="review-days" aria-label="整岛验收日期"></nav>
+        <p id="calendar-reading" role="status" hidden></p>
+        <details id="main-river-survey" hidden><summary>这一天的主河有多深</summary><p id="river-area"></p><div id="main-river-lines"></div></details>
+        <details id="choose-date"><summary>选择年月日和时刻</summary>
+          <form id="date-jump"><div class="date-fields">
+            <label>年<input id="water-year" type="number" min="0" max="2147483647" required></label>
+            <label>月<input id="water-month" type="number" min="1" required></label>
+            <label>日<input id="water-day" type="number" min="1" required></label>
+            <label>时刻<input id="water-time" type="time" step="1" required></label>
+          </div>
+          <button id="quick-day" type="submit" value="analogue" hidden>相似水情速查</button>
+          <button id="estimate-day" type="submit" value="calendar" hidden>当日估算</button>
+          <button id="exact-day" type="submit" value="exact">精确回放</button>
+          <p id="date-method" class="muted"></p></form>
+        </details>
+      </section>
       <section id="review" hidden><h2>样板验收点</h2><div id="review-stations"></div><p id="review-reading"></p></section>
       <section class="catchments"><h2>汇水分区</h2>
         <label for="catchments">选择区域，或点击岛上的地面和水面</label>

@@ -161,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send((STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/island.html":
                 self._send((STATIC / "island.html").read_bytes(), "text/html; charset=utf-8")
-            elif p in ("/water.html", "/water.js", "/water-catchments.js", "/water.css"):
+            elif p in ("/water.html", "/water.js", "/water-catchments.js", "/water-calendar.js", "/water.css"):
                 mime = {".html":"text/html", ".js":"application/javascript", ".css":"text/css"}
                 f = STATIC / p[1:]
                 self._send(f.read_bytes(), mime[f.suffix]+"; charset=utf-8")
@@ -172,6 +172,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._water_status(q["view"])
             elif p == "/api/island/water/version":
                 self._json({"format": self.app.water.format})
+            elif p == "/api/island/water/calendar":
+                from .water_calendar import reference_file
+                calendar = self.app.water.calendar(q["run"],int(q["node"]),int(q["island"]))
+                if calendar["estimate"] and q.get("mode","exact")=="exact" and int(q.get("year",0))==0:
+                    index = reference_file(self.app.water.catalog,q["run"],int(q["node"]),int(q["island"]))
+                    if index.with_name("survey.json").is_file():
+                        survey = json.loads(index.with_name("survey.json").read_bytes())
+                        if survey["source"]==json.loads(index.read_bytes())["source"]:
+                            calendar["survey"] = survey["days"].get(q.get("day"))
+                self._json(calendar)
+            elif p == "/api/island/water/analogue":
+                self._json(self.app.water.analogue(q))
             elif p == "/api/island/water/asset":
                 path = self.app.water.asset(q["view"], q["part"])
                 self._water_file(path, "application/octet-stream", compressed=True)

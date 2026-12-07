@@ -7,6 +7,8 @@ import re
 import struct
 import tempfile
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +16,8 @@ import numpy as np
 from ..cli import _ctx_from_run
 from ..config import CONFIG_DIR
 from .water_source import registered_source
+from . import water_replay
+from .water_calendar import analogue_result,reference_file
 
 
 def write_array(stream, array, dtype):
@@ -252,6 +256,7 @@ class WaterViews:
     def __init__(self, out, catalog_path=None, cache=None):
         self.out = Path(out)
         self.cache = Path(cache) if cache else self.out/".water-views"
+        self.replays = water_replay.ReplayCache(self.cache/"replay-states")
         self.catalog = {}
         if catalog_path:
             path = Path(catalog_path).resolve()
@@ -260,6 +265,22 @@ class WaterViews:
         self.jobs = {}
         self.waiting = []
         self.worker = None
+        self.running = None
+        self.annual_models = OrderedDict()
+        self.annual_lock = threading.Lock()
+
+    def calendar(self, rid, node, island):
+        if not rid or rid in (".","..") or Path(rid).name != rid or ":" in rid or "\\" in rid:
+            raise ValueError("无效的行星产物名")
+        ctx = _ctx_from_run(str(self.out/rid))
+        cal = ctx.load_json(1,"planet")["calendar"]
+        days = round(cal["year_days_solar"])
+        months = int(cal["months_per_season"]*cal["seasons"])
+        path = reference_file(self.catalog,rid,node,island)
+        review = self.catalog.get("runs",{}).get(rid,{}).get("review",{})
+        index = json.loads(path.read_bytes()) if path and path.is_file() else {}
+        return dict(year_days=days,months=months,estimate=bool(index),review_days=index.get("review_days",[]),
+                    exact_year=0 if (review.get("node"),review.get("island"))==(node,island) else None)
 
     def prepare(self, q):
         rid = q["run"]
@@ -274,15 +295,24 @@ class WaterViews:
         if day >= days:
             raise ValueError(f"本行星年内日期应在 0 至 {days-1} 之间")
         sel = dict(run=rid, seed=ctx.seed, node=node, island=island, year=year, day=day, seconds=seconds)
+        mode = q.get("mode", "exact")
+        if mode not in ("exact","calendar") or year > 2147483647:
+            raise ValueError("水情模式或年份无效")
+        calendar_path = None
+        if mode != "exact":
+            calendar_path = reference_file(self.catalog,rid,node,island)
+            if not calendar_path or not calendar_path.is_file():
+                raise ValueError("该岛尚未登记历日估算参考库存")
+            sel["mode"] = mode
         review = self.catalog.get("runs", {}).get(rid, {}).get("review", {})
         if (review.get("node"), review.get("island")) == (node, island):
             sel["review_points"] = review["points"]
-        files, source = registered_source(ctx, self.catalog, node, island, year, day, seconds)
+        files, source = registered_source(ctx,self.catalog,node,island,year,day,seconds,self.replays,calendar_path,mode)
         # 产物身份绑定到行星、成熟源、生产者和显示格式。新源或新内核不会沿用旧画面。
         from .. import _core
         from . import water_source
         files += [ctx.out_dir/"manifest.json", ctx.out_dir/"config.resolved.toml", CONFIG_DIR/"watershed_group.toml",
-                  CONFIG_DIR/"default.toml", Path(_core.__file__), Path(water_source.__file__), Path(__file__)]
+                  CONFIG_DIR/"default.toml", Path(_core.__file__), Path(water_source.__file__), Path(water_replay.__file__), Path(__file__)]
         identity = [sel, [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in files],
                     self.catalog.get("runs", {}).get(rid, {})]
         token = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
@@ -300,7 +330,7 @@ class WaterViews:
             return source(report, preview)
         with self.lock:
             if not (target/"scene.json").is_file() and self.jobs.get(token, {}).get("state") != "pending":
-                self.jobs[token] = dict(state="pending", message="正在排队读取水系源数据")
+                self.jobs[token] = dict(state="pending", message="正在排队读取水系源数据", updated=time.monotonic())
                 if (self.cache/bed_token/"scene.json").is_file():
                     self.jobs[token]["bed_view"] = bed_token
                 self.waiting.append((token, sel, load))
@@ -309,17 +339,43 @@ class WaterViews:
                     self.worker.start()
         return token
 
+    def analogue(self, q):
+        rid = q["run"]
+        node,island,year,day,seconds = (int(q[k]) for k in ("node","island","year","day","seconds"))
+        calendar = self.calendar(rid,node,island)
+        if (not calendar["estimate"] or min(node,island,year,day,seconds)<0 or year>2147483647 or
+                day>=calendar["year_days"] or seconds>=86400):
+            raise ValueError("该岛未登记速查，或历日超出行星日历")
+        path = reference_file(self.catalog,rid,node,island)
+        ctx = _ctx_from_run(str(self.out/rid))
+        files, read = registered_source(ctx,self.catalog,node,island,year,day,seconds,None,path,"analogue")
+        key = (rid,node,island,year,tuple((p,p.stat().st_size,p.stat().st_mtime_ns) for p in files))
+        with self.annual_lock:
+            if key not in self.annual_models:
+                _, model, _, _, _ = read(lambda _:None,None)
+                self.annual_models[key] = model
+                if len(self.annual_models)>12:
+                    self.annual_models.popitem(last=False)
+            else:
+                self.annual_models.move_to_end(key)
+            model = self.annual_models[key]
+        return analogue_result(model["index"],model["response"],model["year_days"],day,seconds/model["day_seconds"])
+
     def _build_queued(self):
         while True:
             with self.lock:
                 if not self.waiting:
                     self.worker = None
+                    self.running = None
                     return
                 token, selection, source = self.waiting.pop(0)
+                self.running = token
             target = self.cache/token
             def report(message):
                 with self.lock:
-                    self.jobs[token]["message"] = message
+                    job=self.jobs[token]
+                    if message!=job["message"]:
+                        job.update(message=message,updated=time.monotonic())
             try:
                 report("正在读取成熟床面与登记检查点")
                 publish_view(target, selection, source, report)
@@ -338,7 +394,15 @@ class WaterViews:
                 return path
             if token not in self.jobs:
                 raise FileNotFoundError("水系任务已失效，请重新打开所选历日")
-            return dict(self.jobs[token], view=token)
+            job=dict(self.jobs[token],view=token)
+            updated=job.pop("updated",None)
+            if updated is not None:
+                job["last_update_seconds"]=int(time.monotonic()-updated)
+                job["phase"]="running" if token==self.running else "queued"
+                if job["phase"]=="queued":
+                    queued=[item[0] for item in self.waiting]
+                    job["ahead"]=int(self.running is not None)+queued.index(token)
+            return job
 
     def asset(self, token, name):
         if not re.fullmatch("[0-9a-f]{32}", token) or name not in ("terrain", "surface"):

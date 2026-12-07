@@ -5,6 +5,7 @@ const query = new URLSearchParams();
 for (const [key, fallback] of Object.entries(
          {run: 'seed42', node: '0', island: '0', year: '0', day: '85', seconds: '27000'}))
   query.set(key, params.get(key) ?? fallback);
+if (['calendar','analogue'].includes(params.get('mode'))) query.set('mode',params.get('mode'));
 $('back').href = '/island.html?' + query;
 const terrainSource = {'seed42-terrain-v4': 'terrain-sample-v4', 'seed42-terrain-v3': 'terrain-sample-v3',
                        'seed42-terrain': 'terrain-sample'}[query.get('run')];
@@ -1057,17 +1058,37 @@ async function start() {
   const pad = n => String(n).padStart(2, '0');
   $('date').textContent = '第 ' + query.get('year') + ' 年 · 第 ' + query.get('day') + ' 天 ' + pad(hh) + ':' +
       pad(mm) + (ss ? ':' + pad(ss) : '');
+  if (query.get('mode')==='calendar') $('date').textContent += ' · 当日估算';
+  if (query.get('mode')==='analogue') $('date').textContent += ' · 相似实测日预览';
   $('place').textContent = query.get('run') + '  /  群 ' + query.get('node') + '  /  岛 ' + query.get('island');
+  setupWaterCalendar(query).catch(() => { $('water-calendar').hidden = true; });
   const version = await fetch('/api/island/water/version', {signal: AbortSignal.timeout(15000)});
   if (!version.ok || (await version.json()).format !== 8)
     throw Error('这个端口仍在运行旧版生成器。请打开新版调试台地址，或重新启动此端口的服务。');
   gpu = createGPU();
-  let res = await request('/api/island/water?prepare=1&' + query);
+  const viewQuery = new URLSearchParams(query);
+  if (query.get('mode')==='analogue') {
+    const estimate = await (await request('/api/island/water/analogue?'+query)).json();
+    const reading = $('calendar-reading');
+    const volume = new Intl.NumberFormat('zh-CN',{notation:'compact',maximumSignificantDigits:2}).format(estimate.estimated_surface_m3);
+    reading.textContent = '所选时刻估算全岛地表存水约 '+volume+' m³。图上水深、湖盆和地下水读数来自相似的实测日，第 0 年第 '+
+        estimate.reference.day+' 天 00:00。'+(estimate.outside?'所选日期的前期来水超出参考范围。':'');
+    reading.hidden = false;
+    viewQuery.delete('mode');
+    for (const [k,v] of Object.entries(estimate.reference)) viewQuery.set(k,v);
+  } else if (query.get('mode')==='calendar') {
+    $('calendar-reading').textContent = '正在用所选日期的天气细算，午夜的地表存水和泉水库存来自参考日。';
+    $('calendar-reading').hidden = false;
+  }
+  let res = await request('/api/island/water?prepare=1&' + viewQuery);
   const started = performance.now();
   let preview = false;
   while (res.status === 202) {
     const task = await res.json();
-    $('load').textContent = task.message + ' · 已等 ' + Math.floor((performance.now() - started) / 1000) + ' 秒';
+    const elapsed = Math.floor((performance.now() - started) / 1000);
+    $('load').textContent = task.phase === 'queued' && task.ahead ? '排队中，前面还有 ' + task.ahead + ' 项 · 已等 ' + elapsed + ' 秒' :
+        task.message + ' · 已用 ' + elapsed + ' 秒' +
+        (task.last_update_seconds >= 10 ? '，上次进度在 ' + task.last_update_seconds + ' 秒前' : '');
     if (task.bed_view && !preview) {
       const bed = await request('/api/island/water/status?view=' + encodeURIComponent(task.bed_view));
       installScene(await bed.json(), true);
@@ -1084,6 +1105,7 @@ async function start() {
   }
   sceneToken = res.headers.get('X-Water-View');
   installScene(await res.json(), !preview);
+  if (query.get('mode')==='calendar') $('calendar-reading').textContent = scene.source+'。';
   $('load').textContent = '正在载入地形与湿面三角网…';
   const [land, water] = await Promise.all([preview ? null : asset(sceneToken, 'terrain'), asset(sceneToken, 'surface')]);
   if (land) gpu.land(land);

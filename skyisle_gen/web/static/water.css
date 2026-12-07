@@ -16,6 +16,14 @@
 }
 
 #terrain-review { margin-left: auto; }
+#review-days {display:flex;flex-wrap:wrap;gap:.45rem;margin-bottom:.5rem}
+#review-days a {color:var(--aqua);border:1px solid var(--border);border-radius:.4rem;padding:.25rem .55rem;text-decoration:none}
+#review-days a[aria-current] {border-color:var(--aqua)}
+#choose-date summary {cursor:pointer}
+.date-fields {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.45rem;margin:.6rem 0}
+.date-fields label {display:grid}
+.date-fields label:last-child {grid-column:1/-1}
+.date-fields input {min-width:0;color:var(--ink);background:var(--bg);border:1px solid var(--border);border-radius:.35rem;padding:.3rem .45rem}
 body {
   margin: 0;
   color: var(--ink);

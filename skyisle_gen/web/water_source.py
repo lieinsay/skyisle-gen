@@ -117,7 +117,8 @@ def published_bed(source, island, flat):
                                       np.ascontiguousarray(nodes["source"][:, None]), fans[:, None])
 
 
-def published_frame(folder, profile, flat, node, island, day, seconds, report, publish_bed):
+def published_frame(folder, profile, flat, node, island, day, seconds, report, publish_bed,
+                    *, replay_cache=None, settings_id=None, calendar=None):
     from .. import _core
     bed_data = Archive(folder / f"bed-{island}.bin", b"ZWB1", node, profile)
     bed_crc = bed_data.crc
@@ -148,7 +149,7 @@ def published_frame(folder, profile, flat, node, island, day, seconds, report, p
     count, = checkpoint.take("I")
     if count != len(mapping["pipes"]):
         raise ValueError("检查点与成熟床面的通路数量不同")
-    resume = (start_day, start_seconds) <= (day, seconds)
+    resume = calendar is None and (start_day, start_seconds) <= (day, seconds)
     for i, p in enumerate(mapping["pipes"]):
         order, inlet, spring, stock = checkpoint.take("iiid")
         patch_stock = checkpoint.array()
@@ -166,17 +167,34 @@ def published_frame(folder, profile, flat, node, island, day, seconds, report, p
                        initial_active=active.tolist(), initial_volumes=volume, initial_head_hi=stage, initial_head_lo=low)
     def progress(at_day, stock, elapsed):
         report(f"水文回放已到第 {at_day} 天 {int(elapsed)//3600:02d}:{int(elapsed)%3600//60:02d}，目标第 {day} 天")
-    progress(start_day if resume else 0, 0, start_seconds if resume else 0)
     # 请求等于检查点时，原核在积分前 capture_moment，两端的水头和分块孔隙库存均来自这一刻。
-    result = mesh.water(forcing, cfg, [], max_step_seconds=local["local.max_water_step_s"], progress=progress)
+    label = "剧情水文检查点" if resume else "剧情成熟床面回放"
+    if calendar is not None:
+        from .water_calendar import calendar_frame
+        result,label = calendar_frame(calendar,folder,mesh,cfg,forcing,local["local.max_water_step_s"],len(volume),report)
+        if calendar[-1]=="analogue":
+            return None,result,[],label,None
+    elif replay_cache is None:
+        progress(start_day if resume else 0, 0, start_seconds if resume else 0)
+        result = mesh.water(forcing, cfg, [], max_step_seconds=local["local.max_water_step_s"], progress=progress)
+    else:
+        from .water_replay import replay,trajectory_key
+        if settings_id is None:
+            settings_id = hashlib.sha256(json.dumps(flat,sort_keys=True).encode()).hexdigest()
+        key=trajectory_key(folder,node,island,settings_id,_core.__file__,
+                           forcing.get("start_day",0),forcing.get("start_seconds",0.))
+        result=replay(mesh,cfg,forcing,local["local.max_water_step_s"],replay_cache,key,len(volume),report)
     if (result["moment_day"], result["moment_seconds"]) != (day, seconds):
         raise ValueError("原生水文未到达所选时刻")
     frame = {key: result[key] for key in ("moment_stage", "moment_volume", "moment_flow")}
-    if (start_day, start_seconds) == (day, seconds):
+    if calendar is None and (start_day, start_seconds) == (day, seconds):
         if not all(np.array_equal(actual, saved) for actual, saved in
                    ((frame["moment_stage"], stage), (frame["moment_volume"], volume), (frame["moment_flow"], flow))):
             raise ValueError("原时刻复测与检查点的水头、库存或边流量不符")
-    return mesh, frame, result["finite_pipes"], "剧情水文检查点" if resume else "剧情成熟床面回放", cfg
+    records = result.get("finite_pipes", [])
+    if len(records) != count:
+        raise ValueError("原生水文返回的地下通路数量与成熟床面不符")
+    return mesh, frame, records, label, cfg
 
 
 def saved_frame(folder, entry, flat, island):
@@ -201,11 +219,11 @@ def saved_frame(folder, entry, flat, island):
     return mesh, frame, mapping["pipes"], "成熟床面与历日快照", cfg
 
 
-def registered_source(ctx, catalog, node, island, year, day, seconds):
+def registered_source(ctx, catalog, node, island, year, day, seconds, replay_cache=None, calendar_path=None, mode="exact"):
     ctx = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
     entry = catalog.get("runs", {}).get(ctx.out_dir.name, {})
     review = entry.get("review")
-    if review and (node, island, year) != (review["node"], review["island"], 0):
+    if review and ((node, island) != (review["node"], review["island"]) or (year != 0 and calendar_path is None)):
         raise ValueError(f"此样板登记了第 0 年的 {review['node']} 群 {review['island']} 号岛，请选择登记岛查看水情")
     if "profile" in entry:
         ctx = with_island_profile(ctx, catalog["root"] / entry["profile"])
@@ -213,7 +231,7 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
     flat = flat_config(settings.island)
     run = ctx.out_dir
     profile = hashlib.sha256(json.dumps(settings.island, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-    if (entry and year == 0 and profile == entry.get("settings_sha256", catalog.get("settings_sha256"))
+    if (entry and (year == 0 or calendar_path) and profile == entry.get("settings_sha256", catalog.get("settings_sha256"))
             and matches_manifest(run / "manifest.json", entry)):
         root = catalog["root"]
         if "groups" in entry:
@@ -226,9 +244,15 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
                     raise ValueError("剧情群包与所选行星或配置不符")
                 files = [group / "stamp.json", folder / "weather.bin", folder / f"bed-{island}.bin",
                          folder / f"state-{island}.bin"]
+                calendar = None
+                if calendar_path:
+                    from . import water_calendar
+                    calendar = (ctx,calendar_path,node,island,year,profile,mode)
+                    files.extend([calendar_path,group/"world.json",Path(water_calendar.__file__)])
                 def read_published(report, preview):
                     mesh, frame, pipes, label, config = published_frame(
-                        folder, entry["island_sha1"], flat, node, island, day, seconds, report, preview)
+                        folder, entry["island_sha1"], flat, node, island, day, seconds, report, preview,
+                        replay_cache=replay_cache,settings_id=profile,calendar=calendar)
                     if entry.get("source_label"):
                         label = f"{entry['source_label']} · {label}"
                     return mesh, frame, pipes, label, config
@@ -240,7 +264,7 @@ def registered_source(ctx, catalog, node, island, year, day, seconds):
             if folder.is_dir():
                 return [folder / k for k in sample["sha256"]], lambda report, preview: saved_frame(folder, sample, flat, island)
 
-    if review:
+    if review or calendar_path:
         raise ValueError("样板注册的行星、配置或正式床面不匹配，请重新准备验收目录")
 
     def generate_frame(report, preview):
