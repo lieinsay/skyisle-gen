@@ -30,6 +30,12 @@ def matches_manifest(path, entry):
     return hashlib.sha256(source).hexdigest() == entry.get("source_manifest_sha256")
 
 
+def _recover_words(column):
+    code=column[1:].copy()
+    delta=(code>>1) ^ (np.zeros_like(code)-(code&1))
+    column[1:]=np.cumsum(delta,axis=0,dtype=column.dtype)+column[0]
+
+
 class Archive:
     """ZWB1 / ZWC1 / ZWW1 均使用小端头和 zlib，检查点另绑定两份原文件的 CRC。"""
     def __init__(self, path, magic, node, profile):
@@ -39,7 +45,7 @@ class Archive:
             raise ValueError(f"{path.name} 文件头不完整")
         kind, group, signature, size = header.unpack_from(data)
         self.kind = kind
-        compact = magic == b"ZWB1" and kind == b"ZWB2"
+        compact = magic == b"ZWB1" and kind in (b"ZWB2",b"ZWB3")
         history = magic == b"ZWW1" and kind == b"ZWW2"
         if (not compact and not history and kind != magic) or group != node or signature != profile.encode("ascii"):
             raise ValueError(f"{path.name} 格式、岛群或配置指纹不符，请核对真实产物")
@@ -57,6 +63,13 @@ class Archive:
                 for pos in range(0, len(values), 4096 * width):
                     block = values[pos:pos + 4096 * width]
                     block[:] = block.reshape(width, -1).T.copy().reshape(-1)
+                    if kind == b"ZWB3":
+                        if width==84:
+                            rows=block.view([("values","<u8",10),("source","<u4")])
+                            _recover_words(rows["values"])
+                            _recover_words(rows["source"])
+                        else:
+                            _recover_words(block.view("<u"+str(width)))
             restore(self.take("I")[0], 84)
             restore(self.take("I")[0], 8)
             self.take("I")
