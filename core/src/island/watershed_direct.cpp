@@ -5,6 +5,7 @@
 #include "skyisle/island/lake_shore.hpp"
 #include "submerged_bedload.hpp"
 #include "submerged_deposition.hpp"
+#include "inlet_delta.hpp"
 #include "shore_recharge.hpp"
 
 #include <algorithm>
@@ -75,6 +76,19 @@ void weather_column(LocalNode& v,const StratRec& strat,const Material& p,double 
     }
 }
 
+void submerged_areas(const LocalMesh& m,const std::vector<double>& h,const std::vector<double>& level,
+                     double tolerance,std::vector<double>& submerged) {
+    submerged.assign(h.size(),0.);
+    for(const auto& t:m.triangles) {
+        const std::array<int,3> id{t.a,t.b,t.c};
+        const std::array<double,3> z{h[t.a],h[t.b],h[t.c]};
+        const int low=int(std::min_element(z.begin(),z.end())-z.begin());
+        if(level[id[low]]-z[low]<=tolerance)continue;
+        const auto share=local_wet_vertex_areas(t,z,level[id[low]]);
+        for(int j=0;j<3;++j)submerged[id[j]]+=share[j];
+    }
+}
+
 // Integrate atmospheric exposure over the actual dry part of each PL
 // element. Refresh the spill as rock weathers: a shoreline node must not
 // spend an entire structural epoch in the state of one corner at its start.
@@ -104,15 +118,7 @@ void weather_shore(LocalMesh& m,const Material& p,const Config& c,double years,L
     for(int step=0;step<steps;++step) {
         for(size_t i=0;i<h.size();++i)h[i]=m.nodes[i].rock+m.nodes[i].soil;
         const auto level=local_escape_levels(m,h);
-        std::fill(submerged.begin(),submerged.end(),0.);
-        for(const auto& t:m.triangles) {
-            const std::array<int,3> id{t.a,t.b,t.c};
-            const std::array<double,3> z{h[t.a],h[t.b],h[t.c]};
-            const int low=int(std::min_element(z.begin(),z.end())-z.begin());
-            if(level[id[low]]-z[low]<=tol)continue;
-            const auto share=local_wet_vertex_areas(t,z,level[id[low]]);
-            for(int j=0;j<3;++j)submerged[id[j]]+=share[j];
-        }
+        submerged_areas(m,h,level,tol,submerged);
         if(recharge && surveyed.empty()) {
             std::vector<int> strata(h.size(),-1);
             for(size_t i=0;i<h.size();++i){
@@ -135,21 +141,10 @@ void weather_shore(LocalMesh& m,const Material& p,const Config& c,double years,L
     }
 }
 
-void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger) {
-    const bool creep=c.get("watershed.direct_creep",0)!=0;
-    if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
+void transport_river_load(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger) {
     const auto count=m.nodes.size();
     std::vector<double> ground(count), initial(count), source(count);
     const double tolerance=c.get("surface.lake_tol_m");
-    if (c.get("watershed.shore_weathering",0)!=0 || c.get("watershed.recharge_weathering",0)!=0) {
-        weather_shore(m,p,c,years,ledger);
-    } else {
-        for(size_t k=0;k<count;++k)ground[k]=m.nodes[k].rock+m.nodes[k].soil;
-        const auto early_sill=local_escape_levels(m,ground);
-        for(size_t k=0;k<count;++k)
-            if(!m.nodes[k].boundary && early_sill[k]-ground[k]<=tolerance)
-                weather_column(m.nodes[k],m.strat,p,years,ledger);
-    }
     std::vector<uint8_t> lith(count);
     for(size_t k=0;k<count;++k) {
         const auto& v=m.nodes[k];
@@ -239,11 +234,18 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
             for(size_t k=0;k<count;++k)wet[k]=sill[k]-ground[k]>tolerance;
         }
     }
+    if (c.get("watershed.pool_conveyance",0)!=0) {
+        route_flooded_conveyance(m,ground,sill,wet,receivers);
+        water=local_route_passages(m,receivers,lith,ground,c,p.runoff,&banks);
+    }
     const auto tubes=submerged_stream_tubes(m,receivers,wet,lith,c.list("hydro.reach_lith_grain_mm"),
         water.surface_m3yr,water.surface_class_m3s,c.list("local.forming_flow_weights"),
         c.get("hydro.reach_manning_n"),c.get("local.seconds_per_year"));
     const SubmergedDeposition lake(m,wet,sill,ground);
     std::vector<double> fill(count),zero(count),donor(count,std::numeric_limits<double>::infinity());
+    const bool deltas=c.get("watershed.inlet_deltas",0)!=0.;
+    std::vector<double> entry,retained;
+    if(deltas){entry=source;retained.resize(count);}
     for (auto it=receivers.order.rbegin();it!=receivers.order.rend();++it) {
         const int k=*it; auto& v=m.nodes[k];
         if (receivers.receiver[k]<0) {
@@ -264,6 +266,7 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
             if(river_banks)settled[k]=deposit;
         }
         const double outgoing=std::max(0.,source[k]-deposit);
+        if(deltas && wet[k] && source[k]>0.)retained[k]=std::min(1.,deposit/source[k]);
         ledger.labeled_solid_added_m3+=deposit;
         if(river_banks && tagged[k]>0.) {
             const double bypass=source[k]>0. ? tagged[k]*std::min(1.,outgoing/source[k]) : 0.;
@@ -272,11 +275,26 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
         }
         receivers.receivers(k,[&](int next,double part){
             source[next]+=outgoing*part;
+            if(deltas && wet[next] && (!wet[k] || sill[next]!=sill[k]))entry[next]+=outgoing*part;
             if (outgoing*part>0) donor[next]=std::min(donor[next],ground[k]);
         });
     }
     auto distribution=lake.bed_increment(zero,fill);
-    if (c.get("watershed.direct_formation",0)>=2)
+    if(deltas) {
+        // Probability of retention before the parcel leaves this particular
+        // basin. Trace the accepted solids back to their real entry locations.
+        for(int k:receivers.order)if(wet[k]) {
+            double below=0.;
+            receivers.receivers(k,[&](int j,double share){if(wet[j] && sill[j]==sill[k])below+=share*retained[j];});
+            retained[k]+=(1.-retained[k])*below;
+            entry[k]*=retained[k]/p.solid;
+        }
+        const double friction=std::tan(c.get("surface.slide_friction_deg")*3.14159265358979323846/180.);
+        const auto audit=place_inlet_deltas(m,wet,sill,ground,entry,friction,distribution.thickness);
+        ledger.delta_basins+=audit.basins;ledger.delta_inlets+=audit.inlets;
+        ledger.delta_retained_solid_m3+=p.solid*audit.retained_bulk_m3;
+        ledger.backwater_reassigned_solid_m3+=p.solid*audit.relocated_bulk_m3;
+    } else if (c.get("watershed.direct_formation",0)>=2)
         ledger.backwater_reassigned_solid_m3+=p.solid*place_backwater_load(m,wet,sill,ground,distribution.thickness);
     for (size_t k=0;k<count;++k) {
         m.nodes[k].soil+=distribution.thickness[k];
@@ -296,10 +314,39 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
             ledger.river_banks.bar_m3+=cut*from.area*p.solid;
         }
     }
+    ledger.max_forming_water_error_m3yr=std::max(ledger.max_forming_water_error_m3yr,water.max_budget_difference_m3yr);
+}
+
+void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger,
+                     bool surveyed_exposure=false) {
+    const bool creep=c.get("watershed.direct_creep",0)!=0;
+    if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
+    if (c.get("watershed.shore_weathering",0)!=0 || c.get("watershed.recharge_weathering",0)!=0) {
+        weather_shore(m,p,c,years,ledger);
+    } else {
+        std::vector<double> ground(m.nodes.size());
+        for(size_t k=0;k<ground.size();++k)ground[k]=m.nodes[k].rock+m.nodes[k].soil;
+        const auto early_sill=local_escape_levels(m,ground);
+        const double tolerance=c.get("surface.lake_tol_m");
+        std::vector<double> submerged;
+        if(surveyed_exposure)submerged_areas(m,ground,early_sill,tolerance,submerged);
+        for(size_t k=0;k<ground.size();++k) {
+            if(m.nodes[k].boundary)continue;
+            const double dry=surveyed_exposure?std::clamp(1.-submerged[k]/m.nodes[k].area,0.,1.):
+                    double(early_sill[k]-ground[k]<=tolerance);
+            if(dry>0.)weather_column(m.nodes[k],m.strat,p,years*dry,ledger);
+        }
+    }
+    const double requested=c.get("watershed.transport_intervals",1.);
+    if(!(requested>=1. && requested<=std::numeric_limits<int>::max()) || std::floor(requested)!=requested)
+        throw std::invalid_argument("direct terrain: transport intervals must be a positive integer");
+    const int intervals=int(requested);
+    // A filled pool may already drain as a channel later in the same
+    // structural epoch. Remeasure the bed and its finite stocks each time.
+    for(int i=0;i<intervals;++i)transport_river_load(m,c,p,years/intervals,ledger);
     if(c.get("watershed.lake_banks",0)!=0.)rework_lake_shores(m,c,years,ledger);
     if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
     if (c.get("local.loose_repose",0)!=0) local_relax_loose(m,c,ledger);
-    ledger.max_forming_water_error_m3yr=std::max(ledger.max_forming_water_error_m3yr,water.max_budget_difference_m3yr);
 }
 }
 
@@ -339,9 +386,11 @@ LocalSolidLedger direct_watershed_bed(LocalMesh& m,const Config& c,const std::fu
             // Keep the registered valley's tectonic growth history. New
             // shoreline processes act on the inherited post-growth material.
             Config history=c;
-            history.num["watershed.shore_weathering"]=0.;history.num["watershed.recharge_weathering"]=0.;
+            if(c.get("watershed.growth_recharge",0)==0) {
+                history.num["watershed.shore_weathering"]=0.;history.num["watershed.recharge_weathering"]=0.;
+            }
             history.num["watershed.river_banks"]=0.;history.num["watershed.lake_banks"]=0.;
-            integrate_epoch(m,history,p,growth,ledger);
+            integrate_epoch(m,history,p,growth,ledger,c.get("watershed.growth_area_exposure",0)!=0);
         }else integrate_epoch(m,c,p,growth,ledger);
         for(size_t k=0;k<m.nodes.size();++k) {
             const double dz=.5*(*shift)[k];auto& v=m.nodes[k];v.rock+=dz;v.top+=dz;v.floor+=dz;

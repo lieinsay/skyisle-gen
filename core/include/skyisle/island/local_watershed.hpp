@@ -59,20 +59,47 @@ RegisteredRockProjection apply_registered_rock(const LocalMesh& survey,const std
 struct LocalRoute {
     std::vector<int> receiver,order,secondary;
     std::vector<double> filled,length,water,secondary_fraction;
+    struct OutletShare { int node; double fraction; };
+    std::vector<int> flooded_offsets;
+    std::vector<OutletShare> flooded_outlets;
     double part(int k) const { return secondary_fraction.empty() ? 0. : secondary_fraction[k]; }
+    bool spreads(int k) const {
+        return !flooded_offsets.empty() && flooded_offsets[k]<flooded_offsets[k+1];
+    }
     template<class F> void receivers(int k, F&& action) const {
         if (receiver[k] < 0) return;
+        if (spreads(k)) {
+            for (int i=flooded_offsets[k];i<flooded_offsets[k+1];++i)
+                action(flooded_outlets[i].node,flooded_outlets[i].fraction);
+            return;
+        }
         const double fraction = part(k);
         action(receiver[k], 1. - fraction);
         if (fraction > 0) action(secondary[k], fraction);
     }
     void deliver(int k, double quantity, std::vector<double>& result) const {
         if (receiver[k] < 0) return;
+        if (spreads(k)) {
+            const int last=flooded_offsets[k+1]-1;
+            double remaining=quantity;
+            for (int i=flooded_offsets[k];i<last;++i) {
+                const auto& outlet=flooded_outlets[i];
+                const double share=quantity*outlet.fraction;
+                result[outlet.node]+=share;
+                remaining-=share;
+            }
+            result[flooded_outlets[last].node]+=remaining;
+            return;
+        }
         const double second = quantity * part(k);
         result[receiver[k]] += quantity - second;
         if (second != 0) result[secondary[k]] += second;
     }
 };
+// Distribute formative transport across connected flooded openings. Surface
+// replay still resolves actual hydraulic heads and fluxes on the native faces.
+int route_flooded_conveyance(const LocalMesh&,const std::vector<double>& bed,const std::vector<double>& spill,
+                             const std::vector<uint8_t>& wet,LocalRoute&);
 LocalRoute local_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 LocalRoute local_facet_routes(const LocalMesh& mesh,const std::vector<double>& ground);
 struct LocalCatchment {
@@ -115,6 +142,8 @@ struct ShoreExchange {
     }
 };
 struct LocalSolidLedger {
+    int64_t delta_basins=0, delta_inlets=0;
+    double delta_retained_solid_m3=0.;
     double backwater_reassigned_solid_m3=0; // Part of retained incoming sediment, not a new source.
     double lateral_rock_m3=0,lateral_loose_m3=0,lateral_fines_m3=0;
     int64_t lateral_contacts=0;

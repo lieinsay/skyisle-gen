@@ -34,6 +34,7 @@
 #include "../src/island/layout_footprint.hpp"
 #include "../src/island/territory_capacity.hpp"
 #include "../src/island/submerged_deposition.hpp"
+#include "../src/island/inlet_delta.hpp"
 #include "../src/island/shore_recharge.hpp"
 #include "../src/island/bed_channel_routes.hpp"
 
@@ -1403,6 +1404,61 @@ int main() try {
         CHECK(inherited.second.mask.v==left.second.mask.v && inherited.second.phi.v==left.second.phi.v);
         const island::CoastCollapse intact;
         CHECK(measure(7,&intact).second.mask.v==base_shape.mask.v);
+    }
+    {
+        using namespace island;
+        LocalMesh pool;
+        const std::array<std::array<double,2>,6> xy={{{0,0},{1,-1},{1,1},{2,0},{3,0},{1,0}}};
+        for (const auto& p:xy) { LocalNode v;v.x=p[0];v.z=p[1];v.area=1.;pool.nodes.push_back(v); }
+        pool.nodes[4].boundary=true;
+        for (auto link:std::array<std::array<int,2>,7>{{{0,1},{0,2},{1,3},{2,3},{3,4},{0,5},{5,4}}}) {
+            const int a=link[0],b=link[1];
+            pool.edges.push_back({a,b,std::hypot(xy[a][0]-xy[b][0],xy[a][1]-xy[b][1]),1.});
+        }
+        pool.offsets={0};
+        for (int i=0;i<6;++i) {
+            for (size_t j=0;j<pool.edges.size();++j) {
+                const auto& e=pool.edges[j];
+                if (e.a==i || e.b==i) {pool.adjacent.push_back(e.a==i?e.b:e.a);pool.edge_index.push_back(int(j));}
+            }
+            pool.offsets.push_back(int(pool.adjacent.size()));
+        }
+        for (double bed_right:{7.,9.5}) {
+            const std::vector<double> bed={8,7,bed_right,8,10,13};
+            auto route=local_facet_routes(pool,bed);
+            CHECK(route_flooded_conveyance(pool,bed,local_escape_levels(pool,bed),{1,1,1,1,0,0},route)==1);
+            std::vector<double> q(6);
+            route.deliver(0,1.,q);
+            CHECK(q[1]+q[2]==1. && q[5]==0.);
+            if (bed_right==7.) { CHECK(std::abs(q[1]-.5)<1e-12 && std::abs(q[2]-.5)<1e-12); }
+            else { CHECK(q[1]>q[2] && q[2]>0.); }
+            route.deliver(1,q[1],q);route.deliver(2,q[2],q);route.deliver(3,q[3],q);
+            CHECK(q[4]==1.);
+        }
+    }
+    {
+        using namespace island;
+        LocalMesh m;m.nodes.resize(9);m.offsets={0};
+        for(int k=0;k<9;++k){
+            m.nodes[k].area=1.;
+            if(k<8)m.edges.push_back({k,k+1,1.,1.});
+            if(k>0){m.adjacent.push_back(k-1);m.edge_index.push_back(k-1);}
+            if(k<8){m.adjacent.push_back(k+1);m.edge_index.push_back(k);}
+            m.offsets.push_back(int(m.adjacent.size()));
+        }
+        const std::vector<double> level(9,2.),bed={0,0,0,0,0,3,0,0,0};
+        const std::vector<uint8_t> wet={1,1,1,1,1,0,1,1,1};
+        // Two competing tributaries, a dry divide, and a separate third inlet.
+        std::vector<double> before={1,1,1,1,1,0,0,2,0},delta=before;
+        const auto balance=place_inlet_deltas(m,wet,level,bed,{2.5,0,0,0,2.5,0,2,0,0},1.,delta);
+        CHECK(balance.inlets==3 && balance.basins==2 && std::abs(balance.retained_bulk_m3-7.)<1e-8);
+        CHECK(delta[5]==0. && std::abs(delta[0]-delta[4])<1e-8 && delta[0]>delta[2]);
+        CHECK(std::abs(delta[6]-1.5)<1e-8 && std::abs(delta[7]-.5)<1e-8 && delta[8]==0.);
+        for(int k=0;k<9;++k)if(wet[k])CHECK(delta[k]>=0 && delta[k]<=level[k]-bed[k]);
+        delta={2,2,1.5,2,2,0,0,0,0};
+        place_inlet_deltas(m,wet,level,bed,{4.75,0,0,0,4.75,0,0,0,0},1.,delta);
+        CHECK(std::abs(std::accumulate(delta.begin(),delta.end(),0.)-9.5)<1e-8);
+        CHECK(std::abs(delta[0]-delta[4])<1e-8 && delta[0]==2. && delta[4]==2.);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

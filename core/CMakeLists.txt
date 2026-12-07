@@ -67,6 +67,7 @@ add_library(skyisle_core STATIC
     src/island/local_terrain_projection.cpp
     src/island/terrain_study.cpp
     src/island/local_facet_flow.cpp
+    src/island/inlet_delta.cpp
   src/island/rivernet.cpp
   src/island/hydro.cpp
   src/island/lakes.cpp

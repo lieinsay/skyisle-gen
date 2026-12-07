@@ -1,0 +1,19 @@
+# 与分流样板比较，只改变盆内已经截留的粗料落床位置。
+[island.watershed]
+direct_formation = 2
+direct_creep = true
+shore_weathering = true
+recharge_weathering = true
+inherit_growth_bed = true
+river_banks = true
+lake_banks = true
+pool_conveyance = true
+inlet_deltas = true
+structural_start = true
+compact_files = true
+group_refinement = 4
+detail_refinement = 8
+survey_windows_m = [22850, -25750, 23550, -25050, 23950, -33100, 25450, -31700, 23400, -32800, 24350, -31950]
+
+[island.local]
+facet_flow = 1
