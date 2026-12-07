@@ -1316,6 +1316,13 @@ int main() try {
         CHECK(std::all_of(flat.begin(), flat.end(), [](int level) { return level == 1; }));
         CHECK(inherited[4 * 8 + 4] == 8);
         CHECK(inherited.front() < inherited[4 * 8 + 4]);
+        bed.forming_config.num["watershed.background_detail_refinement"]=2;
+        const auto& site=bed.terrain.cells[bed.terrain.cells.size()/2];
+        bed.forming_config.vec["watershed.focus_detail_windows_m"]={site.x-1.,site.z-1.,site.x+1.,site.z+1.};
+        const auto concentrated=island::watershed_detail_levels(bed.terrain,unchanged,bed,9,9,8);
+        const int source_quad=site.source_cell;
+        CHECK(concentrated[(source_quad/9)*8+source_quad%9]==8);
+        CHECK(std::count(concentrated.begin(),concentrated.end(),uint8_t(8))==1);
     }
     {
         island::Group g;g.H=1;g.W=4;g.res_km=.01;g.year_s=336*86400;

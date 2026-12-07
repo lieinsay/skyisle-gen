@@ -125,6 +125,13 @@ std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::
     }
     const bool surveyed=config.has_list("watershed.survey_windows_m");
     const bool regional=surveyed && config.get("watershed.direct_formation",0)>=2;
+    const double background_request=config.get("watershed.background_detail_refinement",refinement);
+    if((config.has("watershed.background_detail_refinement") || config.has_list("watershed.focus_detail_windows_m")) &&
+            (!(background_request>=early.refinement && background_request<=refinement) ||
+            std::floor(background_request)!=background_request ||
+            (int(background_request)&(int(background_request)-1))))
+        throw std::invalid_argument("watershed detail: invalid background subdivision");
+    const int background=int(background_request);
     std::vector<uint8_t> channels;
     if (regional) channels=pilot_valley_stations(mesh,config);
     for (const auto& face : mesh.triangles) {
@@ -135,8 +142,30 @@ std::vector<uint8_t> watershed_detail_levels(const LocalMesh& early, const std::
             if ((regional ? channels[node]!=0 : annual[node]>=minimum_runoff) || final_pools[node] || early_pools[node] ||
                     (surveyed && !outside && std::fabs(registered_rock[node])>relief_tolerance)) {
                 const int base=int(std::lround(std::sqrt(subdivisions[cell])));
-                levels[cell] = uint8_t(outside ? std::min({refinement,2*base,4}) : refinement);
+                levels[cell] = uint8_t(outside ? std::min({background,2*base,4}) : background);
                 break;
+            }
+        }
+    }
+    if(config.has_list("watershed.focus_detail_windows_m")) {
+        const auto& windows=config.list("watershed.focus_detail_windows_m");
+        if(windows.empty() || windows.size()%4)throw std::invalid_argument("watershed detail: incomplete local survey rectangle");
+        for(size_t i=0;i<windows.size();i+=4)
+            if(!(windows[i]<windows[i+2] && windows[i+1]<windows[i+3]) ||
+                    !std::isfinite(windows[i]+windows[i+1]+windows[i+2]+windows[i+3]))
+                throw std::invalid_argument("watershed detail: invalid local survey rectangle");
+        std::vector<double> x(count),z(count);
+        for(const auto& cell:mesh.cells) {
+            const size_t quad=index(cell.source_cell);
+            x[quad]+=cell.x;z[quad]+=cell.z;
+        }
+        const double half=.5*mesh.source_res;
+        for(size_t k=0;k<count;++k)if(subdivisions[k]) {
+            const double cx=x[k]/subdivisions[k],cz=z[k]/subdivisions[k];
+            for(size_t i=0;i<windows.size();i+=4) {
+                if(cx+half>windows[i] && cx-half<windows[i+2] && cz+half>windows[i+1] && cz-half<windows[i+3]){
+                    levels[k]=uint8_t(refinement);break;
+                }
             }
         }
     }

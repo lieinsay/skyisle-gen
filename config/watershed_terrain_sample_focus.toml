@@ -1,0 +1,20 @@
+# 6068 的独立候选沿用 v6 的调查、岩层及雨雪，只改变相通淹水区的成形期输水输沙分配。
+[island.watershed]
+direct_formation = 2
+direct_creep = true
+shore_weathering = true
+recharge_weathering = true
+inherit_growth_bed = true
+river_banks = true
+lake_banks = true
+pool_conveyance = true
+structural_start = true
+compact_files = true
+group_refinement = 4
+detail_refinement = 32
+background_detail_refinement = 16
+focus_detail_windows_m = [37750,-20800,38350,-20350]
+survey_windows_m = [22850, -25750, 23550, -25050, 23950, -33100, 25450, -31700, 23400, -32800, 24350, -31950, 37750, -20800, 38350, -20350]
+
+[island.local]
+facet_flow = 1
