@@ -6,6 +6,7 @@
 #include "submerged_bedload.hpp"
 #include "submerged_deposition.hpp"
 #include "inlet_delta.hpp"
+#include "reach_base_history.hpp"
 #include "shore_recharge.hpp"
 
 #include <algorithm>
@@ -154,36 +155,48 @@ void transport_river_load(LocalMesh& m,const Config& c,const Material& p,double 
     const auto route=local_facet_routes(m,ground);
     LocalBankSurvey banks(m);
     auto water=local_route_passages(m,route,lith,ground,c,p.runoff,&banks);
+    const bool moving_base=c.get("watershed.moving_base_incision",0)!=0;
     // n=1 stream power on a stable reach: finite relief decays exponentially
     // towards the receiving bed. Solve downstream first. An exposed contact
     // spends only its own rock stock and its share of the formative interval.
     for (int k:route.order) {
         auto& v=m.nodes[k];
         if (v.boundary || route.receiver[k]<0 || water.area_power[k]<=0 || route.filled[k]-ground[k]>tolerance) continue;
-        double base=0;
+        double base=0.,old_base=0.;
         route.receivers(k,[&](int j,double weight){
-            base+=weight*(route.filled[j]-initial[j]>tolerance?route.filled[j]:ground[j]);
+            const bool pond=route.filled[j]-initial[j]>tolerance;
+            base+=weight*(pond?route.filled[j]:ground[j]);
+            if(moving_base)old_base+=weight*(pond?route.filled[j]:initial[j]);
         });
         double drop=ground[k]-base;
         if (!(drop>0)) continue;
         const double power=water.area_power[k]/route.length[k];
         const double loose_rate=p.loose_k*power/p.solid;
         double remaining=years;
+        const double base_speed=moving_base?std::max(0.,old_base-base)/years:0.;
+        auto demand_for=[&](double rate) {
+            return moving_base?moving_base_cut(drop-base_speed*remaining,base_speed,rate,remaining):
+                               drop*(-std::expm1(-rate*remaining));
+        };
+        auto contact_time=[&](double rate,double take) {
+            return moving_base?moving_contact_time(drop-base_speed*remaining,base_speed,rate,take,remaining):
+                               -std::log1p(-take/drop)/rate;
+        };
         if (v.soil>0) {
             // For exposed loose grains the stream power acts on the available
             // stock. Once exhausted it cannot be counted again as rock supply.
-            const double demand=drop*(-std::expm1(-loose_rate*years));
+            const double demand=demand_for(loose_rate);
             const double take=std::min(v.soil,demand);
             ledger.remove_alluvium(k,take,p.solid*v.area);
             v.soil-=take; source[k]+=take*v.area*p.solid;
-            remaining=take<demand?std::max(0.,years+std::log1p(-take/drop)/loose_rate):0.;
+            remaining=take<demand?std::max(0.,remaining-contact_time(loose_rate,take)):0.;
             drop-=take;
         }
         while (remaining>0 && drop>0 && v.rock>v.floor) {
             const auto layer=exposed(v,m.strat);
             const double rate=p.k[layer.lith]*power;
             if (!(rate>0) || (layer.lith==LI_LIME && lith[k]!=LI_LIME)) break;
-            const double demand=drop*(-std::expm1(-rate*remaining));
+            const double demand=demand_for(rate);
             const double take=std::min(demand,v.rock-layer.bottom);
             if (!(take>0)) break;
             v.rock=take<demand?layer.bottom:v.rock-take;
@@ -191,7 +204,7 @@ void transport_river_load(LocalMesh& m,const Config& c,const Material& p,double 
             ledger.fluvial+=eroded; ledger.fines_out+=eroded*p.fines[layer.lith];
             source[k]+=eroded*(1.-p.fines[layer.lith]);
             if (take>=demand) break;
-            remaining+=std::log1p(-take/drop)/rate; drop-=take;
+            remaining=std::max(0.,remaining-contact_time(rate,take)); drop-=take;
         }
         ground[k]=v.rock+v.soil;
     }

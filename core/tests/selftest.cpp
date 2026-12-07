@@ -35,6 +35,7 @@
 #include "../src/island/territory_capacity.hpp"
 #include "../src/island/submerged_deposition.hpp"
 #include "../src/island/inlet_delta.hpp"
+#include "../src/island/reach_base_history.hpp"
 #include "../src/island/shore_recharge.hpp"
 #include "../src/island/bed_channel_routes.hpp"
 
@@ -1459,6 +1460,21 @@ int main() try {
         place_inlet_deltas(m,wet,level,bed,{4.75,0,0,0,4.75,0,0,0,0},1.,delta);
         CHECK(std::abs(std::accumulate(delta.begin(),delta.end(),0.)-9.5)<1e-8);
         CHECK(std::abs(delta[0]-delta[4])<1e-8 && delta[0]==2. && delta[4]==2.);
+    }
+    {
+        using namespace island;
+        // A uniformly retreating planar river lowers equally at any spacing.
+        for(double dx:{6.25,12.5,25.}){
+            const double celerity=1.,slope=.04,speed=slope*celerity,rate=celerity/dx;
+            const double d=moving_base_cut(dx*slope,speed,rate,100.);
+            CHECK(std::abs(d-4.)<1e-12);
+            const double first=moving_base_cut(dx*slope,speed,rate,37.);
+            CHECK(std::abs(first+moving_base_cut(dx*slope+37*speed-first,speed,rate,63.)-d)<1e-12);
+            CHECK(std::abs(moving_contact_time(dx*slope,speed,rate,first,100.)-37.)<1e-10);
+        }
+        CHECK(moving_base_cut(-1.,.01,1.,50.)==0.);
+        CHECK(std::abs(moving_base_cut(-1.,.01,1.,150.)-moving_base_cut(0.,.01,1.,50.))<1e-12);
+        CHECK(std::abs(moving_base_cut(2.,0.,.002,50.)+2.*std::expm1(-.1))<1e-14);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);
