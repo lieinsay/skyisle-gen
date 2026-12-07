@@ -330,8 +330,8 @@ void transport_river_load(LocalMesh& m,const Config& c,const Material& p,double 
     ledger.max_forming_water_error_m3yr=std::max(ledger.max_forming_water_error_m3yr,water.max_budget_difference_m3yr);
 }
 
-void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger,
-                     bool surveyed_exposure=false) {
+void integrate_materials(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger,
+                         bool surveyed_exposure,int river_intervals) {
     const bool creep=c.get("watershed.direct_creep",0)!=0;
     if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
     if (c.get("watershed.shore_weathering",0)!=0 || c.get("watershed.recharge_weathering",0)!=0) {
@@ -350,16 +350,28 @@ void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years
             if(dry>0.)weather_column(m.nodes[k],m.strat,p,years*dry,ledger);
         }
     }
+    // A filled pool may already drain as a channel later in the same
+    // structural epoch. Remeasure the bed and its finite stocks each time.
+    for(int i=0;i<river_intervals;++i)transport_river_load(m,c,p,years/river_intervals,ledger);
+    if(c.get("watershed.lake_banks",0)!=0.)rework_lake_shores(m,c,years,ledger);
+    if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
+    if (c.get("local.loose_repose",0)!=0) local_relax_loose(m,c,ledger);
+}
+
+void integrate_epoch(LocalMesh& m,const Config& c,const Material& p,double years,LocalSolidLedger& ledger,
+                     bool surveyed_exposure=false) {
     const double requested=c.get("watershed.transport_intervals",1.);
     if(!(requested>=1. && requested<=std::numeric_limits<int>::max()) || std::floor(requested)!=requested)
         throw std::invalid_argument("direct terrain: transport intervals must be a positive integer");
     const int intervals=int(requested);
-    // A filled pool may already drain as a channel later in the same
-    // structural epoch. Remeasure the bed and its finite stocks each time.
-    for(int i=0;i<intervals;++i)transport_river_load(m,c,p,years/intervals,ledger);
-    if(c.get("watershed.lake_banks",0)!=0.)rework_lake_shores(m,c,years,ledger);
-    if (creep) transport_hillslope_soil(m,c,years*.5,ledger);
-    if (c.get("local.loose_repose",0)!=0) local_relax_loose(m,c,ledger);
+    if(c.get("watershed.coupled_transport",0)==0.) {
+        integrate_materials(m,c,p,years,ledger,surveyed_exposure,intervals);
+        return;
+    }
+    // Fresh colluvium delivered late in an epoch is available to the next
+    // fluvial interval. Each process receives the original duration once.
+    for(int i=0;i<intervals;++i)
+        integrate_materials(m,c,p,years/intervals,ledger,surveyed_exposure,1);
 }
 }
 

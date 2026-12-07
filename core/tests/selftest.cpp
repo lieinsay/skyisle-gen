@@ -1246,6 +1246,25 @@ int main() try {
                 CHECK(seep>0. || ledger.submerged_lime_recharge_m3==0.);
                 CHECK(std::abs(ledger.submerged_lime_dissolved_m3-ledger.submerged_lime_recharge_m3*.15/2700.)<1e-8);
             }
+            // A coupled interval must spend its geological years only once.
+            // Compare the entire bed to two independent consecutive half periods.
+            auto coupled=early;
+            for(auto& v:coupled.nodes){v.soil=std::max(0.,(v.rock-100.)*.1);v.runoff_mm=1000.;}
+            auto halves=coupled;
+            c.num["watershed.direct_creep"]=1.;
+            c.num["surface.creep_d_m2_yr"]=.0032;c.num["surface.creep_sc"]=1.25;
+            c.num["surface.creep_smax"]=.9;c.num["surface.creep_h_m"]=.5;
+            c.num["watershed.coupled_transport"]=1.;c.num["watershed.transport_intervals"]=2.;
+            const auto combined=island::direct_watershed_bed(coupled,c,{});
+            c.num["surface.window_yr"]=5.;c.num["watershed.transport_intervals"]=1.;
+            const auto first=island::direct_watershed_bed(halves,c,{});
+            const auto last=island::direct_watershed_bed(halves,c,{});
+            CHECK(combined.years==first.years+last.years && combined.creep_solid_transfer_m3>0.);
+            CHECK(std::abs(combined.creep_solid_transfer_m3-first.creep_solid_transfer_m3-last.creep_solid_transfer_m3)<1e-7);
+            for(size_t i=0;i<coupled.nodes.size();++i) {
+                CHECK(std::abs(coupled.nodes[i].rock-halves.nodes[i].rock)<1e-9);
+                CHECK(std::abs(coupled.nodes[i].soil-halves.nodes[i].soil)<1e-9);
+            }
             island::LocalMesh strip;strip.source_res=100.;strip.nodes.resize(3);
             strip.offsets={0,1,3,4};strip.adjacent={1,0,2,1};
             for(int i=0;i<3;++i){auto& v=strip.nodes[i];v.area=1.;v.x=50.*i;v.runoff_mm=1000.;}

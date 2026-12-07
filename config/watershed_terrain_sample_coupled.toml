@@ -1,0 +1,20 @@
+# 两个等长小段内交替送土、河流输移和岸边搬运，岩性、雨雪及构造总历时同对照。
+[island.watershed]
+direct_formation = 2
+direct_creep = true
+shore_weathering = true
+recharge_weathering = true
+inherit_growth_bed = true
+river_banks = true
+lake_banks = true
+pool_conveyance = true
+coupled_transport = true
+transport_intervals = 2
+structural_start = true
+compact_files = true
+group_refinement = 4
+detail_refinement = 16
+survey_windows_m = [22850, -25750, 23550, -25050, 23950, -33100, 25450, -31700, 23400, -32800, 24350, -31950, 37750, -20800, 38350, -20350]
+
+[island.local]
+facet_flow = 1
