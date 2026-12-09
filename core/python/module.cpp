@@ -28,6 +28,7 @@ void bind_town(nb::module_& m);
 void bind_local_watershed(nb::module_& m);
 void bind_terrain_study(nb::module_& m);
 void bind_bank_curve(nb::module_& m);
+void bind_island_body(nb::module_& m);
 
 namespace {
 
@@ -41,6 +42,7 @@ NB_MODULE(_core, m) {
     bind_local_watershed(m);
     bind_terrain_study(m);
     bind_bank_curve(m);
+    bind_island_body(m);
     m.doc() = "skyisle-gen 的 C++ 核心（docs/PLAN-CORE.md）";
     m.def("version", []() { return std::string("p6c-1"); });
 

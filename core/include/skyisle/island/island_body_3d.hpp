@@ -1,0 +1,350 @@
+// 整岛三维连续底子（方案 A，2026-12-09）：
+//   1. 从未刻方格谷的原始构造基底出发，用 C2 双三次 B 样条与非正交构造层理建立连续三维地质体；
+//   2. 按「原始构造地形 → 降雨汇流 → 水流冲淤成槽与泥沙筛洼」的正向因果演化连续河谷、深潭-浅滩与成因湖盆；
+//   3. 同步建立连续潜水面与符合空岛层序的天然三维地下空间（石灰岩溶洞与暗河、断层裂隙矿脉、深部浮石骨架空腔）；
+//   4. 支持空间分块（256 m 块）按需生成顺应河岸/湖岸/硬岩山崖折线的非规则贴线三角网（Constrained Delaunay）与共享顶点连续水位场；
+//   5. 提供紧凑无损归档 ZIB1 编解码，兼顾极小基础包体积与游戏瞬移毫秒级分块求值。
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "skyisle/config.hpp"
+#include "skyisle/island/local_watershed.hpp"
+#include "skyisle/island/strat.hpp"
+#include "skyisle/island/types.hpp"
+
+namespace skyisle::island {
+
+// 三维岛体材料分类（服务地貌成因与后续真三维挖掘力学）
+enum SubsurfaceMat : uint8_t {
+    SUB_AIR = 0,            // 岛体外部或地表以上空气
+    SUB_ALLUVIUM = 1,       // 河湖冲积砂砾/粉砂层（松散无黏聚力，休止角 ~32°，无支护易坍塌）
+    SUB_REGOLITH = 2,       // 风化残积/坡积碎石黏土层（弱黏聚力，休止角 ~27°，大跨度易塌）
+    SUB_TALUS = 3,          // 陡崖坡脚崩积角砾倒石堆（松散块石，休止角 ~36°）
+    SUB_LIMESTONE = 4,      // 硬海相石灰岩层（高抗拉强度 ~8 MPa，可自承洞顶，发育岩溶）
+    SUB_MARL = 5,           // 软泥灰岩隔水互层（抗拉强度 ~2.5 MPa，隔水底板）
+    SUB_GABBRO = 6,         // 坚硬辉长岩基底（抗拉强度 ~16 MPa，陡倾节理成硬棱山崖）
+    SUB_SERPENTINITE = 7,   // 深部变质蛇纹岩（抗拉强度 ~6 MPa）
+    SUB_ORE_VEIN = 8,       // 顺构造断层穿插的热液富集金属矿脉带
+    SUB_PUMICE = 9,         // 空岛底层闭孔浮石核心骨架（轻质多孔，托举岛体）
+    SUB_CAVE_AIR = 10,      // 天然地下空腔（岩溶溶洞大厅 / 断层裂隙腔 / 浮石巨洞）空气部分
+    SUB_CAVE_WATER = 11,    // 地下暗河或饱水溶洞水体
+    SUB_MAT_COUNT = 12
+};
+
+const char* subsurface_mat_name(uint8_t mat);
+
+// 任意三维坐标 (x, y, z) 的地质与挖掘力学点查结果
+struct GeologyPoint3D {
+    uint8_t mat = SUB_AIR;
+    bool inside_island = false;
+    bool saturated = false;       // 是否处于潜水面或暗河水面以下
+    double ground_y = 0.0;        // 该平面位置的地表高程（m）
+    double rock_y = 0.0;          // 基岩顶面高程（m）
+    double water_table_y = 0.0;   // 潜水面高程（m）
+    double bottom_y = 0.0;        // 岛底浮石龙骨外壳高程（m）
+    double pore_head_m = 0.0;     // 地下水压力水头（m，饱水带 > 0）
+    double tensile_mpa = 0.0;     // 岩石抗拉强度（MPa；松散层为 0）
+    double repose_deg = 0.0;      // 松散层天然休止角（度；无支护挖掘坍塌角）
+    int cavity_id = -1;           // 所在天然地下空间编号（不在空腔内为 -1）
+};
+
+// 地表连续场的单点求值结果
+struct ContinuousSurfaceSample {
+    bool land = false;
+    double coast_dist_m = -1000.0;
+    double ground_y = 0.0;
+    double rock_y = 0.0;
+    double soil_m = 0.0;
+    double alluvium_m = 0.0;
+    double talus_m = 0.0;
+    double strat_top_y = 0.0;
+    double skel_top_y = 0.0;
+    double water_table_y = 0.0;
+    double bottom_y = 0.0;
+    double nx = 0.0, ny = 1.0, nz = 0.0;  // 连续曲面解析单位法线
+    double slope_deg = 0.0;
+    uint8_t bedrock_lith = LI_VOID;
+    uint8_t surface_mat = SUB_AIR;
+    uint8_t zone = 0;                     // 0 普通坡地 / 1 河槽 / 2 漫滩 / 3 湖盆 / 4 露岩陡崖 / 5 洞口
+    int reach_id = -1;
+    double reach_s_m = 0.0;
+    double reach_n_m = 0.0;
+    int lake_id = -1;
+};
+
+// 正向水沙冲淤形成的连续河段断面站
+struct RiverStation {
+    double s_m = 0.0;             // 自该段起点的弧长（m）
+    double x = 0.0, z = 0.0;      // 河槽中心线世界坐标（m）
+    double tx = 1.0, tz = 0.0;    // 顺流单位切向量
+    double curvature = 0.0;       // 有符号平面曲率（1/m；左弯正、右弯负）
+    double area_km2 = 0.0;        // 上游汇水面积（km²）
+    double q_mean_m3s = 0.0;      // 年均流量（m³/s）
+    double q_bf_m3s = 0.0;        // 成槽平岸流量（m³/s）
+    double slope = 0.002;         // 均衡河床比降
+    double z_orig = 0.0;          // 冲刷前连续构造地面高程（m）
+    double z_thalweg = 0.0;       // 冲淤平衡最深泓底高程（m）
+    double z_rock_bed = 0.0;      // 河床下伏基岩高程（m）
+    double z_sill = 0.0;          // 下游天然浅滩托水槛高程（m，决定枯水蓄水底界）
+    double w_bf_m = 4.0;          // 平岸河槽顶宽（m）
+    double d_bf_m = 0.6;          // 平岸平均槽深（m）
+    double d_max_m = 0.8;         // 平岸最深处槽深（m；弯道凹岸/硬岩束窄处加深）
+    double w_fp_m = 12.0;         // 河谷冲积漫滩全宽（m）
+    double asymmetry = 0.0;       // 深泓横向偏心率（[-0.55, 0.55]，弯道偏向外侧凹岸）
+    double d50_mm = 20.0;         // 床沙中值粒径（mm）
+    uint8_t lith = LI_LIME;       // 河床/岸脚基岩类别
+    bool hard_left = false;       // 左岸是否切露硬岩陡岸
+    bool hard_right = false;      // 右岸是否切露硬岩陡岸
+};
+
+struct ContinuousReach {
+    int id = 0;
+    int order = 1;                // Strahler 河序
+    bool is_main_stem = false;    // 是否属于本岛主河干流
+    int down_reach = -1;          // 汇入的下游河段（-1 表示直通岛缘、湖盆或落水洞）
+    int down_station = -1;        // 汇入下游河段的断面下标
+    int into_lake = -1;           // 汇入的湖盆编号（-1 为无）
+    int from_lake = -1;           // 若为湖盆溢口出流河段，记录源湖编号
+    int into_cavity = -1;         // 若没入岩溶落水洞，记录地下溶洞编号
+    int from_cavity = -1;         // 若由岩溶大泉补给，记录地下溶洞编号
+    double length_m = 0.0;
+    std::vector<RiverStation> stations;
+};
+
+struct ContinuousLake {
+    int id = 0;
+    double cx = 0.0, cz = 0.0;                    // 盆心世界坐标（m）
+    double west = 0.0, east = 0.0, north = 0.0, south = 0.0;
+    double floor_m = 0.0;                         // 淤积后湖床最低点高程（m）
+    double spill_m = 0.0;                         // 天然鞍部溢口高程（m）
+    double outlet_x = 0.0, outlet_z = 0.0;        // 溢口世界坐标（m）
+    double outlet_width_m = 8.0;                  // 溢口有效宽顶堰宽（m）
+    double direct_area_km2 = 0.0;                 // 直接陆面集水面积（km²）
+    double total_area_km2 = 0.0;                  // 含入湖支流的总集水面积（km²）
+    double mean_inflow_m3s = 0.0;                 // 年均入湖总流量（m³/s）
+    double max_area_m2 = 0.0;                     // 溢口水位下的湖面面积（m²）
+    double max_volume_m3 = 0.0;                   // 溢口水位下的最大蓄水库容（m³）
+    int out_reach = -1;                           // 溢口下游承接河段编号
+    std::array<double, 9> level_curve_m{};        // 分段水位表（floor → spill + 1.5m）
+    std::array<double, 9> area_curve_m2{};        // 对应水面面积
+    std::array<double, 9> vol_curve_m3{};         // 对应库容体积
+    std::vector<std::array<double, 2>> core_pts;  // 盆内深水骨架种子点（支持任意非凸弯曲/分叉湖盆连通水深求交）
+    std::vector<std::array<double, 2>> shoreline; // 主闭合岸线环（供摘要与总览兼容）
+    std::vector<std::vector<std::array<double, 2>>> shore_loops; // 溢口等高线非凸光滑岸线环集合（含湖湾与湖心岛岸线）
+};
+
+// 天然地下三维空间骨架（溶洞/暗河、断层矿脉裂隙、浮石骨架巨洞）
+struct SubsurfaceNode {
+    double x = 0.0, y = 0.0, z = 0.0;  // 腔体中心三维世界坐标（m）
+    double rx_m = 2.0;                 // 水平半宽（m）
+    double ry_m = 2.0;                 // 垂直半高（m）
+    double water_depth_m = 0.0;        // 腔底地下暗河或积水深度（m）
+};
+
+struct SubsurfaceCavity {
+    int id = 0;
+    uint8_t kind = 0;                  // 0 石灰岩溶洞与暗河 / 1 断层裂隙与富矿囊 / 2 浮石骨架巨型空腔
+    bool open_inlet = false;           // 上端是否在地表成落水洞口
+    bool open_outlet = false;          // 下端是否在地表/崖壁成返泉洞口或穿山天窗
+    double flow_mean_m3s = 0.0;        // 地下暗河年均过流量（m³/s）
+    double strike_deg = 0.0;           // 主走向方位角（度）
+    double dip_deg = 70.0;             // 断层/裂隙倾角（度，kind==1 用）
+    std::vector<SubsurfaceNode> nodes;
+};
+
+// 硬岩山崖/岩脊特征折线（供贴线网格对齐与硬边法线断开）
+struct HardBreakline {
+    uint8_t kind = 0;                  // 0 硬岩崖顶线 / 1 硬岩崖脚线 / 2 裸岩尖锐山脊线
+    std::vector<std::array<double, 3>> pts; // (x, y, z)
+};
+
+// 指定历日时刻的全岛水情瞬时解（毫秒级求算）
+struct WaterMomentState {
+    int day = 0;
+    double seconds = 0.0;
+    double runoff_factor = 1.0;        // 当刻快流+融雪+基流综合产流倍率（相对年均）
+    double baseflow_factor = 1.0;      // 当刻慢速地下水/岩溶返泉倍率
+    double total_outflow_m3s = 0.0;    // 全岛地表+泉口总出流（m³/s）
+    double total_surface_water_m3 = 0.0;
+
+    std::vector<double> lake_stage_m;
+    std::vector<double> lake_volume_m3;
+    std::vector<double> lake_area_m2;
+    std::vector<double> lake_outflow_m3s;
+
+    // 与 reaches[r].stations[i] 一一对应
+    std::vector<std::vector<double>> reach_flow_m3s;
+    std::vector<std::vector<double>> reach_stage_m;
+    std::vector<std::vector<double>> reach_max_depth_m;
+    std::vector<std::vector<double>> reach_wet_width_m;
+    std::vector<std::vector<double>> reach_velocity_ms;
+
+    std::vector<double> cavity_flow_m3s;
+};
+
+// 方案 A 非规则贴线三角网（单块 256m×256m 或指定观察窗口输出）
+struct ChunkSurfaceMesh {
+    double west = 0.0, east = 0.0, north = 0.0, south = 0.0;
+    double build_ms = 0.0;             // 本次建网与水位求交实测耗时（毫秒）
+
+    std::vector<double> xyz;           // [N * 3] 顶点 (x, y, z)
+    std::vector<double> rock_y;        // [N] 基岩顶面高程
+    std::vector<double> soil_m;        // [N] 松散覆土/冲积层总厚
+    std::vector<double> water_stage_m; // [N] 共享顶点连续水位场 η
+    std::vector<double> signed_depth_m;// [N] 带符号水深 d = η - y（跨共边严格连续，零等值线即平滑水边）
+    std::vector<double> water_table_y; // [N] 潜水面高程
+    std::vector<float> normals;        // [N * 3] 连续地形单位法线
+    std::vector<uint8_t> lith;         // [N] 下伏基岩岩性
+    std::vector<uint8_t> mat;          // [N] 表层材料 SubsurfaceMat
+    std::vector<uint8_t> hard_vertex;  // [N] 是否处于硬岩折棱上
+
+    std::vector<int32_t> triangles;    // [M * 3] 顶点下标 (a, b, c)
+    std::vector<float> face_normals;   // [M * 3] 三角面几何法线（硬岩山崖折面直接使用此法线立住真棱角）
+    std::vector<uint8_t> hard_face;    // [M] 1 = 裸露硬岩陡折面（法线不跨棱抹圆），0 = 软土圆顺曲面
+    std::vector<uint8_t> face_zone;    // [M] 地貌分区标签
+    std::vector<std::array<int32_t, 2>> constrained_edges; // 嵌入的河岸/湖岸/山崖特征边
+};
+
+// 全岛千米级高清鸟瞰栅格采样输出（直接评估连续地质场与水网亚像素覆盖，避免大跨度粗三角失真）
+struct OverviewRaster {
+    int width = 0, height = 0;
+    double eval_ms = 0.0;
+    std::vector<uint8_t> land;         // [H * W]
+    std::vector<float> ground_y;       // [H * W]
+    std::vector<float> soil_m;         // [H * W]
+    std::vector<float> normals;        // [H * W * 3]
+    std::vector<uint8_t> hard_mask;    // [H * W]
+    std::vector<float> water_depth;    // [H * W]（干地 <= 0，河道含抗锯齿亚像素水深）
+    std::vector<float> water_cov;      // [H * W] 水体像素覆盖度 [0, 1]
+};
+
+// 地下三维地质剖面仪输出（沿任意线段 (x0,z0) -> (x1,z1) 竖直切开整座岛体）
+struct GeologicalCrossSection {
+    double x0 = 0.0, z0 = 0.0, x1 = 0.0, z1 = 0.0;
+    double length_m = 0.0;
+    double y_min = 0.0, y_max = 0.0;
+    int nx = 0, ny = 0;
+    double eval_ms = 0.0;
+
+    std::vector<double> dist_m;        // [nx] 沿剖面水平距离（m）
+    std::vector<double> ground_y;      // [nx] 地表高程
+    std::vector<double> rock_y;        // [nx] 基岩顶面（以上为易坍塌松土/砂砾层）
+    std::vector<double> sed_base_y;    // [nx] 海相沉积盖层底面（石灰岩/泥灰岩 → 辉长岩界）
+    std::vector<double> gabbro_base_y; // [nx] 辉长岩底面（辉长岩 → 蛇纹岩界）
+    std::vector<double> skel_top_y;    // [nx] 浮石核心骨架顶面
+    std::vector<double> bottom_y;      // [nx] 岛底倒锥外壳高程
+    std::vector<double> water_table_y; // [nx] 连续潜水面高程
+    std::vector<double> surface_water_y;// [nx] 当刻地表河湖水面高程（干地为 NaN）
+
+    std::vector<uint8_t> mat_grid;     // [ny * nx] 从 y_min 到 y_max 的二维剖面材料矩阵（含切穿的溶洞/暗河/矿脉）
+    std::vector<uint8_t> sat_grid;     // [ny * nx] 地下水饱水状态矩阵
+};
+
+// 主河深水段定量核验摘要
+struct DeepReachMetric {
+    int reach_id = -1;
+    double threshold_m = 3.0;          // 深水门槛（如 3.0 m）
+    double max_continuous_len_m = 0.0; // 最长一段连续水深 >= threshold_m 的河道弧长（m）
+    double mid_wet_width_m = 0.0;      // 该深水段中点的水面宽度（m）
+    double peak_depth_m = 0.0;         // 该深水段最大水深（m）
+    double inflow_m3s = 0.0;           // 深水段上端实测流量（m³/s）
+    double outflow_m3s = 0.0;          // 深水段下端实测流量（m³/s）
+    double center_x = 0.0, center_z = 0.0;
+};
+
+class IslandBody3D {
+public:
+    static constexpr double CHUNK_SIZE_M = 256.0;
+
+    uint64_t seed = 42;
+    int64_t node_id = 6068;
+    int island_id = 1;
+
+    // 100 m 母控制网参数（仅覆盖本岛有效包围盒，用于 C2 三次 B 样条快速求值）
+    int rows = 0, cols = 0;
+    double x0_m = 0.0, z0_m = 0.0, spacing_m = 100.0;
+    double rim_m = 0.0, cliff_m = 60.0, max_shore_m = 10000.0, peak_m = 0.0;
+    double plate_axis_rad = 0.0, island_age = 0.35;
+    StratRec strat;
+
+    // C2 样条控制场（尺寸均为 rows * cols）
+    std::vector<float> ctrl_coast_m;      // 连续亚格岸距控制值
+    std::vector<float> ctrl_rock_m;       // 宏观演化后基岩面控制值（未叠局部河槽细部）
+    std::vector<float> ctrl_soil_m;       // 宏观风化残积/坡积/淤平冲积松土厚控制值
+    std::vector<float> ctrl_alluvium_m;   // 其中冲积砂砾份额厚度
+    std::vector<float> ctrl_strat_top_m;  // 三维褶皱构造地层顶面控制值
+    std::vector<float> ctrl_skel_top_m;   // 浮石核心骨架顶面控制值
+    std::vector<float> ctrl_wt_m;         // 稳态潜水面控制值
+    std::vector<float> ctrl_runoff_mm;    // 局地年径流深（mm/yr）
+
+    // 成因水系、地下空间与硬岩折线骨架
+    std::vector<ContinuousReach> reaches;
+    std::vector<ContinuousLake> lakes;
+    std::vector<SubsurfaceCavity> cavities;
+    std::vector<HardBreakline> breaklines;
+
+    // 气候与产流记忆基线（供任意历日毫秒级求算水情）
+    double mean_rain_mm = 1200.0;
+    double mean_runoff_mm = 500.0;
+    double ref_height_m = 1500.0;
+    double lapse_c_km = 6.0;
+    double build_seconds = 0.0;
+
+    // 256m 空间分块快速索引（瞬移落点只查命中的块，不扫全岛）
+    struct SpatialBucket {
+        std::vector<int32_t> reach_segs;  // (reach_id << 16) | station_idx
+        std::vector<int32_t> lake_ids;
+        std::vector<int32_t> cavity_ids;
+        std::vector<int32_t> break_segs;  // (breakline_id << 16) | pt_idx
+    };
+    int bucket_cols = 0, bucket_rows = 0;
+    std::vector<SpatialBucket> buckets;
+
+    IslandBody3D() = default;
+
+    // 从行星与岛群输入正向构建整座三维岛体
+    static IslandBody3D build_from_planet(const NodeInputs& inp, const PlanetView& pv, const Config& cfg,
+                                          int target_island = 1, int threads = 4);
+
+    // 从已有未刻谷原始构造栅格构建（便于单测与快速迭代）
+    static IslandBody3D build_from_structural_group(const Group& structural_group, const Group& hydro_survey,
+                                                    const Config& cfg, int target_island = 1);
+
+    void rebuild_spatial_index();
+
+    // 紧凑无损二进制包 ZIB1 序列化与反序列化（边界解析校验魔数、版本、尺寸与 CRC32）
+    std::vector<uint8_t> serialize_zib1() const;
+    static IslandBody3D deserialize_zib1(const uint8_t* data, size_t size);
+
+    // 任意平面/三维坐标微秒级连续采样
+    ContinuousSurfaceSample sample_surface(double x, double z) const;
+    GeologyPoint3D sample_geology_3d(double x, double y, double z) const;
+
+    // 毫秒级多历日水情求解与主河深水段统计
+    WaterMomentState solve_water_moment(const LocalWaterForcing& weather, int day, double seconds = 27000.0) const;
+    std::vector<DeepReachMetric> measure_deep_reaches(const WaterMomentState& water, double depth_threshold_m = 3.0) const;
+
+    // 共享顶点连续水位求值（含横断面分水干脊阻隔校验，返回 {stage_m, signed_depth_m}）
+    std::pair<double, double> evaluate_continuous_water(double x, double z, const ContinuousSurfaceSample& surf,
+                                                        const WaterMomentState& water) const;
+
+    // 方案 A 非规则贴线三角网生成（支持 256m×256m 瞬移单块或任意观察窗口）
+    ChunkSurfaceMesh build_chunk_mesh(int chunk_x, int chunk_z, const WaterMomentState* water = nullptr,
+                                      double detail_scale = 1.0) const;
+    ChunkSurfaceMesh build_window_mesh(double west, double north, double east, double south,
+                                       const WaterMomentState* water = nullptr, double detail_scale = 1.0) const;
+
+    // 交互式三维地质剖面仪采样与全岛高清鸟瞰采样
+    GeologicalCrossSection sample_cross_section(double x0, double z0, double x1, double z1,
+                                                int nx = 320, int ny = 180,
+                                                const WaterMomentState* water = nullptr) const;
+    OverviewRaster sample_overview_raster(double west, double north, double east, double south,
+                                          int width, int height,
+                                          const WaterMomentState* water = nullptr) const;
+};
+
+}  // namespace skyisle::island

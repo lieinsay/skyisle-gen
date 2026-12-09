@@ -16,6 +16,7 @@
 #include "skyisle/island/structural_basins.hpp"
 #include "skyisle/island/watershed_season.hpp"
 #include "skyisle/island/watershed_formation.hpp"
+#include "skyisle/island/island_body_3d.hpp"
 #include "skyisle/island/channel_shape.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
@@ -1501,6 +1502,91 @@ int main() try {
         CHECK(moving_base_cut(-1.,.01,1.,50.)==0.);
         CHECK(std::abs(moving_base_cut(-1.,.01,1.,150.)-moving_base_cut(0.,.01,1.,50.))<1e-12);
         CHECK(std::abs(moving_base_cut(2.,0.,.002,50.)+2.*std::expm1(-.1))<1e-14);
+    }
+    {
+        using namespace island;
+        // 整岛三维连续底子（方案 A）核心自检：正向河谷/三维分层/ZIB1 归档与分块共边连续性
+        Group g;
+        g.H = 36; g.W = 36; g.res_km = 0.1; g.x0 = 10.0; g.y0 = -20.0; g.axis = 0.35;
+        g.inp.seed = 42; g.inp.node = 6068; g.inp.height_m = 1350.0; g.inp.lapse_c_per_km = 6.0;
+        g.height = GridD(g.H, g.W, 0.0);
+        g.island_id = Grid<int16_t>(g.H, g.W, -1);
+        g.coast_dist = GridD(g.H, g.W, -150.0);
+        g.strat_top = GridD(g.H, g.W, 1580.0);
+        g.skel_top = GridD(g.H, g.W, 1120.0);
+        g.loose0 = GridD(g.H, g.W, 0.45);
+        IslandRec irec;
+        irec.id = 0; irec.rim = 1200.0; irec.peak = 1620.0; irec.keel = 1130.0; irec.age = 0.36;
+        irec.strat = {true, 0.0, 260.0, 600.0, 95.0, 65.0, 12.0, 120.0, 1.0};
+        g.islands.push_back(irec);
+        for (int r = 0; r < g.H; ++r) {
+            for (int c = 0; c < g.W; ++c) {
+                const double dx = (c - 17.5) * 100.0, dz = (r - 17.5) * 100.0;
+                const double rad = std::hypot(dx, dz);
+                const double cd = 1450.0 - rad;
+                g.coast_dist(r, c) = cd;
+                if (cd > 0.0) {
+                    g.island_id(r, c) = 0;
+                    const double valley = 45.0 * std::abs(dz) / 1450.0;
+                    g.height(r, c) = 1210.0 + 280.0 * std::max(0.0, 1.0 - dx / 1500.0) * (cd / 1450.0) + valley;
+                    g.strat_top(r, c) = g.height(r, c) + 90.0;
+                }
+            }
+        }
+        Group survey = g;
+        survey.runoff = GridD(g.H, g.W, 680.0);
+        survey.rain = GridD(g.H, g.W, 1450.0);
+        Config cfg;
+        const auto body = IslandBody3D::build_from_structural_group(g, survey, cfg, 0);
+        CHECK(body.rows > 10 && body.cols > 10 && !body.reaches.empty());
+
+        // 验证 ZIB1 无损压缩序列化、边界校验与恢复精度
+        const auto zib = body.serialize_zib1();
+        CHECK(zib.size() > 32 && zib.size() < 40000);
+        auto bad_zib = zib;
+        bad_zib.back() ^= 0x5Au;
+        bool rejected = false;
+        try { (void)IslandBody3D::deserialize_zib1(bad_zib.data(), bad_zib.size()); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected);
+        const auto restored = IslandBody3D::deserialize_zib1(zib.data(), zib.size());
+        const double cx = body.x0_m + 0.5 * body.cols * body.spacing_m;
+        const double cz = body.z0_m + 0.5 * body.rows * body.spacing_m;
+        const auto s0 = body.sample_surface(cx, cz);
+        const auto s1 = restored.sample_surface(cx, cz);
+        CHECK(s0.land && s1.land && std::abs(s0.ground_y - s1.ground_y) < 0.02);
+
+        // 验证三维地下层序（表层松土 → 沉积岩 → 基底岩 → 浮石骨架 → 岛底之外为空气）
+        const auto gp_soil = restored.sample_geology_3d(cx, s1.ground_y - 0.02, cz);
+        const auto gp_pumice = restored.sample_geology_3d(cx, s1.skel_top_y - 25.0, cz);
+        const auto gp_out = restored.sample_geology_3d(cx, s1.bottom_y - 20.0, cz);
+        CHECK(gp_soil.inside_island && (gp_soil.mat == SUB_REGOLITH || gp_soil.mat == SUB_ALLUVIUM || gp_soil.mat == SUB_LIMESTONE));
+        CHECK(gp_pumice.inside_island && gp_pumice.mat == SUB_PUMICE);
+        CHECK(!gp_out.inside_island && gp_out.mat == SUB_AIR);
+
+        // 验证多日水情、256m 分块贴线三角网与相邻块边界一致性
+        LocalWaterForcing wf;
+        wf.rain_mm = {0.0, 12.0, 55.0, 0.0};
+        wf.temp_c = {9.0, 10.0, 8.5, 11.0};
+        wf.reference_temp_c = wf.temp_c;
+        const auto wm = restored.solve_water_moment(wf, 2, 27000.0);
+        const auto chunk_a = restored.build_chunk_mesh(6, 6, &wm);
+        const auto chunk_b = restored.build_chunk_mesh(7, 6, &wm);
+        CHECK(!chunk_a.triangles.empty() && !chunk_b.triangles.empty());
+        const double seam_x = restored.x0_m + 7.0 * IslandBody3D::CHUNK_SIZE_M;
+        int matched_seam_pts = 0;
+        for (size_t i = 0; i < chunk_a.rock_y.size(); ++i) {
+            if (std::abs(chunk_a.xyz[i * 3] - seam_x) > 1e-6) continue;
+            for (size_t j = 0; j < chunk_b.rock_y.size(); ++j) {
+                if (std::abs(chunk_b.xyz[j * 3] - seam_x) < 1e-6 &&
+                    std::abs(chunk_a.xyz[i * 3 + 2] - chunk_b.xyz[j * 3 + 2]) < 1e-6) {
+                    CHECK(std::abs(chunk_a.xyz[i * 3 + 1] - chunk_b.xyz[j * 3 + 1]) < 1e-9);
+                    CHECK(std::abs(chunk_a.signed_depth_m[i] - chunk_b.signed_depth_m[j]) < 1e-9);
+                    ++matched_seam_pts;
+                }
+            }
+        }
+        CHECK(matched_seam_pts >= 4);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);
