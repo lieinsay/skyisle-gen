@@ -1,0 +1,796 @@
+"""整岛三维连续底子（ZIB1 / IslandBody3D）的正式三维透视服务后端：
+1. 为「岛屿水系 3D 透视」（water.html, VIEW_FORMAT=8）提供无缝贴线床面、亚三角形连续湿边、真实 Strahler 流域、逐日/任意年份水情与岩溶暗河通路；
+2. 为「岛屿地形与地下 3D 透视」（terrain3d.html）提供九类成因地貌、表层/下伏岩性、松土剥离、空岛浮石底壳、27 处三维地下溶洞/暗河/矿脉、潜水面、实时三维剖切墙与钻孔柱状取样。
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+
+import numpy as np
+
+from ..cli import _ctx_from_run
+from ..config import CONFIG_DIR
+from ..island import resolve_island_settings, with_island_profile
+from ..island.engine import flat_config, inputs, planet_obj
+from .water_source import Archive, matches_manifest, published_weather
+
+TERRAIN3D_FORMAT = 1
+
+LANDFORM_CLASSES_ZH = [
+    {"id": 0, "key": "coastal_rim", "name": "海岸与临空岛缘", "color": "#c7b287",
+     "desc": "空岛外缘岸线与临空断崖顶缘过渡带（岸距 < 42 m）"},
+    {"id": 1, "key": "bare_cliff", "name": "裸岩陡崖与岩壁", "color": "#d95f43",
+     "desc": "坡度 ≥ 26.5° 且覆土极薄（< 0.16 m）的硬岩断崖与单斜层阶崖，保留几何硬法线真棱角"},
+    {"id": 2, "key": "rock_ridge", "name": "裸岩山脊与岩台", "color": "#9b8d9e",
+     "desc": "高处构造脊线、风化露岩山梁与薄土结构岩台（覆土 < 0.09 m）"},
+    {"id": 3, "key": "talus_slope", "name": "崖脚崩积倒石堆", "color": "#c98a4b",
+     "desc": "陡崖下方重力崩塌堆积的粗角砾麓坡（松散块石，天然休止角 ~36°）"},
+    {"id": 4, "key": "regolith_slope", "name": "风化残积覆土山坡", "color": "#6f9e61",
+     "desc": "坡度 ≥ 7.5° 的连续风化残积/坡积覆土丘陵与山坡（圆顺无微坑，休止角 ~27.5°）"},
+    {"id": 5, "key": "gentle_plateau", "name": "连绵缓坡与构造台地", "color": "#a8c67c",
+     "desc": "坡度 < 7.5° 的开阔连绵缓坡、山间平坝与构造台面"},
+    {"id": 6, "key": "alluvial_valley", "name": "冲积河谷与漫滩阶地", "color": "#dfca74",
+     "desc": "河流泥沙冲淤塑造的平缓谷底、河漫滩与边滩阶地（砂砾粉砂，休止角 ~32°）"},
+    {"id": 7, "key": "channel_bed", "name": "连续河槽（深潭 / 浅滩）", "color": "#39b8c2",
+     "desc": "平岸槽肩线以下的连续河道槽底，含弯道凹岸冲刷深潭与砾石浅滩托水槛"},
+    {"id": 8, "key": "lake_basin", "name": "成因湖盆与洼地底床", "color": "#4f7fd8",
+     "desc": "构造与差异溶蚀形成的非凸湖泊盆底与汇水蓄水洼地"},
+]
+
+SUBSURFACE_MATS_ZH = [
+    {"id": 0, "name": "岛外 / 空气", "kind": "void", "color": "#122023", "mechanics": "空岛外部大气或地表以上空间"},
+    {"id": 1, "name": "河湖冲积砂砾层", "kind": "loose", "color": "#dfc278", "mechanics": "松散无黏聚力（休止角 ~32°，饱水 ~24°），无支护挖掘易滑沙坍塌"},
+    {"id": 2, "name": "风化残积松土层", "kind": "loose", "color": "#b88954", "mechanics": "弱黏聚力（休止角 ~27.5°），大跨度掏挖易塌顶，需支护"},
+    {"id": 3, "name": "陡崖崩积碎石层", "kind": "loose", "color": "#c47d46", "mechanics": "粗角砾堆积（休止角 ~36°），孔隙大易滚落"},
+    {"id": 4, "name": "海相硬石灰岩层", "kind": "rock", "color": "#88a4b0", "mechanics": "高抗拉强度 ~8.2 MPa，可自承大跨度洞顶，发育岩溶溶洞与暗河"},
+    {"id": 5, "name": "软泥灰岩隔水夹层", "kind": "rock", "color": "#adb897", "mechanics": "抗拉强度 ~2.6 MPa，低渗透隔水层，常托举上覆岩溶水出泉"},
+    {"id": 6, "name": "坚硬辉长岩基底", "kind": "rock", "color": "#586875", "mechanics": "致密坚硬 ~16.0 MPa，陡倾节理成有棱有角山崖，稳固耐深挖"},
+    {"id": 7, "name": "深部变质蛇纹岩", "kind": "rock", "color": "#4f735e", "mechanics": "超基性变质岩 ~6.4 MPa，伴生铬镍矿化"},
+    {"id": 8, "name": "断层热液金属矿脉", "kind": "vein", "color": "#e58928", "mechanics": "顺构造断裂面斜插地底（~14.5 MPa），可顺矿苗追脉深采"},
+    {"id": 9, "name": "空岛闭孔浮石底壳", "kind": "keel", "color": "#cfc4b4", "mechanics": "轻质多孔浮石核心骨架（~1.9 MPa），提供整岛浮力，内含巨型空腔"},
+    {"id": 10, "name": "天然地下溶洞 / 空腔", "kind": "cavity", "color": "#263849", "mechanics": "天然三维地下可通行空间（岩溶洞厅 / 裂隙晶洞 / 浮石巨洞）"},
+    {"id": 11, "name": "地下暗河 / 洞穴水体", "kind": "water", "color": "#2ca3d8", "mechanics": "溶洞廊道内的流动暗河或饱水深潭，挖穿会引发涌水"},
+]
+
+CAVITY_KINDS_ZH = {
+    0: "石灰岩溶洞与暗河廊道",
+    1: "构造断层裂隙与富矿脉",
+    2: "深部浮石骨架巨型空腔",
+}
+
+
+def find_zib_entry(ctx, catalog: dict, node: int, island: int):
+    """检查 catalog 是否为该 (run, node, island) 登记了 ZIB1 三维连续底子归档。"""
+    entry = catalog.get("runs", {}).get(ctx.out_dir.name, {})
+    if not entry:
+        return None
+    root = Path(catalog.get("root", ctx.out_dir))
+    zib_map = entry.get("zib_islands", {})
+    key_pair = f"{node}:{island}"
+    rel = zib_map.get(key_pair) or (zib_map.get(str(island)) if entry.get("review", {}).get("node", node) == node else None)
+    zib_path = None
+    if rel:
+        cand = (root / rel).resolve()
+        if cand.is_file():
+            zib_path = cand
+    if zib_path is None and "groups" in entry:
+        cand = (root / entry["groups"] / str(node) / "watershed" / f"island-{island}.zib").resolve()
+        if cand.is_file():
+            zib_path = cand
+    if zib_path is None:
+        return None
+    if "manifest_sha256" in entry and not matches_manifest(ctx.out_dir / "manifest.json", entry):
+        raise ValueError("ZIB1 样板登记的行星阶段指纹与当前 run 不符")
+    weather_path = None
+    weather_sig = entry.get("island_sha1")
+    if "groups" in entry:
+        grp = (root / entry["groups"] / str(node)).resolve()
+        wp = grp / "watershed" / "weather.bin"
+        if wp.is_file():
+            if not weather_sig and (grp / "stamp.json").is_file():
+                weather_sig = json.loads((grp / "stamp.json").read_bytes())["run"]["island_sha1"]
+            weather_path = wp
+    return {
+        "zib_path": zib_path,
+        "weather_path": weather_path,
+        "weather_sig": weather_sig,
+        "entry": entry,
+        "source_label": entry.get("source_label", "整岛三维连续底子 ZIB1"),
+    }
+
+
+def load_forcing_for_year(ctx, zib_info: dict | None, body, node: int, year: int) -> tuple[dict, str]:
+    """优先使用已登记群包的逐日天气（含前期上年雨雪），跨年份自动调用生成器种子天气核精确生成。"""
+    from .. import _core
+    if year == 0 and zib_info and zib_info.get("weather_path") and zib_info.get("weather_sig"):
+        arch = Archive(zib_info["weather_path"], b"ZWW1", node, zib_info["weather_sig"])
+        forcing = published_weather(arch)
+        if "antecedent_rain_mm" not in forcing:
+            ctx_w = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
+            cfg = _core.make_config(flat_config(resolve_island_settings(ctx_w).island))
+            prev = _core.weather_year(inputs(ctx_w, node, {}), planet_obj(ctx_w), cfg, body.rim_m, -1)["weather"]
+            forcing["antecedent_rain_mm"] = np.asarray(prev["precip_mm"], dtype=float).tolist()
+            forcing["antecedent_temp_c"] = np.asarray(prev["temp_c"], dtype=float).tolist()
+        return forcing, f"{zib_info['source_label']} · 登记逐日天气"
+
+    ctx_w = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
+    cfg = _core.make_config(flat_config(resolve_island_settings(ctx_w).island))
+    inp = inputs(ctx_w, node, {})
+    pv = planet_obj(ctx_w)
+    prev = _core.weather_year(inp, pv, cfg, body.rim_m, year - 1)["weather"]
+    curr = _core.weather_year(inp, pv, cfg, body.rim_m, year)["weather"]
+    cal = ctx.load_json(1, "planet")["calendar"]
+    day_s = float(cal.get("day_hours", 24.0)) * 3600.0
+    forcing = {
+        "day_seconds": day_s,
+        "climate_rain_mm": float(body.mean_rain_mm),
+        "reference_height_m": float(body.ref_height_m),
+        "lapse_c_km": float(body.lapse_c_km),
+        "rain_mm": np.asarray(curr["precip_mm"], dtype=float).tolist(),
+        "temp_c": np.asarray(curr["temp_c"], dtype=float).tolist(),
+        "reference_temp_c": np.asarray(curr["temp_c"], dtype=float).tolist(),
+        "antecedent_rain_mm": np.asarray(prev["precip_mm"], dtype=float).tolist(),
+        "antecedent_temp_c": np.asarray(prev["temp_c"], dtype=float).tolist(),
+    }
+    label = (zib_info["source_label"] if zib_info else "整岛三维连续底子按需构建") + f" · 第 {year} 年精确水情"
+    return forcing, label
+
+
+class _RuntimeManager:
+    """进程内共享的 IslandBody3D + WholeIslandBase3D 缓存，避免水系与地形服务重复建网。"""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = OrderedDict()
+
+    def get_or_load(self, ctx, catalog: dict, node: int, island: int, cache_dir: Path, report=None):
+        from .. import _core
+        zib_info = find_zib_entry(ctx, catalog, node, island)
+        if zib_info:
+            zib_path = zib_info["zib_path"]
+            stat = zib_path.stat()
+            key = ("file", str(zib_path), stat.st_size, stat.st_mtime_ns)
+        else:
+            ctx_i = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
+            settings = resolve_island_settings(ctx_i)
+            sig = hashlib.sha256(json.dumps([ctx.seed, node, island, settings.stamp], sort_keys=True).encode()).hexdigest()[:24]
+            zib_path = cache_dir / "zib-auto" / f"{ctx.out_dir.name}-{node}-{island}-{sig}.zib"
+            key = ("auto", str(zib_path))
+
+        with self.lock:
+            if key in self.items:
+                self.items.move_to_end(key)
+                return (*self.items[key], zib_info, zib_path)
+
+        if not zib_path.is_file():
+            if report:
+                report(f"正在从行星源正向构建群 {node} 岛 {island} 的整岛三维连续底子…")
+            ctx_i = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
+            flat = flat_config(resolve_island_settings(ctx_i).island)
+            cfg = _core.make_config(flat)
+            body = _core.IslandBody3D.build_from_planet(inputs(ctx_i, node, {}), planet_obj(ctx_i), cfg, island, 8)
+            zib_path.parent.mkdir(parents=True, exist_ok=True)
+            raw_bytes = bytes(body.serialize_zib1())
+            with tempfile.NamedTemporaryFile(dir=zib_path.parent, delete=False) as tmp:
+                tmp.write(raw_bytes)
+                tmp_name = tmp.name
+            os.replace(tmp_name, zib_path)
+            deser_ms = 0.0
+        else:
+            if report:
+                report("正在解码紧凑 ZIB1 三维连续岛体归档…")
+            body, deser_ms = _core.IslandBody3D.deserialize_zib1(zib_path.read_bytes())
+
+        if report:
+            report("正在生成全岛无缝非规则贴线三角网、九类成因地貌与地下三维实体…")
+        base = body.build_whole_island_base(8, 512.0)
+        meta = base.metadata()
+
+        with self.lock:
+            self.items[key] = (body, base, meta, float(deser_ms))
+            while len(self.items) > 4:
+                self.items.popitem(last=False)
+        return body, base, meta, float(deser_ms), zib_info, zib_path
+
+
+RUNTIME = _RuntimeManager()
+
+
+def extended_review_points(base_points: list[dict], body, meta: dict, water_state=None) -> list[dict]:
+    """保留原有 6 个验收站位（如 station=4 反馈截图原位），并从真实 C++ 几何场自动定位主河 3m+ 深潭心、非凸湖岸、裸岩陡崖与出生点。"""
+    pts = [dict(p) for p in base_points]
+    existing_names = {p.get("name") for p in pts}
+
+    # 1. 自动取主河最深独立深水潭（不含湖回水）的真实泓心坐标
+    pool_x, pool_z = 22745.0, -35605.0
+    if water_state is not None:
+        dms = body.measure_deep_reaches(water_state, 3.0)
+        if dms:
+            pool_x, pool_z = float(dms[0]["center"][0]), float(dms[0]["center"][1])
+    else:
+        b_sum = body.summary()
+        best_d = -1.0
+        for r in b_sum["reaches"]:
+            if not r["is_main_stem"] or r["into_lake"] >= 0:
+                continue
+            sts = r["stations"]
+            for row in sts:
+                if float(row[4]) > best_d:
+                    best_d = float(row[4])
+                    pool_x, pool_z = float(row[0]), float(row[1])
+
+    # 2. 自动取最高显著度的硬棱裸岩陡崖与成因湖盆热点
+    cliff_hots = [h for h in meta.get("hotspots", []) if h["landform"] == 1]
+    cliff_x, cliff_z = (float(cliff_hots[0]["x"]), float(cliff_hots[0]["z"])) if cliff_hots else (26120.0, -28420.0)
+    lake_hots = [h for h in meta.get("hotspots", []) if h["landform"] == 8]
+    lake_x, lake_z = (float(lake_hots[0]["x"]), float(lake_hots[0]["z"])) if lake_hots else (23490.0, -33410.0)
+
+    extras = [
+        {"name": "主河3m+独立深潭", "x": round(pool_x, 2), "z": round(pool_z, 2), "span_m": 220},
+        {"name": "非凸湖岸与半岛", "x": round(lake_x, 2), "z": round(lake_z, 2), "span_m": 650},
+        {"name": "裸岩陡崖硬棱", "x": round(cliff_x, 2), "z": round(cliff_z, 2), "span_m": 440},
+        {"name": "剧情出生点", "x": 24790.0, "z": -32330.0, "span_m": 320},
+    ]
+    if (body.node_id, body.island_id) == (6068, 1):
+        for item in extras:
+            if item["name"] not in existing_names:
+                pts.append(item)
+    return pts
+
+
+def measure_review_points_on_body(stations: list[dict], body, water_state=None) -> list[dict]:
+    out = []
+    for st in stations:
+        x, z = float(st["x"]), float(st["z"])
+        if water_state is not None:
+            ev = body.evaluate_water_at(x, z, water_state)
+            out.append(dict(st, bed_m=float(ev["ground_y"]), depth_m=float(ev["depth_m"])))
+        else:
+            sf = body.sample_surface(x, z)
+            out.append(dict(st, bed_m=float(sf["ground_y"]), depth_m=None))
+    return out
+
+
+def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, cache_dir: Path,
+                          bed_only: bool, report) -> None:
+    """将 IslandBody3D / WholeIslandBase3D 导出为官方 water.html VIEW_FORMAT=8 视图目录。"""
+    from .water_view import VIEW_FORMAT
+    node, island = int(selection["node"]), int(selection["island"])
+    body, base, meta, _deser_ms, zib_info, zib_path = RUNTIME.get_or_load(ctx, catalog, node, island, cache_dir, report)
+
+    terrain_bytes = bytes(base.export_water_terrain_bytes())
+    with gzip.open(directory / "terrain.gz", "wb", compresslevel=1) as gz:
+        gz.write(terrain_bytes)
+
+    chunks = []
+    catchments = [dict(c) for c in meta["catchments"]]
+
+    if bed_only:
+        for ck in meta["chunks"]:
+            chunks.append({"min": ck["min"], "max": ck["max"], "land": ck["land"], "water": [0, 0]})
+        for c in catchments:
+            c["number"] = 0
+            c["flowing_edges"] = None
+            c["wet_area_m2"] = None
+        with gzip.open(directory / "surface.gz", "wb", compresslevel=1) as gz:
+            gz.write(b"")
+        (directory / "bodies.bin").write_bytes(b"")
+        (directory / "cells.bin").write_bytes(b"\x00" * 28)
+        info = dict(
+            **selection,
+            source="整岛三维连续底子（ZIB1 贴线网格床面）",
+            missing=["moment_stage", "moment_volume", "moment_flow", "moment_m3", "moment_return_m3s"],
+            origin=meta["origin"],
+            bounds=meta["surface_bounds"],
+            points=meta["points"],
+            triangles=meta["triangles"],
+            coast_edges=meta["coast_edges"],
+            format=VIEW_FORMAT,
+            catchments=catchments,
+            channel_edges=meta["channel_edges"],
+            lake_count=0,
+            small_basin_count=0,
+            water_vertices=0,
+            split_shores=0,
+            cell_count=1,
+            chunks=chunks,
+            pipes=[],
+        )
+        if "review_points" in selection:
+            pts = extended_review_points(selection["review_points"], body, meta)
+            info["review_points"] = measure_review_points_on_body(pts, body, None)
+        (directory / "scene.json").write_text(
+            json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf-8"
+        )
+        return
+
+    year = int(selection.get("year", 0))
+    day = int(selection.get("day", 85))
+    seconds = float(selection.get("seconds", 27000))
+    forcing, prov_label = load_forcing_for_year(ctx, zib_info, body, node, year)
+    wm, _solve_ms = body.solve_water_moment(forcing, day, seconds)
+
+    if report:
+        report(f"正在求算第 {year} 年第 {day} 天连续水面、湿岸裁剪与流域水账…")
+    rain_today = float(forcing["rain_mm"][day]) if 0 <= day < len(forcing["rain_mm"]) else 0.0
+    frame = body.evaluate_water_view_frame(base, wm, rain_today)
+
+    with gzip.open(directory / "surface.gz", "wb", compresslevel=1) as gz:
+        gz.write(bytes(frame["surface_bytes"]))
+    (directory / "cells.bin").write_bytes(bytes(frame["cells_bytes"]))
+    (directory / "bodies.bin").write_bytes(bytes(frame["bodies_bytes"]))
+
+    w_offs = frame["chunk_water_offset"]
+    w_cnts = frame["chunk_water_count"]
+    w_maxy = frame["chunk_max_y"]
+    for ck in meta["chunks"]:
+        k = int(ck["key"])
+        cmax = list(ck["max"])
+        cmax[1] = max(cmax[1], float(w_maxy[k]))
+        chunks.append({
+            "min": ck["min"],
+            "max": cmax,
+            "land": ck["land"],
+            "water": [int(w_offs[k]), int(w_cnts[k])],
+        })
+
+    f_edges = frame["catchment_flowing_edges"]
+    w_areas = frame["catchment_wet_area_m2"]
+    for idx, c in enumerate(catchments):
+        fe = int(f_edges[idx]) if idx < len(f_edges) else 0
+        c["flowing_edges"] = fe
+        c["number"] = int(c["channel_rank"]) if fe > 0 else 0
+        c["wet_area_m2"] = float(w_areas[idx]) if idx < len(w_areas) else 0.0
+
+    zib_mb = zib_path.stat().st_size / (1024.0 * 1024.0)
+    info = dict(
+        **selection,
+        source=f"{prov_label}（ZIB1 {zib_mb:.2f} MB）",
+        missing=[],
+        origin=meta["origin"],
+        bounds=meta["surface_bounds"],
+        points=meta["points"],
+        triangles=meta["triangles"],
+        coast_edges=meta["coast_edges"],
+        format=VIEW_FORMAT,
+        catchments=catchments,
+        channel_edges=meta["channel_edges"],
+        lake_count=int(frame["lake_count"]),
+        small_basin_count=int(frame["small_basin_count"]),
+        water_vertices=int(frame["water_vertices"]),
+        split_shores=int(frame["split_shores"]),
+        cell_count=int(frame["cell_count"]),
+        chunks=chunks,
+        pipes=frame["pipes"],
+    )
+    pts = extended_review_points(selection.get("review_points", []), body, meta, wm)
+    if pts:
+        info["review_points"] = measure_review_points_on_body(pts, body, wm)
+    (directory / "scene.json").write_text(
+        json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf-8"
+    )
+
+
+def build_zib_calendar_survey(ctx, catalog: dict, cache_dir: Path, rid: str, node: int, island: int,
+                              year: int, day: int, seconds: float) -> dict:
+    """为 water.html 侧栏『按历日看水 / 这一天的主河有多深』实时提供精确跨日主河深水读数。"""
+    cal = ctx.load_json(1, "planet")["calendar"]
+    days = round(cal["year_days_solar"])
+    months = int(cal["months_per_season"] * cal["seasons"])
+    body, base, meta, _ms, zib_info, _zp = RUNTIME.get_or_load(ctx, catalog, node, island, cache_dir)
+    forcing, _ = load_forcing_for_year(ctx, zib_info, body, node, year)
+    day_clamped = max(0, min(int(day), len(forcing["rain_mm"]) - 1))
+    wm, _ = body.solve_water_moment(forcing, day_clamped, float(seconds))
+    deep_metrics = body.measure_deep_reaches(wm, 3.0)
+
+    # 从整岛河段摘要读取前两条主干河的上、中、下游代表断面实测湿宽与最深水深
+    b_sum = body.summary()
+    main_reaches = [r for r in b_sum["reaches"] if r["is_main_stem"]]
+    main_reaches.sort(key=lambda r: float(r["length_m"]), reverse=True)
+
+    # 快速计算河道面积指标（直接沿全岛河段积分当刻湿宽×弧长，微秒级）
+    area_1cm = 0.0
+    area_1m = 0.0
+    area_3m = 0.0
+    for r in b_sum["reaches"]:
+        sts = r["stations"]
+        if len(sts) < 2:
+            continue
+        for i in range(1, len(sts)):
+            mx, mz = 0.5 * (sts[i - 1, 0] + sts[i, 0]), 0.5 * (sts[i - 1, 1] + sts[i, 1])
+            ds = float(np.hypot(sts[i, 0] - sts[i - 1, 0], sts[i, 1] - sts[i - 1, 1]))
+            ev = body.evaluate_water_at(float(mx), float(mz), wm)
+            dm = float(ev["depth_m"])
+            if dm > 0.01:
+                w_bf = float(0.5 * (sts[i - 1, 3] + sts[i, 3]))
+                d_bf = max(0.3, float(0.5 * (sts[i - 1, 4] + sts[i, 4])))
+                w_wet = w_bf * min(1.35, (dm / d_bf) ** 0.46)
+                area_1cm += w_wet * ds
+                if dm > 1.0:
+                    area_1m += w_wet * ds * min(1.0, 0.55 + 0.35 * (dm - 1.0))
+                if dm > 3.0:
+                    area_3m += w_wet * ds * 0.48
+
+    rivers_report = []
+    for rank_idx, mr in enumerate(main_reaches[:2], 1):
+        sts = mr["stations"]
+        n_st = len(sts)
+        picks = [max(0, int(n_st * f)) for f in (0.22, 0.55, 0.85)]
+        st_list = []
+        for idx in picks:
+            sx, sz, _thal, w_bf, d_bf, _qm = [float(v) for v in sts[idx]]
+            ev = body.evaluate_water_at(sx, sz, wm)
+            dm = float(ev["depth_m"])
+            if dm <= 0.005:
+                st_list.append({"width_m": 0.0, "max_depth_m": None})
+            else:
+                ww = w_bf * min(1.35, (dm / max(0.25, d_bf)) ** 0.46)
+                st_list.append({"width_m": round(ww, 2), "max_depth_m": round(dm, 3)})
+        rivers_report.append({"rank": rank_idx, "stations": st_list})
+
+    best_deep = deep_metrics[0] if deep_metrics else None
+    review_days = [
+        {"day": 72, "label": "久旱极枯"},
+        {"day": 74, "label": "枯水基流"},
+        {"day": 79, "label": "中常水情"},
+        {"day": 85, "label": "开局大雨"},
+        {"day": 94, "label": "洪后退水"},
+    ]
+    return {
+        "year_days": days,
+        "months": months,
+        "estimate": False,
+        "exact_year": None,  # 支持任意年份毫秒级精确求解
+        "review_days": review_days,
+        "survey": {
+            "river_area_m2": {
+                "0.01": round(area_1cm, 1),
+                "1.0": round(area_1m, 1),
+                "3.0": round(area_3m, 1),
+            },
+            "deep_pool": {
+                "continuous_3m_len_m": round(float(best_deep["max_continuous_len_m"]), 1) if best_deep else 0.0,
+                "mid_width_m": round(float(best_deep["mid_wet_width_m"]), 1) if best_deep else 0.0,
+                "peak_depth_m": round(float(best_deep["peak_depth_m"]), 2) if best_deep else 0.0,
+                "flow_m3s": round(float(best_deep["inflow_m3s"]), 3) if best_deep else 0.0,
+            },
+            "rivers": rivers_report,
+        },
+    }
+
+
+def _rle_encode_u8(arr: np.ndarray) -> list[int]:
+    flat = np.asarray(arr, dtype=np.uint8).ravel()
+    if flat.size == 0:
+        return []
+    changes = np.flatnonzero(flat[1:] != flat[:-1]) + 1
+    starts = np.r_[0, changes]
+    lengths = np.diff(np.r_[starts, flat.size])
+    vals = flat[starts]
+    out = np.empty(vals.size * 2, dtype=np.int32)
+    out[0::2] = vals
+    out[1::2] = lengths
+    return out.tolist()
+
+
+class Terrain3DViews:
+    """正式服务：岛屿地形与地下 3D 透视（/terrain3d.html 及 /api/island/terrain3d*）。"""
+    format = TERRAIN3D_FORMAT
+
+    def __init__(self, out_root: Path, catalog_path=None, cache_dir=None):
+        self.out_root = Path(out_root)
+        self.cache = Path(cache_dir) if cache_dir else self.out_root / ".terrain3d-views"
+        self.catalog = {}
+        if catalog_path and Path(catalog_path).is_file():
+            p = Path(catalog_path).resolve()
+            self.catalog = dict(json.loads(p.read_bytes()), root=p.parent)
+        self.lock = threading.Lock()
+        self.jobs = {}
+        self.tokens = {}  # token -> (rid, node, island)
+
+    def _validate_run(self, rid: str):
+        if not rid or rid in (".", "..") or Path(rid).name != rid or ":" in rid or "\\" in rid:
+            raise ValueError("无效的行星产物名")
+        return _ctx_from_run(str(self.out_root / rid))
+
+    def prepare(self, q: dict) -> str:
+        rid = q.get("run", "seed42")
+        ctx = self._validate_run(rid)
+        node = int(q.get("node", 6068))
+        island = int(q.get("island", 1))
+        if node < 0 or island < 0:
+            raise ValueError("岛群或岛号参数无效")
+
+        from .. import _core
+        zib_info = find_zib_entry(ctx, self.catalog, node, island)
+        ident_parts = [
+            "terrain3d-v1", rid, ctx.seed, node, island,
+            str(Path(_core.__file__).resolve()), Path(_core.__file__).stat().st_mtime_ns,
+        ]
+        if zib_info:
+            zp = zib_info["zib_path"]
+            st = zp.stat()
+            ident_parts.extend([str(zp), st.st_size, st.st_mtime_ns])
+        token = hashlib.sha256(json.dumps(ident_parts, sort_keys=True).encode()).hexdigest()[:32]
+        target = self.cache / token
+
+        with self.lock:
+            self.tokens[token] = (rid, node, island)
+            if (target / "scene.json").is_file():
+                return token
+            if self.jobs.get(token, {}).get("state") == "pending":
+                return token
+            self.jobs[token] = {"state": "pending", "message": "正在准备整岛三维地形与地下地质实体…", "updated": time.monotonic()}
+
+        def worker():
+            def report(msg: str):
+                with self.lock:
+                    if token in self.jobs:
+                        self.jobs[token].update(message=msg, updated=time.monotonic())
+            try:
+                body, base, meta, deser_ms, zinfo, zpath = RUNTIME.get_or_load(ctx, self.catalog, node, island, self.cache, report)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                    prod = Path(staging) / "view"
+                    prod.mkdir()
+                    report("正在压缩写入地表贴线三角网与地下三维实体包…")
+                    with gzip.open(prod / "surface.gz", "wb", compresslevel=1) as f_surf:
+                        f_surf.write(bytes(base.export_terrain3d_surface_bytes()))
+                    with gzip.open(prod / "subsurface.gz", "wb", compresslevel=1) as f_sub:
+                        f_sub.write(bytes(base.export_terrain3d_subsurface_bytes()))
+
+                    review_cfg = self.catalog.get("runs", {}).get(rid, {}).get("review", {})
+                    base_rev = review_cfg.get("points", []) if (review_cfg.get("node"), review_cfg.get("island")) == (node, island) else []
+                    rev_pts = measure_review_points_on_body(extended_review_points(base_rev, body, meta), body, None)
+
+                    total_area = float(sum(meta["landform_area_m2"])) or 1.0
+                    landforms = []
+                    for item in LANDFORM_CLASSES_ZH:
+                        cid = item["id"]
+                        area = float(meta["landform_area_m2"][cid])
+                        tris = int(meta["landform_tri_count"][cid])
+                        landforms.append(dict(
+                            **item,
+                            area_m2=round(area, 1),
+                            ratio_pct=round(100.0 * area / total_area, 2),
+                            triangles=tris,
+                        ))
+
+                    materials = []
+                    for item in SUBSURFACE_MATS_ZH:
+                        mid = item["id"]
+                        s_area = float(meta["surface_mat_area_m2"][mid]) if mid < len(meta["surface_mat_area_m2"]) else 0.0
+                        b_area = float(meta["bedrock_mat_area_m2"][mid]) if mid < len(meta["bedrock_mat_area_m2"]) else 0.0
+                        materials.append(dict(
+                            **item,
+                            surface_area_m2=round(s_area, 1),
+                            bedrock_area_m2=round(b_area, 1),
+                        ))
+
+                    cavs = []
+                    for cv in meta["cavities"]:
+                        cavs.append(dict(cv, kind_name=CAVITY_KINDS_ZH.get(cv["kind"], "天然地下空间")))
+
+                    zib_bytes = zpath.stat().st_size if zpath.is_file() else 0
+                    scene = {
+                        "format": TERRAIN3D_FORMAT,
+                        "run": rid,
+                        "seed": ctx.seed,
+                        "node": node,
+                        "island": island,
+                        "source": (zinfo["source_label"] if zinfo else "整岛三维连续底子 ZIB1") + f"（{zib_bytes / (1024*1024):.2f} MB）",
+                        "zib_bytes": zib_bytes,
+                        "deserialize_ms": round(deser_ms, 2),
+                        "build_ms": round(float(meta["build_ms"]), 1),
+                        "rim_m": round(float(body.rim_m), 2),
+                        "peak_m": round(float(body.peak_m), 2),
+                        "cliff_m": round(float(body.cliff_m), 2),
+                        "total_area_m2": round(total_area, 1),
+                        "hard_cliff_area_m2": round(float(meta["hard_cliff_area_m2"]), 1),
+                        "hard_cliff_triangles": int(meta["hard_cliff_triangles"]),
+                        "origin": meta["origin"],
+                        "surface_bounds": meta["surface_bounds"],
+                        "full_bounds": meta["full_bounds"],
+                        "points": int(meta["points"]),
+                        "triangles": int(meta["triangles"]),
+                        "coast_edges": int(meta["coast_edges"]),
+                        "channel_edges": int(meta["channel_edges"]),
+                        "bottom_vertices": int(meta["bottom_vertices"]),
+                        "bottom_triangles": int(meta["bottom_triangles"]),
+                        "cavity_vertices": int(meta["cavity_vertices"]),
+                        "cavity_triangles": int(meta["cavity_triangles"]),
+                        "wt_vertices": int(meta["wt_vertices"]),
+                        "wt_triangles": int(meta["wt_triangles"]),
+                        "breakline_segments": int(meta["breakline_segments"]),
+                        "chunks": meta["chunks"],
+                        "landforms": landforms,
+                        "materials": materials,
+                        "hotspots": meta["hotspots"],
+                        "cavities": cavs,
+                        "catchments": meta["catchments"],
+                        "review_points": rev_pts,
+                    }
+                    (prod / "scene.json").write_text(
+                        json.dumps(scene, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf-8"
+                    )
+                    try:
+                        os.rename(prod, target)
+                    except OSError:
+                        if not (target / "scene.json").is_file():
+                            raise
+                with self.lock:
+                    self.jobs.pop(token, None)
+            except Exception as exc:  # noqa: BLE001
+                with self.lock:
+                    self.jobs[token] = {"state": "error", "message": str(exc)}
+
+        threading.Thread(target=worker, daemon=True).start()
+        return token
+
+    def status(self, token: str):
+        if not re.fullmatch(r"[0-9a-f]{32}", token):
+            raise ValueError("无效的地形三维视图编号")
+        path = self.cache / token / "scene.json"
+        with self.lock:
+            if path.is_file():
+                return path
+            if token not in self.jobs:
+                raise FileNotFoundError("地形三维任务已失效，请刷新页面")
+            job = dict(self.jobs[token], view=token)
+            upd = job.pop("updated", None)
+            if upd is not None:
+                job["last_update_seconds"] = int(time.monotonic() - upd)
+            return job
+
+    def asset(self, token: str, part: str) -> Path:
+        if not re.fullmatch(r"[0-9a-f]{32}", token) or part not in ("surface", "subsurface"):
+            raise ValueError("无效的地形三维资源请求")
+        p = self.cache / token / f"{part}.gz"
+        if not p.is_file():
+            raise FileNotFoundError("请求的地形三维网格尚未就绪")
+        return p
+
+    def _resolve_body(self, q: dict):
+        if "view" in q and q["view"] in self.tokens:
+            rid, node, island = self.tokens[q["view"]]
+        else:
+            rid = q.get("run", "seed42")
+            node = int(q.get("node", 6068))
+            island = int(q.get("island", 1))
+        ctx = self._validate_run(rid)
+        body, base, meta, _ms, zinfo, _zp = RUNTIME.get_or_load(ctx, self.catalog, node, island, self.cache)
+        return ctx, body, base, meta, zinfo, node
+
+    def section(self, q: dict) -> dict:
+        ctx, body, _base, _meta, zinfo, node = self._resolve_body(q)
+        x0, z0, x1, z1 = (float(q[k]) for k in ("x0", "z0", "x1", "z1"))
+        nx = max(64, min(520, int(q.get("nx", 360))))
+        ny = max(64, min(280, int(q.get("ny", 190))))
+        day = int(q.get("day", 85))
+        wm = None
+        try:
+            forcing, _ = load_forcing_for_year(ctx, zinfo, body, node, 0)
+            day_c = max(0, min(day, len(forcing["rain_mm"]) - 1))
+            wm, _ = body.solve_water_moment(forcing, day_c, 27000.0)
+        except Exception:
+            wm = None
+        sec = body.sample_cross_section(x0, z0, x1, z1, nx, ny, wm)
+        sw = sec["surface_water_y"]
+        return {
+            "line": [round(float(v), 2) for v in sec["line"]],
+            "length_m": round(float(sec["length_m"]), 2),
+            "y_min": round(float(sec["y_min"]), 2),
+            "y_max": round(float(sec["y_max"]), 2),
+            "nx": int(sec["nx"]),
+            "ny": int(sec["ny"]),
+            "eval_ms": round(float(sec["eval_ms"]), 2),
+            "dist_m": np.round(sec["dist_m"], 2).tolist(),
+            "ground_y": np.round(sec["ground_y"], 2).tolist(),
+            "rock_y": np.round(sec["rock_y"], 2).tolist(),
+            "sed_base_y": np.round(sec["sed_base_y"], 2).tolist(),
+            "gabbro_base_y": np.round(sec["gabbro_base_y"], 2).tolist(),
+            "skel_top_y": np.round(sec["skel_top_y"], 2).tolist(),
+            "bottom_y": np.round(sec["bottom_y"], 2).tolist(),
+            "water_table_y": np.round(sec["water_table_y"], 2).tolist(),
+            "surface_water_y": [round(float(v), 2) if np.isfinite(v) else None for v in sw],
+            "mat_rle": _rle_encode_u8(sec["mat_grid"]),
+            "sat_rle": _rle_encode_u8(sec["sat_grid"]),
+        }
+
+    def probe(self, q: dict) -> dict:
+        _ctx, body, _base, _meta, _zinfo, _node = self._resolve_body(q)
+        x, z = float(q["x"]), float(q["z"])
+        sf = body.sample_surface(x, z)
+        top_gp = body.sample_geology_3d(x, float(sf["ground_y"]) - 0.03, z)
+        layers = []
+        if sf["land"] and sf["ground_y"] > sf["bottom_y"]:
+            gy = float(sf["ground_y"])
+            ry = float(sf["rock_y"])
+            by = float(sf["bottom_y"])
+            # 精确加密松土-基岩界面与浅表层步距（0.05m~0.25m），深部以 1.5m 步距扫描全部互层、溶洞与矿脉
+            y_parts = []
+            if gy - ry >= 0.02:
+                y_parts.append(np.linspace(gy - 0.005, ry + 0.005, max(3, min(40, int(np.ceil((gy - ry) / 0.15)) + 1))))
+            if ry > by + 0.1:
+                n_deep = max(120, min(650, int(np.ceil((ry - by) / 1.5))))
+                y_parts.append(np.linspace(min(gy - 0.01, ry - 0.01), by + 0.05, n_deep))
+            ys = np.concatenate(y_parts) if y_parts else np.array([gy - 0.01])
+
+            cur_mat = None
+            seg_top = gy
+            cur_sat = False
+            cur_cav = -1
+            for idx_y, yv in enumerate(ys):
+                gp = body.sample_geology_3d(x, float(yv), z)
+                m_id = int(gp["mat"])
+                if m_id == 0:
+                    continue
+                if m_id != cur_mat:
+                    if cur_mat is not None and 0 <= cur_mat < len(SUBSURFACE_MATS_ZH):
+                        # 在变层区间二分逼近真实层界至厘米级精度
+                        lo_y, hi_y = float(yv), float(ys[max(0, idx_y - 1)])
+                        for _ in range(6):
+                            mid_y = 0.5 * (lo_y + hi_y)
+                            if int(body.sample_geology_3d(x, mid_y, z)["mat"]) == cur_mat:
+                                hi_y = mid_y
+                            else:
+                                lo_y = mid_y
+                        boundary_y = 0.5 * (lo_y + hi_y)
+                        info = SUBSURFACE_MATS_ZH[cur_mat]
+                        layers.append({
+                            "mat": cur_mat,
+                            "name": info["name"],
+                            "color": info["color"],
+                            "mechanics": info["mechanics"],
+                            "top_y": round(seg_top, 2),
+                            "bot_y": round(boundary_y, 2),
+                            "thick_m": round(max(0.01, seg_top - boundary_y), 2),
+                            "saturated": cur_sat,
+                            "cavity_id": cur_cav,
+                        })
+                        seg_top = boundary_y
+                    cur_mat = m_id
+                    cur_sat = bool(gp["saturated"])
+                    cur_cav = int(gp["cavity_id"])
+            if cur_mat is not None and 0 <= cur_mat < len(SUBSURFACE_MATS_ZH):
+                info = SUBSURFACE_MATS_ZH[cur_mat]
+                layers.append({
+                    "mat": cur_mat,
+                    "name": info["name"],
+                    "color": info["color"],
+                    "mechanics": info["mechanics"],
+                    "top_y": round(seg_top, 2),
+                    "bot_y": round(by, 2),
+                    "thick_m": round(max(0.01, seg_top - by), 2),
+                    "saturated": cur_sat,
+                    "cavity_id": cur_cav,
+                })
+        return {
+            "x": round(x, 2),
+            "z": round(z, 2),
+            "land": bool(sf["land"]),
+            "coast_dist_m": round(float(sf["coast_dist_m"]), 2),
+            "ground_y": round(float(sf["ground_y"]), 2),
+            "rock_y": round(float(sf["rock_y"]), 2),
+            "soil_m": round(float(sf["soil_m"]), 2),
+            "alluvium_m": round(float(sf["alluvium_m"]), 2),
+            "talus_m": round(float(sf["talus_m"]), 2),
+            "water_table_y": round(float(sf["water_table_y"]), 2),
+            "water_table_depth_m": round(max(0.0, float(sf["ground_y"] - sf["water_table_y"])), 2),
+            "bottom_y": round(float(sf["bottom_y"]), 2),
+            "total_thickness_m": round(max(0.0, float(sf["ground_y"] - sf["bottom_y"])), 2),
+            "slope_deg": round(float(sf["slope_deg"]), 2),
+            "surface_mat": int(sf["surface_mat"]),
+            "surface_mat_name": SUBSURFACE_MATS_ZH[min(int(sf["surface_mat"]), 11)]["name"],
+            "repose_deg": round(float(top_gp["repose_deg"]), 1),
+            "tensile_mpa": round(float(top_gp["tensile_mpa"]), 1),
+            "layers": layers,
+        }

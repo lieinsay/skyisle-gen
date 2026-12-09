@@ -15,6 +15,16 @@ if (terrainSource && ['127.0.0.1', 'localhost'].includes(location.hostname)) {
   terrain.href = 'http://127.0.0.1:' + terrainPort + '/?' + new URLSearchParams(
       {source: terrainSource, node: query.get('node'), island: query.get('island'), station: 'shore', mode: 'base'});
   terrain.hidden = false;
+} else {
+  const terrain = $('terrain-review');
+  const t3dPort = location.port === '8667' ? '8668' : location.port;
+  const hostPrefix = (t3dPort && ['127.0.0.1', 'localhost'].includes(location.hostname))
+      ? (location.protocol + '//' + location.hostname + ':' + t3dPort) : '';
+  const t3dParams = new URLSearchParams({run: query.get('run'), node: query.get('node'), island: query.get('island'), day: query.get('day')});
+  if (params.has('station')) t3dParams.set('station', params.get('station'));
+  terrain.textContent = '岛屿地形与地下 3D 透视 ↗';
+  terrain.href = hostPrefix + '/terrain3d.html?' + t3dParams;
+  terrain.hidden = false;
 }
 const number = (n, digits = 2) => new Intl.NumberFormat('zh-CN', {maximumFractionDigits: digits}).format(n);
 const clamp = (n, a, b) => Math.max(a, Math.min(b, n));

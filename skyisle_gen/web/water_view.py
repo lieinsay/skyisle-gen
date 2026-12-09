@@ -269,10 +269,13 @@ class WaterViews:
         self.annual_models = OrderedDict()
         self.annual_lock = threading.Lock()
 
-    def calendar(self, rid, node, island):
+    def calendar(self, rid, node, island, year=0, day=85, seconds=27000):
         if not rid or rid in (".","..") or Path(rid).name != rid or ":" in rid or "\\" in rid:
             raise ValueError("无效的行星产物名")
         ctx = _ctx_from_run(str(self.out/rid))
+        from .body3d_views import build_zib_calendar_survey, find_zib_entry
+        if find_zib_entry(ctx, self.catalog, node, island) is not None:
+            return build_zib_calendar_survey(ctx, self.catalog, self.cache, rid, node, island, year, day, seconds)
         cal = ctx.load_json(1,"planet")["calendar"]
         days = round(cal["year_days_solar"])
         months = int(cal["months_per_season"]*cal["seasons"])
@@ -307,6 +310,47 @@ class WaterViews:
         review = self.catalog.get("runs", {}).get(rid, {}).get("review", {})
         if (review.get("node"), review.get("island")) == (node, island):
             sel["review_points"] = review["points"]
+
+        from . import body3d_views
+        zib_info = body3d_views.find_zib_entry(ctx, self.catalog, node, island)
+        if zib_info is not None:
+            from .. import _core
+            zfiles = [zib_info["zib_path"], ctx.out_dir / "manifest.json", Path(_core.__file__), Path(body3d_views.__file__)]
+            if zib_info.get("weather_path") and Path(zib_info["weather_path"]).is_file():
+                zfiles.append(Path(zib_info["weather_path"]))
+            zident = ["zib-water", sel, [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in zfiles]]
+            token = hashlib.sha256(json.dumps(zident, sort_keys=True).encode()).hexdigest()[:32]
+            target = self.cache / token
+            bed_sel = {k: v for k, v in sel.items() if k not in ("day", "seconds")}
+            bed_token = hashlib.sha256(json.dumps(["zib-bed", bed_sel, zident[2]], sort_keys=True).encode()).hexdigest()[:32]
+
+            def zib_export(product, selection, report):
+                if not (self.cache / bed_token / "scene.json").is_file():
+                    self.cache.mkdir(parents=True, exist_ok=True)
+                    with tempfile.TemporaryDirectory(dir=self.cache) as stg:
+                        bp = Path(stg) / "bed"
+                        bp.mkdir()
+                        body3d_views.export_zib_water_view(bp, bed_sel, ctx, self.catalog, self.cache, True, report)
+                        try:
+                            os.rename(bp, self.cache / bed_token)
+                        except OSError:
+                            pass
+                with self.lock:
+                    if token in self.jobs:
+                        self.jobs[token]["bed_view"] = bed_token
+                body3d_views.export_zib_water_view(product, selection, ctx, self.catalog, self.cache, False, report)
+
+            with self.lock:
+                if not (target / "scene.json").is_file() and self.jobs.get(token, {}).get("state") != "pending":
+                    self.jobs[token] = dict(state="pending", message="正在读取 ZIB1 三维连续岛体与当刻水情", updated=time.monotonic())
+                    if (self.cache / bed_token / "scene.json").is_file():
+                        self.jobs[token]["bed_view"] = bed_token
+                    self.waiting.append((token, sel, ("zib", zib_export)))
+                    if self.worker is None:
+                        self.worker = threading.Thread(target=self._build_queued, daemon=True)
+                        self.worker.start()
+            return token
+
         files, source = registered_source(ctx,self.catalog,node,island,year,day,seconds,self.replays,calendar_path,mode)
         # 产物身份绑定到行星、成熟源、生产者和显示格式。新源或新内核不会沿用旧画面。
         from .. import _core
@@ -378,7 +422,20 @@ class WaterViews:
                         job.update(message=message,updated=time.monotonic())
             try:
                 report("正在读取成熟床面与登记检查点")
-                publish_view(target, selection, source, report)
+                if isinstance(source, tuple) and source[0] == "zib":
+                    if not (target / "scene.json").is_file():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with tempfile.TemporaryDirectory(dir=target.parent) as staging:
+                            product = Path(staging) / "view"
+                            product.mkdir()
+                            source[1](product, selection, report)
+                            try:
+                                os.rename(product, target)
+                            except OSError:
+                                if not (target / "scene.json").is_file():
+                                    raise
+                else:
+                    publish_view(target, selection, source, report)
                 with self.lock:
                     del self.jobs[token]
             except Exception as exc:

@@ -54,7 +54,8 @@ textarea{width:100%;min-height:64px;background:#0f131a;color:var(--ink);border:1
 a{color:var(--acc2)}
 #islandList button{display:inline-block;margin:1px;padding:0 5px}
 #islandList button[aria-pressed=true]{background:#24504e;color:#dcfff5;border-color:#6bcfbd}
-#waterLink{white-space:nowrap;padding:4px 9px;border:1px solid #407578;border-radius:4px;text-decoration:none}
+#waterLink,#terrain3dLink{white-space:nowrap;padding:4px 9px;border:1px solid #407578;border-radius:4px;text-decoration:none}
+#terrain3dLink{border-color:#7c6340;color:#f5c882}
 </style>
 </head>
 <body>
@@ -64,6 +65,7 @@ a{color:var(--acc2)}
   <span class="small" id="hdr"></span>
   <span class="sp"></span>
   <a id="waterLink" hidden>岛屿水系 3D 透视</a>
+  <a id="terrain3dLink" hidden>岛屿地形与地下 3D 透视</a>
   <label class="small">run</label><input id="runIn" type="text" size="9">
   <label class="small">节点</label><input id="nodeIn" type="number" style="width:80px">
   <button id="btnGo">打开</button>
@@ -183,18 +185,29 @@ function waterParams() {
     for (const key of ['catchment','outlet','areas','minor']) if (q.has(key)) params.set(key,q.get(key));
   return params;
 }
+function terrain3dHref(params) {
+  const port = location.port === '8667' ? '8668' : location.port;
+  const prefix = (port && ['127.0.0.1', 'localhost'].includes(location.hostname))
+      ? (location.protocol + '//' + location.hostname + ':' + port) : '';
+  return prefix + '/terrain3d.html?' + params;
+}
 function updateWaterDay() {
   waterDay = day;
-  $('waterLink').href = '/water.html?' + waterParams();
+  const p = waterParams();
+  $('waterLink').href = '/water.html?' + p;
+  $('terrain3dLink').href = terrain3dHref(p);
 }
 function selectWaterIsland(id) {
   selectedIsland = id;
   const params = waterParams();
-  const link = $('waterLink');
+  const link = $('waterLink'), tlink = $('terrain3dLink');
   link.href = '/water.html?' + params;
   link.textContent = '岛 ' + id + ' · 水系 3D 透视 ↗';
-  link.hidden = false;
-  if (D?.island.meta.terrain_sample && id!==D.island.meta.terrain_sample.island) link.hidden=true;
+  tlink.href = terrain3dHref(params);
+  tlink.textContent = '岛 ' + id + ' · 地形与地下 3D 透视 ↗';
+  const hide = !!(D?.island.meta.terrain_sample && id!==D.island.meta.terrain_sample.island);
+  link.hidden = hide;
+  tlink.hidden = hide;
   $('islandList').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', +b.dataset.i === id));
   if (waterDay == null) params.delete('day');
   if (!q.has('seconds')) params.delete('seconds');
@@ -224,6 +237,7 @@ function b64(s, T){ const bin = atob(s); const u8 = new Uint8Array(bin.length); 
 // ------------------------------------------------------------ 加载
 async function load(force = false, sets = null){
   $('waterLink').hidden = true;
+  $('terrain3dLink').hidden = true;
   $('loading').style.display = 'flex'; setStatus('加载…');
   try {
     let d;

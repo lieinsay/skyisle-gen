@@ -52,7 +52,10 @@ class App:
         self.job = {"running": False, "log": [], "run_id": None, "error": None, "done_run": None}
         self.town = TownApi(self.out_root, self.ctx)
         from .water_view import WaterViews
+        from .body3d_views import Terrain3DViews
         self.water = WaterViews(self.out_root, water_sources, water_cache)
+        t3d_cache = (Path(water_cache) / "terrain3d") if water_cache else None
+        self.terrain3d = Terrain3DViews(self.out_root, water_sources, t3d_cache)
 
     # ---- runs ----
     def runs(self) -> list[dict]:
@@ -139,6 +142,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             time.sleep(1)
 
+    def _terrain3d_status(self, token, wait=False):
+        while True:
+            state = self.app.terrain3d.status(token)
+            if isinstance(state, Path):
+                self._water_file(state, "application/json; charset=utf-8", token)
+                return
+            if state["state"] == "error":
+                self._json({"error": state["message"]}, 422)
+                return
+            if not wait:
+                self._json(state, 202)
+                return
+            time.sleep(0.5)
+
     def _water_file(self, path, content_type, token=None, compressed=False):
         with path.open("rb") as stream:
             self.send_response(200)
@@ -161,10 +178,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._send((STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/island.html":
                 self._send((STATIC / "island.html").read_bytes(), "text/html; charset=utf-8")
-            elif p in ("/water.html", "/water.js", "/water-catchments.js", "/water-calendar.js", "/water.css"):
+            elif p in ("/water.html", "/water.js", "/water-catchments.js", "/water-calendar.js", "/water.css",
+                       "/terrain3d.html", "/terrain3d.js", "/terrain3d.css"):
                 mime = {".html":"text/html", ".js":"application/javascript", ".css":"text/css"}
                 f = STATIC / p[1:]
                 self._send(f.read_bytes(), mime[f.suffix]+"; charset=utf-8")
+            elif p == "/api/island/terrain3d":
+                token = self.app.terrain3d.prepare(q)
+                self._terrain3d_status(token, wait=q.get("prepare") != "1")
+            elif p == "/api/island/terrain3d/status":
+                self._terrain3d_status(q["view"])
+            elif p == "/api/island/terrain3d/version":
+                self._json({"format": self.app.terrain3d.format, "service": "zhouzhu-terrain3d"})
+            elif p == "/api/island/terrain3d/asset":
+                path = self.app.terrain3d.asset(q["view"], q["part"])
+                self._water_file(path, "application/octet-stream", compressed=True)
+            elif p == "/api/island/terrain3d/section":
+                self._json(self.app.terrain3d.section(q))
+            elif p == "/api/island/terrain3d/probe":
+                self._json(self.app.terrain3d.probe(q))
             elif p == "/api/island/water":
                 token = self.app.water.prepare(q)
                 self._water_status(token, wait=q.get("prepare") != "1")
@@ -174,7 +206,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"format": self.app.water.format})
             elif p == "/api/island/water/calendar":
                 from .water_calendar import reference_file
-                calendar = self.app.water.calendar(q["run"],int(q["node"]),int(q["island"]))
+                calendar = self.app.water.calendar(
+                    q["run"], int(q["node"]), int(q["island"]),
+                    int(q.get("year", 0)), int(q.get("day", 85)), float(q.get("seconds", 27000))
+                )
                 if calendar["estimate"] and q.get("mode","exact")=="exact" and int(q.get("year",0))==0:
                     index = reference_file(self.app.water.catalog,q["run"],int(q["node"]),int(q["island"]))
                     if index.with_name("survey.json").is_file():

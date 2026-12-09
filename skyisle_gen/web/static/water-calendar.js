@@ -47,12 +47,19 @@ async function setupWaterCalendar(query) {
     const [h,m,s=0] = time.value.split(':').map(Number);
     location.assign(makeURL(Number(year.value),first(Number(month.value))+Number(day.value)-1,h*3600+m*60+s,mode,false));
   };
-  if (cal.survey && seconds===27000) {
+  if (cal.survey && (seconds===27000 || cal.survey.deep_pool)) {
     const s = cal.survey, fmt = v => v.toLocaleString('zh-CN',{maximumFractionDigits:1});
-    el('river-area').textContent = '全岛归为河道流水的面积中，深过 1 厘米的有 '+fmt(s.river_area_m2['0.01'])+' 平方米，深过 1 米的有 '+fmt(s.river_area_m2['1.0'])+' 平方米。湖盆和坡面另计。';
+    let areaText = '全岛归为河道流水的面积中，深过 1 厘米的有 '+fmt(s.river_area_m2['0.01'])+' 平方米，深过 1 米的有 '+fmt(s.river_area_m2['1.0'])+' 平方米';
+    if (s.river_area_m2['3.0'] != null) areaText += '，深过 3 米的有 '+fmt(s.river_area_m2['3.0'])+' 平方米';
+    areaText += '。湖盆和坡面另计。';
+    if (s.deep_pool && s.deep_pool.continuous_3m_len_m > 0) {
+      areaText += ' 主河独立深水潭（不含湖回水）连续 ≥3 米段长 '+fmt(s.deep_pool.continuous_3m_len_m)+' 米，中点湿宽 '+fmt(s.deep_pool.mid_width_m)+' 米，最深 '+s.deep_pool.peak_depth_m.toFixed(2)+' 米（流量 '+s.deep_pool.flow_m3s.toFixed(3)+' m³/s）。';
+    }
+    el('river-area').textContent = areaText;
     for (const river of s.rivers) {
       const p = document.createElement('p');
-      const values = river.stations.map(st=>st.max_depth_m===null ? '中心线无连续河水' : '宽 '+fmt(st.width_m)+' 米、最深 '+fmt(st.max_depth_m*100)+' 厘米');
+      const values = river.stations.map(st=>st.max_depth_m===null ? '中心线无连续河水' :
+        '宽 '+fmt(st.width_m)+' 米、最深 '+(st.max_depth_m>=1.0 ? st.max_depth_m.toFixed(2)+' 米' : fmt(st.max_depth_m*100)+' 厘米'));
       p.textContent = river.rank+' 号流域沿最长河支取三个断面，从上游至下游依次为 '+values.join(' / ')+'。';
       el('main-river-lines').append(p);
     }

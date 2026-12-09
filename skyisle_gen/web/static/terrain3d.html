@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>岛屿地形与地下 3D 透视 · 舟渚</title>
+<link rel="stylesheet" href="/terrain3d.css">
+<script defer src="/terrain3d.js"></script>
+</head>
+<body>
+<header>
+  <a id="back" href="/island.html">‹ 岛群调试台</a>
+  <span class="divider"></span>
+  <span id="place"></span>
+  <div class="header-links">
+    <a id="compare-review" hidden target="_blank" rel="noopener">新旧对照台 (8666) ↗</a>
+    <a id="water-review" href="/water.html">岛屿水系 3D 透视 ↗</a>
+  </div>
+</header>
+<main>
+  <div class="titlebar">
+    <h1>岛屿地形与地下 <span>3D 透视</span></h1>
+    <div id="summary-pill">正在载入整岛三维连续地质体…</div>
+  </div>
+  <div class="workspace">
+    <section id="stage" aria-label="岛屿地形与地下三维模型">
+      <canvas id="model" tabindex="0" aria-label="左键拖动旋转，右键、中键或 Shift 加拖动平移，滚轮缩放。单击任意地面钻孔取样。"></canvas>
+      <canvas id="ink" aria-hidden="true"></canvas>
+      <div class="view-tools" aria-label="相机视角">
+        <button id="fit" title="恢复全岛三维视角">全岛</button>
+        <button id="top" title="正上方俯视全岛分类">俯视</button>
+        <button id="side" title="低仰角平视山体起伏、陡崖与剖切墙">侧视</button>
+        <button id="under" title="从空岛下方仰视浮石底壳与深部结构">仰视岛底</button>
+        <span></span>
+        <button id="closer" aria-label="放大">＋</button>
+        <button id="farther" aria-label="缩小">−</button>
+      </div>
+      <div class="legend" id="stage-legend">
+        <span><i class="dot cliff"></i>硬棱陡崖</span>
+        <span><i class="dot ridge"></i>裸岩山脊</span>
+        <span><i class="dot slope"></i>覆土坡地</span>
+        <span><i class="dot plateau"></i>缓坡台地</span>
+        <span><i class="dot valley"></i>冲积河谷/河槽</span>
+        <span><i class="dot cave"></i>地下溶洞/矿脉</span>
+      </div>
+      <div id="load" role="status">正在读取整岛三维贴线三角网与地下三维实体…</div>
+      <div class="stage-foot">
+        <span id="scale"></span>
+        <span id="cutaway-badge" hidden>三维地质剖切生效 · 剖切面实时映射九层地层与溶洞矿脉</span>
+        <span>左键旋转 · 右键平移 · 滚轮缩放 · 单击钻探取样</span>
+      </div>
+    </section>
+
+    <aside>
+      <section id="review" hidden>
+        <h2>样板验收点</h2>
+        <div id="review-stations" class="station-grid"></div>
+        <p id="review-reading" class="muted"></p>
+      </section>
+
+      <section class="theme-sec">
+        <h2>地形分类与设色</h2>
+        <label class="select-label" for="theme-mode">三维地表着色主题</label>
+        <select id="theme-mode">
+          <option value="0">成因地貌九分类（默认审核）</option>
+          <option value="1">三维岩土与下伏基岩材料</option>
+          <option value="2">松散覆土厚度（可坍塌挖掘层）</option>
+          <option value="3">坡度分级与硬棱岩崖折角检查</option>
+          <option value="4">纯净裸床几何光影（查平滑度）</option>
+        </select>
+
+        <div class="check-row">
+          <label><input id="solid-classes" type="checkbox"> 用实色检查分类</label>
+          <label><input id="peel-soil" type="checkbox"> 剥离松土直看基岩面</label>
+        </div>
+        <div class="check-row">
+          <label><input id="show-contours" type="checkbox" checked> 自适应等高线</label>
+          <label><input id="show-breaklines" type="checkbox"> 硬岩山崖折线</label>
+          <label><input id="show-channels" type="checkbox"> 地形河网线</label>
+        </div>
+
+        <div class="class-header">
+          <span>地表成因地貌（可独立开关与定位）</span>
+          <button id="all-landforms" class="mini" hidden>全部显示</button>
+        </div>
+        <div id="landform-list" class="landform-list"></div>
+      </section>
+
+      <section class="subsurface-sec">
+        <h2>地下结构与三维剖切</h2>
+        <label class="range-row" for="alpha">
+          <span>地表透明度（透视地下溶洞与潜水面）</span>
+          <output id="alpha-value">0%</output>
+        </label>
+        <input type="range" id="alpha" min="0" max="92" value="0" step="1">
+
+        <div class="sub-layers">
+          <label><input id="show-bottom" type="checkbox" checked><i class="swatch keel"></i> 空岛临空崖壁与倒锥浮石底壳</label>
+          <label><input id="show-cav-0" type="checkbox" checked><i class="swatch karst"></i> 天然石灰岩溶洞与地下暗河</label>
+          <label><input id="show-cav-1" type="checkbox" checked><i class="swatch vein"></i> 构造断层裂隙与热液富金属矿脉</label>
+          <label><input id="show-cav-2" type="checkbox" checked><i class="swatch void"></i> 深部浮石骨架巨型空腔</label>
+          <label><input id="show-wt" type="checkbox"><i class="swatch wt"></i> 地下连续潜水面（饱水顶界）</label>
+        </div>
+
+        <div class="cut-box">
+          <label class="select-label" for="cut-mode">三维地质实时剖切墙</label>
+          <select id="cut-mode">
+            <option value="0">不剖切（完整三维空岛实体）</option>
+            <option value="1">南北推拉剖切（看东西向三维地层墙）</option>
+            <option value="2">东西推拉剖切（看南北向三维地层墙）</option>
+            <option value="3">两点自选剖切（在岛上点选 A、B 切开）</option>
+          </select>
+          <div id="cut-controls" hidden>
+            <div class="cut-slider-row" id="cut-slider-wrap">
+              <label class="range-row" for="cut-pos">
+                <span>剖切面推进位置</span>
+                <output id="cut-pos-val">50%</output>
+              </label>
+              <input type="range" id="cut-pos" min="8" max="92" value="50" step="1">
+            </div>
+            <div class="cut-actions">
+              <button id="cut-flip" class="mini">反转保留侧</button>
+              <button id="cut-pick-ab" class="mini" hidden>重新点选 A-B</button>
+              <span id="cut-status" class="muted"></span>
+            </div>
+            <canvas id="section-preview" width="320" height="148" aria-label="同步二维地质剖面图"></canvas>
+          </div>
+        </div>
+      </section>
+
+      <section id="probe-sec" aria-live="polite">
+        <h2>三维地表与钻孔柱状取样</h2>
+        <p id="probe-summary" class="muted">在左侧三维岛体上单击任意位置，读取地貌分类、松土坍塌角及从地表直达空岛底壳的完整岩层序列。</p>
+        <dl id="probe-metrics" class="metrics" hidden>
+          <div><dt>地表高程 / 坡度</dt><dd id="pm-ground"></dd></div>
+          <div><dt>松散覆土 / 休止角</dt><dd id="pm-soil"></dd></div>
+          <div><dt>潜水位 / 埋深</dt><dd id="pm-wt"></dd></div>
+          <div><dt>浮石底壳 / 总厚</dt><dd id="pm-bottom"></dd></div>
+        </dl>
+        <div id="borehole-bars" class="borehole-list" hidden></div>
+      </section>
+
+      <section class="cavity-sec">
+        <h2>天然地下空间巡检</h2>
+        <p id="cavity-counts" class="muted">正在统计地下三维空间…</p>
+        <button id="find-cavity" class="primary" disabled>
+          <span>定位一处地下溶洞 / 暗河 / 矿脉</span><b aria-hidden="true">↗</b>
+        </button>
+        <label class="select-label" for="cavity-select">选择地下空间</label>
+        <select id="cavity-select" disabled><option value="">全岛概览（不锁定单处空腔）</option></select>
+        <div id="cavity-detail" hidden>
+          <div class="pipe-title"><h3 id="cav-title"></h3><span id="cav-kind" class="tag-pill"></span></div>
+          <dl class="metrics">
+            <div><dt>空间延伸长度</dt><dd id="cav-len"></dd></div>
+            <div><dt>最大洞跨 / 脉宽</dt><dd id="cav-span"></dd></div>
+            <div><dt>距地表平均埋深</dt><dd id="cav-burial"></dd></div>
+            <div><dt>暗河流量 / 积水</dt><dd id="cav-flow"></dd></div>
+          </dl>
+          <p id="cav-note" class="muted"></p>
+        </div>
+      </section>
+
+      <section class="source">
+        <h2>数据来源与三维指标</h2>
+        <p id="provenance"></p>
+        <div id="mat-legend" class="mat-key-grid"></div>
+      </section>
+    </aside>
+  </div>
+</main>
+</body>
+</html>
