@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "skyisle/island/bank_curve.hpp"
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
@@ -443,6 +444,13 @@ void bind_local_watershed(nb::module_& module) {
                 nb::gil_scoped_release release;
                 mapped = local_map_passages(mesh, cfg, specific_yield, ground_speed_m_s);
             }
+            return mapped_passages_dict(mapped);
+        })
+        .def("curve_passages",[](const LocalMesh& target,const LocalMesh& source,nb::handle parent,nb::handle config,
+                                 double specific_yield,double ground_speed_m_s){
+            Config tmp;const auto& cfg=cfg_of(config,tmp);const auto faces=anyvec<int>(parent);
+            LocalMappedPassages mapped;
+            {nb::gil_scoped_release release;mapped=bank_curve_passages(source,target,faces,cfg,specific_yield,ground_speed_m_s);}
             return mapped_passages_dict(mapped);
         })
         .def("project_watershed", [](const LocalMesh& target, const LocalMesh& source, nb::handle config,

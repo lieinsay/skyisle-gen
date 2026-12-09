@@ -123,6 +123,22 @@ void assemble_local_fans(LocalMesh& m,const std::vector<int>& centers) {
             cell.area+=area;
         }
     }
+    assemble_local_edges(m);
+    std::map<std::pair<int,int>,LocalFace> face_map;
+    for(size_t k=0;k<m.cells.size();++k) {
+        const auto&cell=m.cells[k];for(size_t j=0;j<cell.vertices.size();++j) {
+            const int u=cell.vertices[j],v=cell.vertices[(j+1)%cell.vertices.size()];const auto key=std::minmax(u,v);
+            auto it=face_map.find(key);if(it==face_map.end())face_map[key]={int(k),-1,u,v,0,0};else it->second.b=int(k);
+        }
+    }
+    for(auto&entry:face_map) {
+        auto f=entry.second;const auto&u=m.nodes[f.u];const auto&v=m.nodes[f.v];f.length=std::hypot(u.x-v.x,u.z-v.z);
+        const auto&a=m.cells[f.a];f.distance=f.b>=0?std::hypot(a.x-m.cells[f.b].x,a.z-m.cells[f.b].z):std::hypot(a.x-(u.x+v.x)*.5,a.z-(u.z+v.z)*.5);
+        m.faces.push_back(f);
+    }
+}
+void assemble_local_edges(LocalMesh& m) {
+    if(!m.edges.empty())throw std::invalid_argument("local mesh: edges already assembled");
     struct EdgeBuild {int a,b,count=0;double area=0;};std::map<std::pair<int,int>,EdgeBuild> edge_map;
     for(const auto&t:m.triangles)for(auto e:{std::minmax(t.a,t.b),std::minmax(t.b,t.c),std::minmax(t.c,t.a)}) {
         auto&b=edge_map[e];b.a=e.first;b.b=e.second;++b.count;b.area+=t.area;
@@ -136,18 +152,6 @@ void assemble_local_fans(LocalMesh& m,const std::vector<int>& centers) {
     }
     std::partial_sum(m.offsets.begin(),m.offsets.end(),m.offsets.begin());m.adjacent.resize(m.offsets.back());m.edge_index.resize(m.offsets.back());auto cursor=m.offsets;
     for(size_t k=0;k<m.edges.size();++k) {const auto&e=m.edges[k];for(auto p:{std::pair<int,int>{e.a,e.b},{e.b,e.a}}) {const int at_=cursor[p.first]++;m.adjacent[at_]=p.second;m.edge_index[at_]=int(k);}}
-    std::map<std::pair<int,int>,LocalFace> face_map;
-    for(size_t k=0;k<m.cells.size();++k) {
-        const auto&cell=m.cells[k];for(size_t j=0;j<cell.vertices.size();++j) {
-            const int u=cell.vertices[j],v=cell.vertices[(j+1)%cell.vertices.size()];const auto key=std::minmax(u,v);
-            auto it=face_map.find(key);if(it==face_map.end())face_map[key]={int(k),-1,u,v,0,0};else it->second.b=int(k);
-        }
-    }
-    for(auto&entry:face_map) {
-        auto f=entry.second;const auto&u=m.nodes[f.u];const auto&v=m.nodes[f.v];f.length=std::hypot(u.x-v.x,u.z-v.z);
-        const auto&a=m.cells[f.a];f.distance=f.b>=0?std::hypot(a.x-m.cells[f.b].x,a.z-m.cells[f.b].z):std::hypot(a.x-(u.x+v.x)*.5,a.z-(u.z+v.z)*.5);
-        m.faces.push_back(f);
-    }
 }
 LocalMesh local_hydraulic_mesh(const LocalMesh&source,const std::vector<int>&portal_nodes) {
     LocalMesh out=source;out.cells.clear();out.faces.clear();out.hydraulic=true;
