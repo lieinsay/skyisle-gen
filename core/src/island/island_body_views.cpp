@@ -1,0 +1,2154 @@
+#include "skyisle/island/island_body_3d.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <numeric>
+#include <queue>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace skyisle::island {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kLakeThresholdM2 = 80000.0; // Cowardin 8 公顷湖泊面积档
+
+double now_ms_views() {
+    using namespace std::chrono;
+    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+}
+
+inline uint64_t hash_2d_views(int64_t ix, int64_t iz, uint64_t salt) {
+    uint64_t h = salt ^ (uint64_t(ix) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(iz) * 0xBF58476D1CE4E5B9ull);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27;
+    h *= 0x94D049BB133111EBull;
+    h ^= h >> 31;
+    return h;
+}
+
+inline double hash_unit_views(uint64_t h) {
+    return double(h >> 11) * (1.0 / 9007199254740992.0);
+}
+
+inline void bspline_w4(double t, double w[4], double dw[4]) {
+    const double t2 = t * t, t3 = t2 * t;
+    const double omt = 1.0 - t, omt2 = omt * omt, omt3 = omt2 * omt;
+    w[0] = omt3 / 6.0;
+    w[1] = (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0;
+    w[2] = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0;
+    w[3] = t3 / 6.0;
+    dw[0] = -0.5 * omt2;
+    dw[1] = 1.5 * t2 - 2.0 * t;
+    dw[2] = -1.5 * t2 + t + 0.5;
+    dw[3] = 0.5 * t2;
+}
+
+double eval_coast_fast(const IslandBody3D& body, double x, double z, double* dx_out = nullptr, double* dz_out = nullptr) {
+    const double u = std::clamp((x - body.x0_m) / body.spacing_m, 1.0, std::max(1.0, double(body.cols - 3) - 1e-7));
+    const double v = std::clamp((z - body.z0_m) / body.spacing_m, 1.0, std::max(1.0, double(body.rows - 3) - 1e-7));
+    const int j0 = int(std::floor(u)) - 1;
+    const int i0 = int(std::floor(v)) - 1;
+    double wx[4], dwx[4], wz[4], dwz[4];
+    bspline_w4(u - std::floor(u), wx, dwx);
+    bspline_w4(v - std::floor(v), wz, dwz);
+    double val = 0.0, gx = 0.0, gz = 0.0;
+    for (int di = 0; di < 4; ++di) {
+        const int r = std::clamp(i0 + di, 0, body.rows - 1);
+        const float* row = body.ctrl_coast_m.data() + size_t(r) * body.cols;
+        double rv = 0.0, rdx = 0.0;
+        for (int dj = 0; dj < 4; ++dj) {
+            const int c = std::clamp(j0 + dj, 0, body.cols - 1);
+            const double f = double(row[c]);
+            rv += wx[dj] * f;
+            rdx += dwx[dj] * f;
+        }
+        val += wz[di] * rv;
+        gx += wz[di] * rdx;
+        gz += dwz[di] * rv;
+    }
+    if (dx_out) *dx_out = gx / body.spacing_m;
+    if (dz_out) *dz_out = gz / body.spacing_m;
+    return val;
+}
+
+uint8_t lith_to_submat(uint8_t li) {
+    switch (li) {
+        case LI_LIME: return SUB_LIMESTONE;
+        case LI_MARL: return SUB_MARL;
+        case LI_GABBRO: return SUB_GABBRO;
+        case LI_SERP: return SUB_SERPENTINITE;
+        default: return SUB_PUMICE;
+    }
+}
+
+uint8_t classify_vertex_landform(const ContinuousSurfaceSample& s, bool hard_v) {
+    if (s.zone == 1) return LF_CHANNEL_BED;
+    if (s.zone == 3) return LF_LAKE_BASIN;
+    if ((hard_v && s.slope_deg >= 24.5 && s.soil_m < 0.18) || (s.slope_deg >= 26.5 && s.soil_m < 0.16)) {
+        return LF_BARE_CLIFF;
+    }
+    if (s.coast_dist_m < 42.0) return LF_COASTAL_RIM;
+    if (s.zone == 2 || (s.alluvium_m >= 0.14 && s.slope_deg < 11.5)) return LF_ALLUVIAL_VALLEY;
+    if (s.surface_mat == SUB_TALUS || (s.talus_m >= 0.10 && s.slope_deg >= 18.0) ||
+        (s.slope_deg >= 19.5 && s.slope_deg < 26.5 && s.soil_m >= 0.09 && s.soil_m < 0.36)) {
+        return LF_TALUS_SLOPE;
+    }
+    if (s.soil_m < 0.09) return LF_ROCK_RIDGE;
+    if (s.slope_deg >= 7.5) return LF_REGOLITH_SLOPE;
+    return LF_GENTLE_PLATEAU;
+}
+
+struct Pt2 {
+    double x = 0.0, z = 0.0;
+    uint8_t hard = 0;
+};
+
+struct TriWork {
+    int32_t a = 0, b = 0, c = 0;
+    bool bad = false;
+};
+
+struct EKey {
+    int32_t u = 0, v = 0;
+    bool operator==(const EKey& o) const { return u == o.u && v == o.v; }
+};
+
+struct EKeyHash {
+    size_t operator()(const EKey& e) const {
+        return (size_t(uint32_t(e.u)) << 32) ^ size_t(uint32_t(e.v));
+    }
+};
+
+inline EKey uedge(int32_t a, int32_t b) { return a < b ? EKey{a, b} : EKey{b, a}; }
+
+inline double orient2(double ax, double az, double bx, double bz, double cx, double cz) {
+    return (bx - ax) * (cz - az) - (bz - az) * (cx - ax);
+}
+
+inline bool in_cc_ccw(const Pt2& a, const Pt2& b, const Pt2& c, const Pt2& p) {
+    const double ax = a.x - p.x, az = a.z - p.z;
+    const double bx = b.x - p.x, bz = b.z - p.z;
+    const double cx = c.x - p.x, cz = c.z - p.z;
+    const double a2 = ax * ax + az * az, b2 = bx * bx + bz * bz, c2 = cx * cx + cz * cz;
+    const double det = ax * (bz * c2 - cz * b2) - az * (bx * c2 - cx * b2) + a2 * (bx * cz - cx * bz);
+    return det > 1e-11;
+}
+
+inline bool seg_cross(const Pt2& p1, const Pt2& p2, const Pt2& q1, const Pt2& q2) {
+    const double o1 = orient2(p1.x, p1.z, p2.x, p2.z, q1.x, q1.z);
+    const double o2 = orient2(p1.x, p1.z, p2.x, p2.z, q2.x, q2.z);
+    const double o3 = orient2(q1.x, q1.z, q2.x, q2.z, p1.x, p1.z);
+    const double o4 = orient2(q1.x, q1.z, q2.x, q2.z, p2.x, p2.z);
+    return (o1 * o2 < -1e-12) && (o3 * o4 < -1e-12);
+}
+
+std::vector<std::array<int32_t, 3>> cdt_tile(const std::vector<Pt2>& raw_pts,
+                                             const std::vector<std::array<int32_t, 2>>& constraints) {
+    const int32_t n = int32_t(raw_pts.size());
+    if (n < 3) return {};
+
+    double xmin = raw_pts[0].x, xmax = raw_pts[0].x, zmin = raw_pts[0].z, zmax = raw_pts[0].z;
+    for (const auto& p : raw_pts) {
+        xmin = std::min(xmin, p.x); xmax = std::max(xmax, p.x);
+        zmin = std::min(zmin, p.z); zmax = std::max(zmax, p.z);
+    }
+    const double cx = 0.5 * (xmin + xmax), cz = 0.5 * (zmin + zmax);
+    const double sc = 2.0 / std::max(1.0, std::max(xmax - xmin, zmax - zmin));
+
+    std::vector<Pt2> pts(n + 3);
+    for (int32_t i = 0; i < n; ++i) {
+        pts[i] = {(raw_pts[i].x - cx) * sc, (raw_pts[i].z - cz) * sc, raw_pts[i].hard};
+    }
+    pts[n] = {-4.0, -4.0, 0};
+    pts[n + 1] = {4.0, -4.0, 0};
+    pts[n + 2] = {0.0, 4.5, 0};
+
+    std::vector<TriWork> tris;
+    tris.reserve(size_t(n) * 2 + 16);
+    tris.push_back({n, n + 1, n + 2, false});
+    std::vector<std::pair<int32_t, int32_t>> poly;
+    poly.reserve(64);
+
+    for (int32_t pi = 0; pi < n; ++pi) {
+        const Pt2& pt = pts[pi];
+        poly.clear();
+        for (auto& t : tris) {
+            if (t.bad) continue;
+            if (in_cc_ccw(pts[t.a], pts[t.b], pts[t.c], pt)) {
+                t.bad = true;
+                poly.push_back({t.a, t.b});
+                poly.push_back({t.b, t.c});
+                poly.push_back({t.c, t.a});
+            }
+        }
+        for (size_t i = 0; i < poly.size(); ++i) {
+            if (poly[i].first < 0) continue;
+            bool shared = false;
+            for (size_t j = i + 1; j < poly.size(); ++j) {
+                if (poly[j].first < 0) continue;
+                if ((poly[i].first == poly[j].second && poly[i].second == poly[j].first) ||
+                    (poly[i].first == poly[j].first && poly[i].second == poly[j].second)) {
+                    poly[j].first = -1;
+                    shared = true;
+                }
+            }
+            if (shared) poly[i].first = -1;
+        }
+        tris.erase(std::remove_if(tris.begin(), tris.end(), [](const TriWork& t) { return t.bad; }), tris.end());
+        for (const auto& e : poly) {
+            if (e.first < 0) continue;
+            const double a2 = orient2(pts[e.first].x, pts[e.first].z, pts[e.second].x, pts[e.second].z, pt.x, pt.z);
+            if (std::abs(a2) <= 1e-14) continue;
+            if (a2 > 0.0) tris.push_back({e.first, e.second, pi, false});
+            else tris.push_back({e.second, e.first, pi, false});
+        }
+    }
+
+    std::vector<std::array<int32_t, 3>> out;
+    out.reserve(tris.size());
+    for (const auto& t : tris) {
+        if (t.a >= n || t.b >= n || t.c >= n) continue;
+        out.push_back({t.a, t.b, t.c});
+    }
+    if (constraints.empty() || out.empty()) return out;
+
+    std::unordered_map<EKey, std::array<int32_t, 2>, EKeyHash> edge_tris;
+    edge_tris.reserve(out.size() * 2);
+    auto reg = [&](int32_t ti) {
+        const auto& tr = out[ti];
+        for (int s = 0; s < 3; ++s) {
+            const EKey ek = uedge(tr[s], tr[(s + 1) % 3]);
+            auto it = edge_tris.find(ek);
+            if (it == edge_tris.end()) edge_tris[ek] = {ti, -1};
+            else if (it->second[0] < 0) it->second[0] = ti;
+            else if (it->second[1] < 0 && it->second[0] != ti) it->second[1] = ti;
+        }
+    };
+    auto unreg = [&](int32_t ti) {
+        const auto& tr = out[ti];
+        for (int s = 0; s < 3; ++s) {
+            const EKey ek = uedge(tr[s], tr[(s + 1) % 3]);
+            auto it = edge_tris.find(ek);
+            if (it == edge_tris.end()) continue;
+            if (it->second[0] == ti) { it->second[0] = it->second[1]; it->second[1] = -1; }
+            else if (it->second[1] == ti) it->second[1] = -1;
+            if (it->second[0] < 0) edge_tris.erase(it);
+        }
+    };
+    for (int32_t ti = 0; ti < int32_t(out.size()); ++ti) reg(ti);
+
+    for (const auto& ce : constraints) {
+        const int32_t u = ce[0], v = ce[1];
+        if (u < 0 || v < 0 || u >= n || v >= n || u == v) continue;
+        if (edge_tris.find(uedge(u, v)) != edge_tris.end()) continue;
+        std::deque<EKey> q;
+        for (const auto& kv : edge_tris) {
+            if (kv.first.u == u || kv.first.u == v || kv.first.v == u || kv.first.v == v) continue;
+            if (kv.second[0] >= 0 && kv.second[1] >= 0 && seg_cross(pts[u], pts[v], pts[kv.first.u], pts[kv.first.v])) {
+                q.push_back(kv.first);
+            }
+        }
+        int guard = 0;
+        const int max_flips = int(q.size()) * 8 + 32;
+        while (!q.empty() && guard++ < max_flips) {
+            const EKey ek = q.front();
+            q.pop_front();
+            auto it = edge_tris.find(ek);
+            if (it == edge_tris.end() || it->second[0] < 0 || it->second[1] < 0) continue;
+            if (!seg_cross(pts[u], pts[v], pts[ek.u], pts[ek.v])) continue;
+            const int32_t t0 = it->second[0], t1 = it->second[1];
+            auto opp = [&](const std::array<int32_t, 3>& tr, int32_t a, int32_t b) -> int32_t {
+                for (int32_t w : tr) if (w != a && w != b) return w;
+                return -1;
+            };
+            const int32_t w0 = opp(out[t0], ek.u, ek.v), w1 = opp(out[t1], ek.u, ek.v);
+            if (w0 < 0 || w1 < 0 || w0 == w1) continue;
+            const double c1 = orient2(pts[w0].x, pts[w0].z, pts[w1].x, pts[w1].z, pts[ek.u].x, pts[ek.u].z);
+            const double c2 = orient2(pts[w0].x, pts[w0].z, pts[w1].x, pts[w1].z, pts[ek.v].x, pts[ek.v].z);
+            if (c1 * c2 >= -1e-13) { q.push_back(ek); continue; }
+            unreg(t0); unreg(t1);
+            if (c1 > 0.0) { out[t0] = {w0, w1, ek.u}; out[t1] = {w1, w0, ek.v}; }
+            else { out[t0] = {w1, w0, ek.u}; out[t1] = {w0, w1, ek.v}; }
+            reg(t0); reg(t1);
+            const EKey nek = uedge(w0, w1);
+            if (!(nek == uedge(u, v)) && w0 != u && w0 != v && w1 != u && w1 != v &&
+                seg_cross(pts[u], pts[v], pts[w0], pts[w1])) {
+                q.push_back(nek);
+            }
+        }
+    }
+    return out;
+}
+
+// Liang-Barsky 精确线段裁剪到瓦片闭区间 [west, east] × [north, south]
+bool clip_segment_to_box(double x0, double z0, double x1, double z1,
+                         double west, double north, double east, double south,
+                         double& cx0, double& cz0, double& cx1, double& cz1) {
+    const double dx = x1 - x0, dz = z1 - z0;
+    double t0 = 0.0, t1 = 1.0;
+    auto clip_edge = [&](double p, double q) -> bool {
+        if (std::abs(p) < 1e-15) return q >= -1e-9;
+        const double r = q / p;
+        if (p < 0.0) {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        } else {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    };
+    if (!clip_edge(-dx, x0 - west)) return false;
+    if (!clip_edge(dx, east - x0)) return false;
+    if (!clip_edge(-dz, z0 - north)) return false;
+    if (!clip_edge(dz, south - z0)) return false;
+    if (t1 < t0) return false;
+    cx0 = std::clamp(x0 + t0 * dx, west, east);
+    cz0 = std::clamp(z0 + t0 * dz, north, south);
+    cx1 = std::clamp(x0 + t1 * dx, west, east);
+    cz1 = std::clamp(z0 + t1 * dz, north, south);
+    return std::hypot(cx1 - cx0, cz1 - cz0) > 0.08;
+}
+
+inline double quant32(double v) {
+    return double(std::llround(v * 32.0)) * (1.0 / 32.0);
+}
+
+inline uint64_t qkey_xz(double x, double z) {
+    const int64_t qx = std::llround(x * 32.0);
+    const int64_t qz = std::llround(z * 32.0);
+    return (uint64_t(uint32_t(qx)) << 32) | uint64_t(uint32_t(qz));
+}
+
+struct WorldFeatureSeg {
+    double x0 = 0.0, z0 = 0.0, x1 = 0.0, z1 = 0.0;
+    uint8_t hard = 0;
+    uint8_t constrain = 1;
+    int32_t reach_id = -1;
+    int32_t station_id = -1;
+};
+
+// Marching-Squares 抽取并牛顿投影精确 coast_dist_m == 0 光滑闭合外海岸线
+std::vector<WorldFeatureSeg> extract_coastline_segments(const IslandBody3D& body) {
+    const double gs = 25.0;
+    const double x_lo = body.x0_m + body.spacing_m;
+    const double z_lo = body.z0_m + body.spacing_m;
+    const double x_hi = body.x0_m + (body.cols - 2) * body.spacing_m;
+    const double z_hi = body.z0_m + (body.rows - 2) * body.spacing_m;
+    const int gcols = std::max(4, int(std::ceil((x_hi - x_lo) / gs)) + 1);
+    const int grows = std::max(4, int(std::ceil((z_hi - z_lo) / gs)) + 1);
+
+    std::vector<double> fval(size_t(grows) * size_t(gcols));
+    for (int r = 0; r < grows; ++r) {
+        const double z = z_lo + r * gs;
+        for (int c = 0; c < gcols; ++c) {
+            fval[size_t(r) * gcols + c] = eval_coast_fast(body, x_lo + c * gs, z);
+        }
+    }
+
+    auto interp = [&](double x1, double z1, double v1, double x2, double z2, double v2) -> std::array<double, 2> {
+        const double d = v2 - v1;
+        const double t = std::abs(d) > 1e-9 ? std::clamp(-v1 / d, 0.01, 0.99) : 0.5;
+        double px = x1 + t * (x2 - x1), pz = z1 + t * (z2 - z1);
+        double gx = 0.0, gz = 0.0;
+        const double fv = eval_coast_fast(body, px, pz, &gx, &gz);
+        const double g2 = gx * gx + gz * gz;
+        if (g2 > 1e-6) {
+            const double step = std::clamp(fv / g2, -6.0, 6.0);
+            px -= step * gx;
+            pz -= step * gz;
+        }
+        return {quant32(px), quant32(pz)};
+    };
+
+    std::vector<WorldFeatureSeg> out;
+    out.reserve(4096);
+    for (int r = 0; r + 1 < grows; ++r) {
+        for (int c = 0; c + 1 < gcols; ++c) {
+            const double v00 = fval[size_t(r) * gcols + c];
+            const double v10 = fval[size_t(r) * gcols + c + 1];
+            const double v11 = fval[size_t(r + 1) * gcols + c + 1];
+            const double v01 = fval[size_t(r + 1) * gcols + c];
+            const int mask = (v00 >= 0.0 ? 1 : 0) | (v10 >= 0.0 ? 2 : 0) | (v11 >= 0.0 ? 4 : 0) | (v01 >= 0.0 ? 8 : 0);
+            if (mask == 0 || mask == 15) continue;
+            const double x0 = x_lo + c * gs, x1 = x0 + gs;
+            const double z0 = z_lo + r * gs, z1 = z0 + gs;
+            std::array<double, 2> e[4];
+            if ((v00 >= 0.0) != (v10 >= 0.0)) e[0] = interp(x0, z0, v00, x1, z0, v10);
+            if ((v10 >= 0.0) != (v11 >= 0.0)) e[1] = interp(x1, z0, v10, x1, z1, v11);
+            if ((v01 >= 0.0) != (v11 >= 0.0)) e[2] = interp(x0, z1, v01, x1, z1, v11);
+            if ((v00 >= 0.0) != (v01 >= 0.0)) e[3] = interp(x0, z0, v00, x0, z1, v01);
+            auto push = [&](int a, int b) {
+                if (std::hypot(e[a][0] - e[b][0], e[a][1] - e[b][1]) > 0.35) {
+                    out.push_back({e[a][0], e[a][1], e[b][0], e[b][1], 0, 1, -1, -1});
+                }
+            };
+            switch (mask) {
+                case 1: case 14: push(3, 0); break;
+                case 2: case 13: push(0, 1); break;
+                case 3: case 12: push(3, 1); break;
+                case 4: case 11: push(1, 2); break;
+                case 5: push(3, 2); push(0, 1); break;
+                case 6: case 9: push(0, 2); break;
+                case 7: case 8: push(3, 2); break;
+                case 10: push(3, 0); push(1, 2); break;
+                default: break;
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile_size_m) const {
+    const double t0_ms = now_ms_views();
+    WholeIslandBase3D base;
+    if (rows < 4 || cols < 4) return base;
+
+    const double tile_m = std::clamp(tile_size_m, 256.0, 1024.0);
+    const double domain_w = x0_m;
+    const double domain_n = z0_m;
+    const double domain_e = x0_m + (cols - 1) * spacing_m;
+    const double domain_s = z0_m + (rows - 1) * spacing_m;
+    const int tcols = std::max(1, int(std::ceil((domain_e - domain_w) / tile_m)));
+    const int trows = std::max(1, int(std::ceil((domain_s - domain_n) / tile_m)));
+    const int ntiles = trows * tcols;
+
+    // 1. 汇集全岛统一世界特征线段（外海岸线、5 道河槽流线、非凸湖岸闭合环、硬岩山崖折线），按瓦片桶精确裁剪
+    std::vector<std::vector<WorldFeatureSeg>> tile_segs(ntiles);
+    auto register_seg = [&](const WorldFeatureSeg& seg) {
+        const double xlo = std::min(seg.x0, seg.x1) - 0.1, xhi = std::max(seg.x0, seg.x1) + 0.1;
+        const double zlo = std::min(seg.z0, seg.z1) - 0.1, zhi = std::max(seg.z0, seg.z1) + 0.1;
+        const int c0 = std::clamp(int(std::floor((xlo - domain_w) / tile_m)), 0, tcols - 1);
+        const int c1 = std::clamp(int(std::floor((xhi - domain_w) / tile_m)), 0, tcols - 1);
+        const int r0 = std::clamp(int(std::floor((zlo - domain_n) / tile_m)), 0, trows - 1);
+        const int r1 = std::clamp(int(std::floor((zhi - domain_n) / tile_m)), 0, trows - 1);
+        for (int r = r0; r <= r1; ++r) {
+            for (int c = c0; c <= c1; ++c) {
+                tile_segs[r * tcols + c].push_back(seg);
+            }
+        }
+    };
+
+    for (const auto& cs : extract_coastline_segments(*this)) register_seg(cs);
+
+    // 平行顺流河道折线：主河与宽河（>=8.5m）完整 5 流线 8m 步距，窄小溪涧（<8.5m）采用 3 流线（深泓+左右槽肩）16m 步距，兼顾全岛 60FPS 与深潭弯道高精度
+    for (size_t r = 0; r < reaches.size(); ++r) {
+        const auto& st = reaches[r].stations;
+        if (st.size() < 2) continue;
+        const bool full_lanes = reaches[r].is_main_stem || st.back().w_bf_m >= 8.5;
+        for (int lane = 0; lane < 5; ++lane) {
+            if (!full_lanes && (lane == 1 || lane == 2)) continue;
+            bool has_prev = false;
+            double px = 0.0, pz = 0.0;
+            int32_t prev_sid = 0;
+            for (size_t i = 0; i < st.size(); ++i) {
+                if (!full_lanes && i > 0 && i + 1 < st.size() && (i & 1)) continue;
+                const auto& a = st[i];
+                const double nx = -a.tz, nz = a.tx;
+                const double hw = 0.5 * a.w_bf_m;
+                const double asym = a.asymmetry * hw;
+                double n_off = 0.0;
+                uint8_t is_hard = 0;
+                if (lane == 0) n_off = asym;
+                else if (lane == 1) n_off = 0.5 * (asym - hw);
+                else if (lane == 2) n_off = 0.5 * (asym + hw);
+                else if (lane == 3) { n_off = -hw; is_hard = a.hard_right ? 1 : 0; }
+                else { n_off = hw; is_hard = a.hard_left ? 1 : 0; }
+                const double qx = quant32(a.x + nx * n_off);
+                const double qz = quant32(a.z + nz * n_off);
+                if (has_prev && std::hypot(qx - px, qz - pz) > 0.35) {
+                    const uint8_t constrain = (lane == 0 || lane >= 3) ? 1 : 0;
+                    register_seg({px, pz, qx, qz, is_hard, constrain,
+                                  lane == 0 ? int32_t(r) : -1, lane == 0 ? prev_sid : -1});
+                }
+                px = qx; pz = qz; prev_sid = int32_t(i); has_prev = true;
+            }
+        }
+    }
+
+    // 非凸湖泊岸线环及内外法向缓冲点
+    for (const auto& lk : lakes) {
+        for (const auto& loop : lk.shore_loops) {
+            const size_t nsh = loop.size();
+            if (nsh < 5) continue;
+            const bool closed = std::hypot(loop.front()[0] - loop.back()[0], loop.front()[1] - loop.back()[1]) < 45.0;
+            const size_t lim = closed ? nsh : (nsh - 1);
+            for (double shift : {0.0, -7.5, 7.5}) {
+                for (size_t i = 0; i < lim; ++i) {
+                    const auto& p0 = loop[i];
+                    const auto& p1 = loop[(i + 1) % nsh];
+                    const double dx = p1[0] - p0[0], dz = p1[1] - p0[1];
+                    const double d = std::hypot(dx, dz);
+                    if (d < 0.4) continue;
+                    const double nx = -dz / d, nz = dx / d;
+                    const double ax = quant32(p0[0] + shift * nx), az = quant32(p0[1] + shift * nz);
+                    const double bx = quant32(p1[0] + shift * nx), bz = quant32(p1[1] + shift * nz);
+                    register_seg({ax, az, bx, bz, 0, uint8_t(shift == 0.0 ? 1 : 0), -1, -1});
+                }
+            }
+        }
+    }
+
+    // 硬岩山崖/岩脊特征折线
+    for (const auto& bl : breaklines) {
+        for (size_t i = 0; i + 1 < bl.pts.size(); ++i) {
+            const double ax = quant32(bl.pts[i][0]), az = quant32(bl.pts[i][2]);
+            const double bx = quant32(bl.pts[i + 1][0]), bz = quant32(bl.pts[i + 1][2]);
+            if (std::hypot(bx - ax, bz - az) > 0.35) {
+                register_seg({ax, az, bx, bz, 1, 1, -1, -1});
+            }
+        }
+    }
+
+    // 2. 多线程并行剖分全岛 512m 瓦片（共享边界先做纯一维确定性去重，保证跨瓦片 100% 严丝合缝无裂缝！）
+    struct TileMeshOut {
+        std::vector<Pt2> pts;
+        std::vector<std::array<int32_t, 3>> tris;
+        std::vector<std::array<int32_t, 4>> chan_edges; // (u, v, reach_id, station_id)
+    };
+    std::vector<TileMeshOut> tile_outs(ntiles);
+    std::atomic<int> next_tile{0};
+    const int n_workers = std::clamp(threads, 1, 16);
+
+    auto tile_worker = [&]() {
+        constexpr double kRot = 19.3 * kPi / 180.0;
+        const double cos_r = std::cos(kRot), sin_r = std::sin(kRot);
+
+        while (true) {
+            const int tid = next_tile.fetch_add(1);
+            if (tid >= ntiles) break;
+            const int tr = tid / tcols, tc = tid % tcols;
+            const double west = quant32(domain_w + tc * tile_m);
+            const double north = quant32(domain_n + tr * tile_m);
+            const double east = quant32(west + tile_m);
+            const double south = quant32(north + tile_m);
+
+            // 快速跳过纯虚空瓦片
+            bool maybe_land = !tile_segs[tid].empty();
+            for (int sy = 0; sy <= 4 && !maybe_land; ++sy) {
+                for (int sx = 0; sx <= 4 && !maybe_land; ++sx) {
+                    if (eval_coast_fast(*this, west + 0.25 * sx * tile_m, north + 0.25 * sy * tile_m) > -35.0) {
+                        maybe_land = true;
+                    }
+                }
+            }
+            if (!maybe_land) continue;
+
+            struct ClippedSeg {
+                double x0, z0, x1, z1;
+                uint8_t hard, constrain;
+                int32_t reach_id, station_id;
+            };
+            std::vector<ClippedSeg> clipped;
+            clipped.reserve(tile_segs[tid].size());
+
+            // 四条边界上的一维候选坐标列表：[0] x=west, [1] x=east, [2] z=north, [3] z=south
+            std::vector<std::pair<double, uint8_t>> b_west, b_east, b_north, b_south;
+            constexpr double kEdgeStep = 32.0;
+            for (double z = north; z <= south + 1e-6; z = quant32(z + kEdgeStep)) {
+                const double qz = std::min(south, z);
+                b_west.push_back({qz, 0});
+                b_east.push_back({qz, 0});
+            }
+            b_west.push_back({south, 0}); b_east.push_back({south, 0});
+            for (double x = west; x <= east + 1e-6; x = quant32(x + kEdgeStep)) {
+                const double qx = std::min(east, x);
+                b_north.push_back({qx, 0});
+                b_south.push_back({qx, 0});
+            }
+            b_north.push_back({east, 0}); b_south.push_back({east, 0});
+
+            auto check_border_pt = [&](double x, double z, uint8_t hard) {
+                if (std::abs(x - west) < 1e-4) b_west.push_back({z, hard});
+                if (std::abs(x - east) < 1e-4) b_east.push_back({z, hard});
+                if (std::abs(z - north) < 1e-4) b_north.push_back({x, hard});
+                if (std::abs(z - south) < 1e-4) b_south.push_back({x, hard});
+            };
+
+            for (const auto& s : tile_segs[tid]) {
+                double cx0 = 0, cz0 = 0, cx1 = 0, cz1 = 0;
+                if (!clip_segment_to_box(s.x0, s.z0, s.x1, s.z1, west, north, east, south, cx0, cz0, cx1, cz1)) continue;
+                cx0 = quant32(cx0); cz0 = quant32(cz0);
+                cx1 = quant32(cx1); cz1 = quant32(cz1);
+                if (std::hypot(cx1 - cx0, cz1 - cz0) <= 0.12) continue;
+                check_border_pt(cx0, cz0, s.hard);
+                check_border_pt(cx1, cz1, s.hard);
+                clipped.push_back({cx0, cz0, cx1, cz1, s.hard, s.constrain, s.reach_id, s.station_id});
+            }
+
+            TileMeshOut& out = tile_outs[tid];
+            out.pts.reserve(1024);
+            constexpr double kCellHash = 2.0;
+            std::unordered_map<uint64_t, std::vector<int32_t>> ghash;
+            auto bkey = [](int64_t gx, int64_t gz) -> uint64_t {
+                return (uint64_t(uint32_t(gx)) << 32) | uint64_t(uint32_t(gz));
+            };
+            auto insert_raw = [&](double x, double z, uint8_t hard) -> int32_t {
+                const int64_t gx = int64_t(std::floor(x / kCellHash));
+                const int64_t gz = int64_t(std::floor(z / kCellHash));
+                for (int64_t dz = -1; dz <= 1; ++dz) {
+                    for (int64_t dx = -1; dx <= 1; ++dx) {
+                        auto it = ghash.find(bkey(gx + dx, gz + dz));
+                        if (it == ghash.end()) continue;
+                        for (int32_t id : it->second) {
+                            if (std::hypot(out.pts[id].x - x, out.pts[id].z - z) < 1e-3) {
+                                if (hard) out.pts[id].hard = 1;
+                                return id;
+                            }
+                        }
+                    }
+                }
+                const int32_t id = int32_t(out.pts.size());
+                out.pts.push_back({x, z, hard});
+                ghash[bkey(gx, gz)].push_back(id);
+                return id;
+            };
+
+            // 严格一维排序去重插入四条共享边界顶点（相邻瓦片看到同一条边界的输入完全相同，结果逐位一致）
+            auto emit_1d = [&](std::vector<std::pair<double, uint8_t>>& arr, bool fixed_x, double fixed_val) {
+                std::sort(arr.begin(), arr.end(), [](const auto& a, const auto& b) {
+                    if (std::abs(a.first - b.first) > 1e-6) return a.first < b.first;
+                    return a.second > b.second;
+                });
+                double last_v = -1e18;
+                int32_t last_id = -1;
+                for (const auto& item : arr) {
+                    if (item.first - last_v < 0.45) {
+                        if (item.second && last_id >= 0) out.pts[last_id].hard = 1;
+                        continue;
+                    }
+                    last_v = item.first;
+                    last_id = fixed_x ? insert_raw(fixed_val, item.first, item.second)
+                                      : insert_raw(item.first, fixed_val, item.second);
+                }
+            };
+            emit_1d(b_west, true, west);
+            emit_1d(b_east, true, east);
+            emit_1d(b_north, false, north);
+            emit_1d(b_south, false, south);
+            const int32_t border_count = int32_t(out.pts.size());
+
+            auto add_pt = [&](double x, double z, uint8_t hard, double min_d) -> int32_t {
+                x = quant32(std::clamp(x, west, east));
+                z = quant32(std::clamp(z, north, south));
+                const bool on_b = (std::abs(x - west) < 0.46 || std::abs(x - east) < 0.46 ||
+                                   std::abs(z - north) < 0.46 || std::abs(z - south) < 0.46);
+                if (on_b) {
+                    // 吸附到最近的确定性边界点，绝不新增或改动边界顶点集！
+                    int32_t best_id = -1;
+                    double best_d2 = 1e18;
+                    for (int32_t bi = 0; bi < border_count; ++bi) {
+                        const double d2 = (out.pts[bi].x - x) * (out.pts[bi].x - x) + (out.pts[bi].z - z) * (out.pts[bi].z - z);
+                        if (d2 < best_d2) { best_d2 = d2; best_id = bi; }
+                    }
+                    if (best_id >= 0 && hard) out.pts[best_id].hard = 1;
+                    return best_id;
+                }
+                const int64_t gx = int64_t(std::floor(x / kCellHash));
+                const int64_t gz = int64_t(std::floor(z / kCellHash));
+                const int rad = std::max(1, int(std::ceil(min_d / kCellHash)));
+                const double tol2 = min_d * min_d;
+                for (int64_t dz = -rad; dz <= rad; ++dz) {
+                    for (int64_t dx = -rad; dx <= rad; ++dx) {
+                        auto it = ghash.find(bkey(gx + dx, gz + dz));
+                        if (it == ghash.end()) continue;
+                        for (int32_t id : it->second) {
+                            const double d2 = (out.pts[id].x - x) * (out.pts[id].x - x) + (out.pts[id].z - z) * (out.pts[id].z - z);
+                            if (d2 < tol2) {
+                                if (hard) out.pts[id].hard = 1;
+                                return id;
+                            }
+                        }
+                    }
+                }
+                const int32_t id = int32_t(out.pts.size());
+                out.pts.push_back({x, z, hard});
+                ghash[bkey(gx, gz)].push_back(id);
+                return id;
+            };
+
+            std::vector<std::array<int32_t, 2>> constraints;
+            constraints.reserve(clipped.size() * 2);
+            for (const auto& cs : clipped) {
+                const double seg_len = std::hypot(cs.x1 - cs.x0, cs.z1 - cs.z0);
+                const int nsub = std::clamp(int(std::ceil(seg_len / 26.0)), 1, 12);
+                int32_t prev_id = add_pt(cs.x0, cs.z0, cs.hard, 1.85);
+                for (int k = 1; k <= nsub; ++k) {
+                    const double f = double(k) / double(nsub);
+                    const int32_t cid = add_pt(cs.x0 + f * (cs.x1 - cs.x0), cs.z0 + f * (cs.z1 - cs.z0), cs.hard, 1.85);
+                    if (prev_id >= 0 && cid >= 0 && prev_id != cid) {
+                        if (cs.constrain) constraints.push_back({prev_id, cid});
+                        if (cs.reach_id >= 0) out.chan_edges.push_back({prev_id, cid, cs.reach_id, cs.station_id});
+                    }
+                    prev_id = cid;
+                }
+            }
+
+            // 三档非正交旋转六角自适应背景点（陡崖/近岸 13m 精细，中坡 30m，开阔缓坡台地 58m）
+            struct BgTier { double step; int mode; };
+            const BgTier tiers[3] = {{13.0, 0}, {30.0, 1}, {58.0, 2}};
+            const double cx4[4] = {west, east, east, west}, cz4[4] = {north, north, south, south};
+
+            for (int ti = 0; ti < 3; ++ti) {
+                const double step = tiers[ti].step;
+                const double row_h = step * 0.8660254037844386;
+                double umin = 1e18, umax = -1e18, vmin = 1e18, vmax = -1e18;
+                for (int c = 0; c < 4; ++c) {
+                    const double u = cx4[c] * cos_r + cz4[c] * sin_r;
+                    const double v = -cx4[c] * sin_r + cz4[c] * cos_r;
+                    umin = std::min(umin, u); umax = std::max(umax, u);
+                    vmin = std::min(vmin, v); vmax = std::max(vmax, v);
+                }
+                const int64_t iv0 = int64_t(std::floor(vmin / row_h)) - 1, iv1 = int64_t(std::ceil(vmax / row_h)) + 1;
+                const int64_t iu0 = int64_t(std::floor(umin / step)) - 1, iu1 = int64_t(std::ceil(umax / step)) + 1;
+                for (int64_t iv = iv0; iv <= iv1; ++iv) {
+                    const double odd = (iv & 1) ? 0.5 * step : 0.0;
+                    for (int64_t iu = iu0; iu <= iu1; ++iu) {
+                        const uint64_t h1 = hash_2d_views(iu, iv, seed + uint64_t(ti) * 1337ull);
+                        const uint64_t h2 = hash_2d_views(iv, iu, seed + uint64_t(ti) * 7919ull + 99ull);
+                        const double u = double(iu) * step + odd + (hash_unit_views(h1) - 0.5) * 0.42 * step;
+                        const double v = double(iv) * row_h + (hash_unit_views(h2) - 0.5) * 0.42 * row_h;
+                        const double wx = u * cos_r - v * sin_r;
+                        const double wz = u * sin_r + v * cos_r;
+                        if (wx <= west + 1.5 || wx >= east - 1.5 || wz <= north + 1.5 || wz >= south - 1.5) continue;
+                        const double cd_fast = eval_coast_fast(*this, wx, wz);
+                        if (cd_fast < 1.8) continue; // 严格落在精确 coast_dist == 0 陆内
+                        if (tiers[ti].mode == 2) {
+                            add_pt(wx, wz, 0, 0.58 * step);
+                        } else {
+                            const auto s = sample_surface(wx, wz);
+                            bool accept = false;
+                            if (tiers[ti].mode == 0) {
+                                accept = (s.zone == 1 || s.zone == 3 || s.zone == 4 || s.zone == 5) ||
+                                         (s.slope_deg > 24.5 && s.soil_m < 0.22);
+                            } else {
+                                accept = (s.zone != 0) || (s.slope_deg > 11.5) || (s.soil_m < 0.20) || (s.coast_dist_m < 65.0);
+                            }
+                            if (accept) add_pt(wx, wz, (s.zone == 4) ? 1 : 0, 0.58 * step);
+                        }
+                    }
+                }
+            }
+
+            auto raw_tris = cdt_tile(out.pts, constraints);
+            out.tris.reserve(raw_tris.size());
+            for (const auto& tr : raw_tris) {
+                const double mx = (out.pts[tr[0]].x + out.pts[tr[1]].x + out.pts[tr[2]].x) / 3.0;
+                const double mz = (out.pts[tr[0]].z + out.pts[tr[1]].z + out.pts[tr[2]].z) / 3.0;
+                if (eval_coast_fast(*this, mx, mz) >= 0.0) {
+                    out.tris.push_back(tr);
+                }
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(n_workers);
+    for (int w = 0; w < n_workers; ++w) pool.emplace_back(tile_worker);
+    for (auto& th : pool) th.join();
+
+    // 3. 全局定点键值焊接全部瓦片顶点，消除所有瓦片共享边重复点
+    std::unordered_map<uint64_t, uint32_t> global_vmap;
+    global_vmap.reserve(524288);
+    std::vector<Pt2> gpts;
+    gpts.reserve(450000);
+    std::vector<std::array<uint32_t, 3>> gtris;
+    gtris.reserve(900000);
+
+    std::unordered_set<uint64_t> seen_chan_edge;
+    std::vector<uint32_t> raw_chan_edges;
+    std::vector<int32_t> raw_chan_reach, raw_chan_station;
+
+    for (int tid = 0; tid < ntiles; ++tid) {
+        const auto& to = tile_outs[tid];
+        if (to.tris.empty()) continue;
+        std::vector<int32_t> used(to.pts.size(), -1);
+        for (const auto& tr : to.tris) {
+            used[tr[0]] = 1; used[tr[1]] = 1; used[tr[2]] = 1;
+        }
+        for (const auto& ce : to.chan_edges) {
+            if (eval_coast_fast(*this, 0.5 * (to.pts[ce[0]].x + to.pts[ce[1]].x),
+                                0.5 * (to.pts[ce[0]].z + to.pts[ce[1]].z)) >= 0.0) {
+                used[ce[0]] = 1; used[ce[1]] = 1;
+            }
+        }
+        for (size_t i = 0; i < to.pts.size(); ++i) {
+            if (used[i] < 0) continue;
+            const uint64_t k = qkey_xz(to.pts[i].x, to.pts[i].z);
+            auto it = global_vmap.find(k);
+            if (it == global_vmap.end()) {
+                const uint32_t gid = uint32_t(gpts.size());
+                global_vmap[k] = gid;
+                gpts.push_back(to.pts[i]);
+                used[i] = int32_t(gid);
+            } else {
+                if (to.pts[i].hard) gpts[it->second].hard = 1;
+                used[i] = int32_t(it->second);
+            }
+        }
+        for (const auto& tr : to.tris) {
+            const uint32_t a = uint32_t(used[tr[0]]), b = uint32_t(used[tr[1]]), c = uint32_t(used[tr[2]]);
+            if (a == b || b == c || c == a) continue;
+            gtris.push_back({a, b, c});
+        }
+        for (const auto& ce : to.chan_edges) {
+            if (used[ce[0]] < 0 || used[ce[1]] < 0) continue;
+            const uint32_t u = uint32_t(used[ce[0]]), v = uint32_t(used[ce[1]]);
+            if (u == v) continue;
+            const uint64_t ek = (uint64_t(std::min(u, v)) << 32) | uint64_t(std::max(u, v));
+            if (seen_chan_edge.insert(ek).second) {
+                raw_chan_edges.push_back(u);
+                raw_chan_edges.push_back(v);
+                raw_chan_reach.push_back(ce[2]);
+                raw_chan_station.push_back(ce[3]);
+            }
+        }
+    }
+
+    const uint32_t nv = uint32_t(gpts.size());
+    const uint32_t nt = uint32_t(gtris.size());
+    if (nv < 3 || nt == 0) return base;
+
+    // 4. 并行求值全部顶点的精确三维连续地表属性
+    base.vertex_count = nv;
+    base.triangle_count = nt;
+    base.xyz.resize(size_t(nv) * 3);
+    base.soil_wt_f32.resize(size_t(nv) * 2);
+    base.normals_f32.resize(size_t(nv) * 3);
+    base.vertex_hydro.resize(nv);
+    std::vector<ContinuousSurfaceSample> vsamples(nv);
+
+    std::atomic<uint32_t> v_cursor{0};
+    auto eval_worker = [&]() {
+        while (true) {
+            const uint32_t start = v_cursor.fetch_add(2048);
+            if (start >= nv) break;
+            const uint32_t end = std::min(nv, start + 2048);
+            for (uint32_t i = start; i < end; ++i) {
+                auto s = sample_surface(gpts[i].x, gpts[i].z);
+                if (s.coast_dist_m < 0.0) s.coast_dist_m = 0.0;
+                s.land = true;
+                vsamples[i] = s;
+                base.xyz[size_t(i) * 3 + 0] = gpts[i].x;
+                base.xyz[size_t(i) * 3 + 1] = s.ground_y;
+                base.xyz[size_t(i) * 3 + 2] = gpts[i].z;
+                base.soil_wt_f32[size_t(i) * 2 + 0] = float(s.soil_m);
+                base.soil_wt_f32[size_t(i) * 2 + 1] = float(std::max(0.0, s.ground_y - s.water_table_y));
+                base.normals_f32[size_t(i) * 3 + 0] = float(s.nx);
+                base.normals_f32[size_t(i) * 3 + 1] = float(s.ny);
+                base.normals_f32[size_t(i) * 3 + 2] = float(s.nz);
+                base.vertex_hydro[i] = {
+                    s.reach_id, s.lake_id,
+                    float(s.reach_s_m), float(s.reach_n_m),
+                    float(s.alluvium_m), float(s.slope_deg), float(s.coast_dist_m), s.zone
+                };
+            }
+        }
+    };
+    pool.clear();
+    for (int w = 0; w < n_workers; ++w) pool.emplace_back(eval_worker);
+    for (auto& th : pool) th.join();
+
+    // 包围盒与中心原点
+    std::array<double, 3> low = {1e18, 1e18, 1e18}, high = {-1e18, -1e18, -1e18};
+    double min_bot_y = 1e18;
+    for (uint32_t i = 0; i < nv; ++i) {
+        for (int a = 0; a < 3; ++a) {
+            low[a] = std::min(low[a], base.xyz[size_t(i) * 3 + a]);
+            high[a] = std::max(high[a], base.xyz[size_t(i) * 3 + a]);
+        }
+        min_bot_y = std::min(min_bot_y, vsamples[i].bottom_y);
+    }
+    base.surface_low = low;
+    base.surface_high = high;
+    base.full_low = {low[0], std::min(low[1], min_bot_y), low[2]};
+    base.full_high = high;
+    base.origin = {0.5 * (low[0] + high[0]), 0.5 * (low[1] + high[1]), 0.5 * (low[2] + high[2])};
+
+    base.rel_xyz_f32.resize(size_t(nv) * 3);
+    for (uint32_t i = 0; i < nv; ++i) {
+        base.rel_xyz_f32[size_t(i) * 3 + 0] = float(base.xyz[size_t(i) * 3 + 0] - base.origin[0]);
+        base.rel_xyz_f32[size_t(i) * 3 + 1] = float(base.xyz[size_t(i) * 3 + 1] - base.origin[1]);
+        base.rel_xyz_f32[size_t(i) * 3 + 2] = float(base.xyz[size_t(i) * 3 + 2] - base.origin[2]);
+    }
+
+    // 5. 全岛 60m 六角汇流划分真实流域（补齐湖口下游连接并按真实支流拓扑计算精确 Strahler 河序！）
+    const int n_reaches = int(reaches.size());
+    std::vector<int> eff_down(n_reaches, -1);
+    for (int r = 0; r < n_reaches; ++r) {
+        eff_down[r] = reaches[r].down_reach;
+        if (eff_down[r] < 0 && reaches[r].into_lake >= 0) {
+            const int lid = reaches[r].into_lake;
+            if (lakes[lid].out_reach >= 0) {
+                eff_down[r] = lakes[lid].out_reach;
+            } else {
+                // 查找在湖溢口下游 260m 内承接出流的河段
+                double best_d = 260.0;
+                for (int r2 = 0; r2 < n_reaches; ++r2) {
+                    if (r2 == r || reaches[r2].stations.empty()) continue;
+                    const auto& s0 = reaches[r2].stations.front();
+                    const double d = std::hypot(s0.x - lakes[lid].outlet_x, s0.z - lakes[lid].outlet_z);
+                    if (d < best_d && s0.z_thalweg <= lakes[lid].spill_m + 3.5) {
+                        best_d = d;
+                        eff_down[r] = r2;
+                    }
+                }
+            }
+        }
+    }
+
+    std::vector<int> tree_parent(n_reaches);
+    std::iota(tree_parent.begin(), tree_parent.end(), 0);
+    auto uf_find = [&](int x) {
+        while (tree_parent[x] != x) { tree_parent[x] = tree_parent[tree_parent[x]]; x = tree_parent[x]; }
+        return x;
+    };
+    auto uf_union = [&](int a, int b) {
+        if (a < 0 || b < 0) return;
+        a = uf_find(a); b = uf_find(b);
+        if (a != b) tree_parent[b] = a;
+    };
+    for (int r = 0; r < n_reaches; ++r) {
+        if (eff_down[r] >= 0) uf_union(r, eff_down[r]);
+        if (reaches[r].from_lake >= 0 && lakes[reaches[r].from_lake].out_reach >= 0) {
+            uf_union(r, lakes[reaches[r].from_lake].out_reach);
+        }
+        if (reaches[r].into_cavity >= 0) {
+            for (int r2 = 0; r2 < n_reaches; ++r2) {
+                if (reaches[r2].from_cavity == reaches[r].into_cavity) uf_union(r, r2);
+            }
+        }
+    }
+
+    std::unordered_map<int, int> root_to_tree;
+    int n_trees = 0;
+    std::vector<int> reach_tree(n_reaches, -1);
+    for (int r = 0; r < n_reaches; ++r) {
+        const int root = uf_find(r);
+        auto it = root_to_tree.find(root);
+        if (it == root_to_tree.end()) {
+            root_to_tree[root] = n_trees;
+            reach_tree[r] = n_trees++;
+        } else {
+            reach_tree[r] = it->second;
+        }
+    }
+
+    struct TreeStats {
+        int max_order = 0;
+        int headwaters = 0;
+        double longest_m = 0.0;
+        double outlet_x = 0.0, outlet_z = 0.0, outlet_y = 1e18;
+    };
+    std::vector<TreeStats> tstats(n_trees);
+    std::vector<int> in_deg(n_reaches, 0);
+    for (int r = 0; r < n_reaches; ++r) {
+        if (eff_down[r] >= 0 && eff_down[r] != r) in_deg[eff_down[r]]++;
+    }
+
+    // 按真实支流汇合拓扑迭代计算精确 Strahler 河序（两支同级交汇升一级）
+    std::vector<int> true_strahler(n_reaches, 1);
+    for (int r = 0; r < n_reaches; ++r) {
+        // 源头若已汇集 >=0.75 km²（相当两条 0.3km² 源头溪沟交汇），起始记为 2 级
+        if (!reaches[r].stations.empty() && reaches[r].stations.front().area_km2 >= 0.75) true_strahler[r] = 2;
+    }
+    for (int pass = 0; pass < n_reaches; ++pass) {
+        std::vector<int> max_in(n_reaches, 0), cnt_max(n_reaches, 0);
+        for (int r = 0; r < n_reaches; ++r) {
+            const int dn = eff_down[r];
+            if (dn < 0 || dn == r) continue;
+            const int ord = true_strahler[r];
+            if (ord > max_in[dn]) { max_in[dn] = ord; cnt_max[dn] = 1; }
+            else if (ord == max_in[dn]) { cnt_max[dn]++; }
+        }
+        bool changed = false;
+        for (int r = 0; r < n_reaches; ++r) {
+            if (max_in[r] == 0) continue;
+            const int cand = max_in[r] + (cnt_max[r] >= 2 ? 1 : 0);
+            if (cand > true_strahler[r]) { true_strahler[r] = cand; changed = true; }
+        }
+        if (!changed) break;
+    }
+
+    std::vector<double> dist_to_mouth(n_reaches, 0.0);
+    for (int pass = 0; pass < n_reaches; ++pass) {
+        bool changed = false;
+        for (int r = 0; r < n_reaches; ++r) {
+            const int dn = eff_down[r];
+            const double cand = reaches[r].length_m + ((dn >= 0 && dn != r) ? dist_to_mouth[dn] : 0.0);
+            if (cand > dist_to_mouth[r] + 1e-3) { dist_to_mouth[r] = cand; changed = true; }
+        }
+        if (!changed) break;
+    }
+    for (int r = 0; r < n_reaches; ++r) {
+        const int tid = reach_tree[r];
+        auto& ts = tstats[tid];
+        ts.max_order = std::max({ts.max_order, true_strahler[r], reaches[r].order});
+        if (in_deg[r] == 0) ts.headwaters++;
+        ts.longest_m = std::max(ts.longest_m, dist_to_mouth[r]);
+        if (!reaches[r].stations.empty()) {
+            const auto& last = reaches[r].stations.back();
+            if (eff_down[r] < 0 && last.z_thalweg < ts.outlet_y) {
+                ts.outlet_y = last.z_thalweg;
+                ts.outlet_x = last.x;
+                ts.outlet_z = last.z;
+            }
+        }
+    }
+    for (int r = 0; r < n_reaches; ++r) {
+        auto& ts = tstats[reach_tree[r]];
+        if (ts.outlet_y > 1e17 && !reaches[r].stations.empty()) {
+            const auto& last = reaches[r].stations.back();
+            if (last.z_thalweg < ts.outlet_y) {
+                ts.outlet_y = last.z_thalweg;
+                ts.outlet_x = last.x;
+                ts.outlet_z = last.z;
+            }
+        }
+    }
+
+    // 60m 六角格 Priority-Flood 将全岛每一寸山坡精确归入所属流域或无河海岸坡面
+    const double hdx = 60.0, hdz = 60.0 * 0.8660254037844386;
+    const int hcols = std::max(4, int(std::ceil((domain_e - domain_w) / hdx)));
+    const int hrows = std::max(4, int(std::ceil((domain_s - domain_n) / hdz)));
+    const size_t htot = size_t(hrows) * size_t(hcols);
+    std::vector<double> hx(htot), hz(htot), hh(htot, 1e9);
+    std::vector<uint8_t> hland(htot, 0), hrim(htot, 0);
+    for (int r = 0; r < hrows; ++r) {
+        for (int c = 0; c < hcols; ++c) {
+            const size_t k = size_t(r) * hcols + c;
+            const double x = domain_w + (c + 0.5 * (r & 1)) * hdx;
+            const double z = domain_n + r * hdz;
+            hx[k] = x; hz[k] = z;
+            if (eval_coast_fast(*this, x, z) >= 0.0) {
+                hland[k] = 1;
+                hh[k] = sample_surface(x, z).ground_y;
+            }
+        }
+    }
+    auto hex_nb = [&](int r, int c, int out_n[6]) -> int {
+        const int odd = r & 1;
+        const int dr[6] = {0, 0, -1, -1, 1, 1};
+        const int dc[6] = {-1, 1, odd - 1, odd, odd - 1, odd};
+        int cnt = 0;
+        for (int i = 0; i < 6; ++i) {
+            const int nr = r + dr[i], nc = c + dc[i];
+            if (nr >= 0 && nr < hrows && nc >= 0 && nc < hcols) out_n[cnt++] = nr * hcols + nc;
+        }
+        return cnt;
+    };
+
+    using PQ = std::pair<double, int32_t>;
+    std::priority_queue<PQ, std::vector<PQ>, std::greater<PQ>> pq;
+    std::vector<uint8_t> hclosed(htot, 0);
+    std::vector<int32_t> hparent(htot, -1), horder;
+    horder.reserve(htot);
+    int nbs[6];
+    for (int r = 0; r < hrows; ++r) {
+        for (int c = 0; c < hcols; ++c) {
+            const int32_t k = r * hcols + c;
+            if (!hland[k]) continue;
+            const int d = hex_nb(r, c, nbs);
+            bool rim = (d < 6);
+            for (int i = 0; i < d && !rim; ++i) if (!hland[nbs[i]]) rim = true;
+            if (rim) {
+                hrim[k] = 1;
+                hclosed[k] = 1;
+                pq.push({hh[k], k});
+            }
+        }
+    }
+
+    // 河道深泓所在的六角格直接绑定对应河网树编号
+    std::vector<int32_t> hex_cat(htot, -1);
+    for (int r = 0; r < n_reaches; ++r) {
+        const int tid = reach_tree[r];
+        for (const auto& st : reaches[r].stations) {
+            const int hr = std::clamp(int(std::llround((st.z - domain_n) / hdz)), 0, hrows - 1);
+            const int hc = std::clamp(int(std::llround((st.x - domain_w) / hdx - 0.5 * (hr & 1))), 0, hcols - 1);
+            const size_t hk = size_t(hr) * hcols + hc;
+            if (hland[hk]) hex_cat[hk] = tid;
+        }
+    }
+
+    std::vector<double> hfill = hh;
+    while (!pq.empty()) {
+        const auto [elev, k] = pq.top();
+        pq.pop();
+        horder.push_back(k);
+        const int r = k / hcols, c = k % hcols;
+        const int d = hex_nb(r, c, nbs);
+        for (int i = 0; i < d; ++i) {
+            const int32_t j = nbs[i];
+            if (!hland[j] || hclosed[j]) continue;
+            hclosed[j] = 1;
+            hparent[j] = k;
+            hfill[j] = std::max(hh[j], elev + 1e-4);
+            pq.push({hfill[j], j});
+        }
+    }
+
+    // 无河海岸坡面按 ~600m 海岸扇区归并为“其他”集水坡面单元
+    std::unordered_map<uint64_t, int32_t> rim_sector_cat;
+    int total_cats = n_trees;
+    std::vector<std::array<double, 2>> extra_outlets;
+    for (int32_t k : horder) {
+        if (hex_cat[k] >= 0) continue;
+        int best_j = hparent[k];
+        const int r = k / hcols, c = k % hcols;
+        const int d = hex_nb(r, c, nbs);
+        double best_slope = 0.0;
+        for (int i = 0; i < d; ++i) {
+            const int32_t j = nbs[i];
+            if (!hland[j]) continue;
+            const double sl = (hfill[k] - hfill[j]) / std::max(1.0, std::hypot(hx[k] - hx[j], hz[k] - hz[j]));
+            if (sl > best_slope && hex_cat[j] >= 0) {
+                best_slope = sl;
+                best_j = j;
+            }
+        }
+        if (best_j >= 0 && hex_cat[best_j] >= 0) {
+            hex_cat[k] = hex_cat[best_j];
+        } else {
+            const uint64_t skey = (uint64_t(uint32_t(int(std::floor(hx[k] / 600.0)))) << 32) |
+                                  uint64_t(uint32_t(int(std::floor(hz[k] / 600.0))));
+            auto it = rim_sector_cat.find(skey);
+            if (it == rim_sector_cat.end()) {
+                rim_sector_cat[skey] = total_cats;
+                extra_outlets.push_back({hx[k], hz[k]});
+                hex_cat[k] = total_cats++;
+            } else {
+                hex_cat[k] = it->second;
+            }
+        }
+    }
+
+    if (total_cats == 0) {
+        total_cats = 1;
+        extra_outlets.push_back({base.origin[0], base.origin[2]});
+    }
+
+    // 将每个网格顶点映射到其所属流域（1..total_cats）
+    base.vertex_catchment.resize(nv, 1);
+    for (uint32_t i = 0; i < nv; ++i) {
+        const auto& s = vsamples[i];
+        int cid = -1;
+        if (s.reach_id >= 0 && s.reach_id < n_reaches) {
+            cid = reach_tree[s.reach_id];
+        } else {
+            const double vx = base.xyz[size_t(i) * 3 + 0], vz = base.xyz[size_t(i) * 3 + 2];
+            const int hr0 = std::clamp(int(std::llround((vz - domain_n) / hdz)), 0, hrows - 1);
+            const int hc0 = std::clamp(int(std::llround((vx - domain_w) / hdx - 0.5 * (hr0 & 1))), 0, hcols - 1);
+            double best_d2 = 1e18;
+            for (int dr = -2; dr <= 2; ++dr) {
+                const int rr = hr0 + dr;
+                if (rr < 0 || rr >= hrows) continue;
+                for (int dc = -2; dc <= 2; ++dc) {
+                    const int cc = hc0 + dc;
+                    if (cc < 0 || cc >= hcols) continue;
+                    const size_t hk = size_t(rr) * hcols + cc;
+                    if (hex_cat[hk] < 0) continue;
+                    const double d2 = (hx[hk] - vx) * (hx[hk] - vx) + (hz[hk] - vz) * (hz[hk] - vz);
+                    if (d2 < best_d2) { best_d2 = d2; cid = hex_cat[hk]; }
+                }
+            }
+        }
+        base.vertex_catchment[i] = uint32_t(std::clamp(cid, 0, total_cats - 1) + 1);
+    }
+
+    // 6. 按 16×16 地理瓦片重排三角形（与 water_view.py 严格同构），同时统计地貌九分类面积、流域面积与外海岸边
+    const double chunk_step = std::max({high[0] - low[0], high[2] - low[2], 1.0}) / 16.0;
+    std::vector<uint8_t> tri_tile(nt);
+    std::array<uint32_t, 256> tile_counts{};
+    for (uint32_t t = 0; t < nt; ++t) {
+        const uint32_t v0 = gtris[t][0];
+        const int tx = std::clamp(int((base.xyz[size_t(v0) * 3 + 0] - low[0]) / chunk_step), 0, 15);
+        const int tz = std::clamp(int((base.xyz[size_t(v0) * 3 + 2] - low[2]) / chunk_step), 0, 15);
+        const uint8_t key = uint8_t(tz * 16 + tx);
+        tri_tile[t] = key;
+        tile_counts[key]++;
+    }
+    base.chunk_tri_offsets[0] = 0;
+    for (int k = 0; k < 256; ++k) base.chunk_tri_offsets[k + 1] = base.chunk_tri_offsets[k] + tile_counts[k];
+
+    std::array<uint32_t, 256> write_cur{};
+    for (int k = 0; k < 256; ++k) {
+        write_cur[k] = base.chunk_tri_offsets[k];
+        base.chunk_min[k] = {1e18, 1e18, 1e18};
+        base.chunk_max[k] = {-1e18, -1e18, -1e18};
+    }
+
+    base.triangles.resize(size_t(nt) * 3);
+    base.tri_landform.resize(nt);
+    base.tri_hard_face.resize(nt);
+    std::vector<double> cat_area_m2(total_cats, 0.0);
+    double total_island_area_m2 = 0.0;
+
+    std::unordered_map<EKey, std::pair<int, std::pair<uint32_t, uint32_t>>, EKeyHash> edge_usage;
+    edge_usage.reserve(size_t(nt) * 2);
+
+    struct HotspotCand {
+        uint8_t lf;
+        double score;
+        double x, y, z;
+    };
+    std::vector<HotspotCand> hot_cands;
+    hot_cands.reserve(4096);
+
+    for (uint32_t t = 0; t < nt; ++t) {
+        uint32_t a = gtris[t][0], b = gtris[t][1], c = gtris[t][2];
+        const double ax = base.xyz[size_t(a) * 3], ay = base.xyz[size_t(a) * 3 + 1], az = base.xyz[size_t(a) * 3 + 2];
+        double bx = base.xyz[size_t(b) * 3], by = base.xyz[size_t(b) * 3 + 1], bz = base.xyz[size_t(b) * 3 + 2];
+        double cx = base.xyz[size_t(c) * 3], cy = base.xyz[size_t(c) * 3 + 1], cz = base.xyz[size_t(c) * 3 + 2];
+
+        double ux = bx - ax, uy = by - ay, uz = bz - az;
+        double vx = cx - ax, vy = cy - ay, vz = cz - az;
+        double fnx = uy * vz - uz * vy;
+        double fny = uz * vx - ux * vz;
+        double fnz = ux * vy - uy * vx;
+        if (fny < 0.0) {
+            std::swap(b, c);
+            std::swap(bx, cx); std::swap(by, cy); std::swap(bz, cz);
+            fnx = -fnx; fny = -fny; fnz = -fnz;
+        }
+        const double area_horiz = 0.5 * std::abs(fny);
+        const double flen = std::hypot(fnx, std::hypot(fny, fnz));
+        const double ny_unit = flen > 1e-12 ? (fny / flen) : 1.0;
+        const double face_slope_deg = std::acos(std::clamp(ny_unit, 0.0, 1.0)) * 180.0 / kPi;
+
+        const auto& sa = vsamples[a];
+        const auto& sb = vsamples[b];
+        const auto& sc = vsamples[c];
+        const double mean_soil = (sa.soil_m + sb.soil_m + sc.soil_m) / 3.0;
+        const int hard_cnt = int(gpts[a].hard) + int(gpts[b].hard) + int(gpts[c].hard);
+        const bool is_hard_cliff = (face_slope_deg >= 26.5) &&
+                                   ((mean_soil < 0.16) || (hard_cnt >= 2 && mean_soil < 0.22));
+
+        uint8_t lf = classify_vertex_landform(sa, gpts[a].hard != 0);
+        const int ch_corners = int(sa.zone == 1) + int(sb.zone == 1) + int(sc.zone == 1);
+        const int lk_corners = int(sa.zone == 3) + int(sb.zone == 3) + int(sc.zone == 3);
+        if (ch_corners >= 2) lf = LF_CHANNEL_BED;
+        else if (lk_corners >= 2) lf = LF_LAKE_BASIN;
+        else if (is_hard_cliff) lf = LF_BARE_CLIFF;
+        else if (std::min({sa.coast_dist_m, sb.coast_dist_m, sc.coast_dist_m}) < 38.0) lf = LF_COASTAL_RIM;
+        else if (ch_corners == 1 || sa.zone == 2 || sb.zone == 2 || sc.zone == 2) lf = LF_ALLUVIAL_VALLEY;
+
+        const uint8_t key = tri_tile[t];
+        const uint32_t dst = write_cur[key]++;
+        base.triangles[size_t(dst) * 3 + 0] = a;
+        base.triangles[size_t(dst) * 3 + 1] = b;
+        base.triangles[size_t(dst) * 3 + 2] = c;
+        base.tri_landform[dst] = lf;
+        base.tri_hard_face[dst] = is_hard_cliff ? 1 : 0;
+
+        for (uint32_t vid : {a, b, c}) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const double coord = base.xyz[size_t(vid) * 3 + axis];
+                base.chunk_min[key][axis] = std::min(base.chunk_min[key][axis], coord);
+                base.chunk_max[key][axis] = std::max(base.chunk_max[key][axis], coord);
+            }
+            cat_area_m2[base.vertex_catchment[vid] - 1] += area_horiz / 3.0;
+        }
+        total_island_area_m2 += area_horiz;
+        base.landform_area_m2[lf] += area_horiz;
+        base.landform_tri_count[lf]++;
+        base.surface_mat_area_m2[std::min<uint8_t>(sa.surface_mat, SUB_MAT_COUNT - 1)] += area_horiz;
+        base.bedrock_mat_area_m2[lith_to_submat(sa.bedrock_lith)] += area_horiz;
+        if (is_hard_cliff) {
+            base.hard_cliff_tri_count++;
+            base.hard_cliff_area_m2 += area_horiz;
+            gpts[a].hard = gpts[b].hard = gpts[c].hard = 1;
+        }
+
+        // 记录高显著度典型地貌点候选
+        if ((dst & 7u) == 0u && area_horiz > 8.0) {
+            double score = 0.0;
+            if (lf == LF_BARE_CLIFF) score = face_slope_deg * (1.0 + 0.01 * ((ay + by + cy) / 3.0 - rim_m));
+            else if (lf == LF_ROCK_RIDGE) score = (ay + by + cy) / 3.0 - rim_m;
+            else if (lf == LF_TALUS_SLOPE) score = (sa.talus_m + sb.talus_m + sc.talus_m) * face_slope_deg;
+            else if (lf == LF_ALLUVIAL_VALLEY) score = (sa.alluvium_m + sb.alluvium_m + sc.alluvium_m) * 20.0;
+            else if (lf == LF_CHANNEL_BED && sa.reach_id >= 0) score = reaches[sa.reach_id].stations.front().w_bf_m + (sa.soil_m * 2.0);
+            else if (lf == LF_LAKE_BASIN && sa.lake_id >= 0) score = lakes[sa.lake_id].max_area_m2 * 1e-4;
+            else if (lf == LF_GENTLE_PLATEAU && sa.coast_dist_m > 600.0) score = 20.0 - face_slope_deg;
+            if (score > 12.0) {
+                hot_cands.push_back({lf, score, (ax + bx + cx) / 3.0, (ay + by + cy) / 3.0, (az + bz + cz) / 3.0});
+            }
+        }
+
+        const uint32_t vs[3] = {a, b, c};
+        for (int s = 0; s < 3; ++s) {
+            const uint32_t u = vs[s], v = vs[(s + 1) % 3];
+            const EKey ek = uedge(int32_t(u), int32_t(v));
+            auto it = edge_usage.find(ek);
+            if (it == edge_usage.end()) edge_usage.emplace(ek, std::make_pair(1, std::make_pair(u, v)));
+            else it->second.first++;
+        }
+    }
+
+    // 整理并重排流域编号：有调查河网的流域按面积从大到小排在最前，稳定分配 channel_rank
+    struct CatOrder {
+        int old_idx;
+        bool has_tree;
+        double area;
+    };
+    std::vector<CatOrder> corder(total_cats);
+    for (int i = 0; i < total_cats; ++i) {
+        corder[i] = {i, i < n_trees && tstats[i].longest_m > 50.0, cat_area_m2[i]};
+    }
+    std::sort(corder.begin(), corder.end(), [](const CatOrder& a, const CatOrder& b) {
+        if (a.has_tree != b.has_tree) return a.has_tree > b.has_tree;
+        return a.area > b.area;
+    });
+
+    std::vector<uint32_t> old_to_new_cat(total_cats);
+    base.catchments.resize(total_cats);
+    const double major_area_thresh = std::max(4.5e6, 0.018 * total_island_area_m2);
+    int cur_rank = 0;
+    for (int ni = 0; ni < total_cats; ++ni) {
+        const int oi = corder[ni].old_idx;
+        old_to_new_cat[oi] = uint32_t(ni + 1);
+        BodyCatchmentInfo info;
+        info.id = uint32_t(ni + 1);
+        info.area_m2 = cat_area_m2[oi];
+        if (corder[ni].has_tree) {
+            info.tree_id = oi;
+            info.channel_rank = ++cur_rank;
+            info.stream_order = tstats[oi].max_order;
+            info.headwaters = tstats[oi].headwaters;
+            info.longest_channel_m = tstats[oi].longest_m;
+            info.major_scale = (info.stream_order >= 3 && info.area_m2 >= major_area_thresh);
+        }
+        base.catchments[ni] = info;
+    }
+
+    for (uint32_t i = 0; i < nv; ++i) {
+        base.vertex_catchment[i] = old_to_new_cat[base.vertex_catchment[i] - 1];
+    }
+
+    // 为每个流域定位精确网格出口顶点 outlet_node
+    std::vector<double> best_out_score(total_cats, 1e18);
+    for (uint32_t i = 0; i < nv; ++i) {
+        const uint32_t cid = base.vertex_catchment[i] - 1;
+        const auto& info = base.catchments[cid];
+        double sc = base.xyz[size_t(i) * 3 + 1];
+        if (info.tree_id >= 0) {
+            const auto& ts = tstats[info.tree_id];
+            sc = std::hypot(base.xyz[size_t(i) * 3] - ts.outlet_x, base.xyz[size_t(i) * 3 + 2] - ts.outlet_z);
+        }
+        if (sc < best_out_score[cid]) {
+            best_out_score[cid] = sc;
+            base.catchments[cid].outlet_node = i;
+        }
+    }
+
+    // 填充每个顶点的打包分类元数据 vertex_meta
+    base.vertex_meta.resize(nv);
+    for (uint32_t i = 0; i < nv; ++i) {
+        const auto& s = vsamples[i];
+        const uint8_t lf = classify_vertex_landform(s, gpts[i].hard != 0);
+        const uint8_t smat = std::clamp<uint8_t>(s.surface_mat, 1, 9);
+        const uint8_t bmat = lith_to_submat(s.bedrock_lith);
+        const uint32_t hflag = gpts[i].hard ? 1u : 0u;
+        const uint32_t cat = std::min<uint32_t>(base.vertex_catchment[i], 4095u);
+        base.vertex_meta[i] = uint32_t(lf & 0x0Fu) |
+                              (uint32_t(smat & 0x0Fu) << 4) |
+                              (uint32_t(bmat & 0x0Fu) << 8) |
+                              (hflag << 12) |
+                              (cat << 13);
+    }
+
+    // 筛选空间分散的代表性地貌热点（加上深水河段与非凸湖盆精确热点）
+    std::sort(hot_cands.begin(), hot_cands.end(), [](const HotspotCand& a, const HotspotCand& b) {
+        return a.score > b.score;
+    });
+    std::array<int, LF_CLASS_COUNT> lf_picked{};
+    for (const auto& r : reaches) {
+        if (!r.is_main_stem || r.stations.empty()) continue;
+        size_t best_i = 0;
+        for (size_t i = 1; i < r.stations.size(); ++i) {
+            if (r.stations[i].d_max_m > r.stations[best_i].d_max_m) best_i = i;
+        }
+        const auto& st = r.stations[best_i];
+        base.hotspots.push_back({LF_CHANNEL_BED, st.x, st.z_thalweg, st.z, 260.0, st.d_max_m});
+        if (++lf_picked[LF_CHANNEL_BED] >= 4) break;
+    }
+    for (const auto& lk : lakes) {
+        if (lk.max_area_m2 < 25000.0) continue;
+        base.hotspots.push_back({LF_LAKE_BASIN, lk.cx, lk.spill_m, lk.cz,
+                                 std::clamp(std::sqrt(lk.max_area_m2) * 2.4, 320.0, 1400.0), lk.max_area_m2});
+        if (++lf_picked[LF_LAKE_BASIN] >= 4) break;
+    }
+    for (const auto& hc : hot_cands) {
+        if (lf_picked[hc.lf] >= 4) continue;
+        bool too_close = false;
+        for (const auto& ex : base.hotspots) {
+            if (ex.landform == hc.lf && std::hypot(ex.x - hc.x, ex.z - hc.z) < 1300.0) {
+                too_close = true;
+                break;
+            }
+        }
+        if (too_close) continue;
+        base.hotspots.push_back({hc.lf, hc.x, hc.y, hc.z, hc.lf == LF_GENTLE_PLATEAU ? 950.0 : 380.0, hc.score});
+        lf_picked[hc.lf]++;
+    }
+
+    // 7. 提取闭合外海岸边 coast_edges（所有单侧陆地三角形的边界边），并无缝缝合空岛临空崖壁 + 倒锥浮石底壳！
+    base.coast_edges.reserve(edge_usage.size() / 16);
+    for (const auto& kv : edge_usage) {
+        if (kv.second.first != 1) continue;
+        const uint32_t u = kv.second.second.first, v = kv.second.second.second;
+        // 仅纳入真正位于外海岸附近的单侧边
+        if (std::min(vsamples[u].coast_dist_m, vsamples[v].coast_dist_m) < 48.0) {
+            base.coast_edges.push_back(u);
+            base.coast_edges.push_back(v);
+        }
+    }
+    base.channel_edges = std::move(raw_chan_edges);
+    base.channel_edge_reach = std::move(raw_chan_reach);
+    base.channel_edge_station = std::move(raw_chan_station);
+
+    // 7A. 构建空岛三维临空断崖壁裙边 + 倒锥浮石底壳闭合网格
+    {
+        std::unordered_map<uint32_t, std::array<uint32_t, 3>> rim_rings; // surface_vid -> [band0, band1, band2]
+        rim_rings.reserve(base.coast_edges.size());
+        auto push_bot_v = [&](double wx, double wy, double wz, double nx, double ny, double nz, uint8_t mat) -> uint32_t {
+            const uint32_t id = uint32_t(base.bottom_mat_u8.size());
+            base.bottom_rel_xyz_f32.push_back(float(wx - base.origin[0]));
+            base.bottom_rel_xyz_f32.push_back(float(wy - base.origin[1]));
+            base.bottom_rel_xyz_f32.push_back(float(wz - base.origin[2]));
+            const double nl = std::max(1e-6, std::hypot(nx, std::hypot(ny, nz)));
+            base.bottom_normals_f32.push_back(float(nx / nl));
+            base.bottom_normals_f32.push_back(float(ny / nl));
+            base.bottom_normals_f32.push_back(float(nz / nl));
+            base.bottom_mat_u8.push_back(mat);
+            return id;
+        };
+
+        auto get_rim_chain = [&](uint32_t sv) -> std::array<uint32_t, 3> {
+            auto it = rim_rings.find(sv);
+            if (it != rim_rings.end()) return it->second;
+            const double wx = base.xyz[size_t(sv) * 3 + 0];
+            const double wy = base.xyz[size_t(sv) * 3 + 1];
+            const double wz = base.xyz[size_t(sv) * 3 + 2];
+            double cgx = 0.0, cgz = 0.0;
+            (void)eval_coast_fast(*this, wx, wz, &cgx, &cgz);
+            const double gl = std::hypot(cgx, cgz);
+            // 指向岛外的水平单位法线 (-∇coast_dist)
+            const double out_nx = gl > 1e-6 ? (-cgx / gl) : 0.0;
+            const double out_nz = gl > 1e-6 ? (-cgz / gl) : 1.0;
+
+            const auto& s = vsamples[sv];
+            const double wall_drop = std::max(28.0, cliff_m);
+            const double y1 = wy - 0.46 * wall_drop;
+            const double y2 = std::min(wy - wall_drop, s.bottom_y);
+            const uint8_t m0 = lith_to_submat(lith_at(wy - 1.0, s.strat_top_y, s.skel_top_y, strat));
+            const uint8_t m1 = lith_to_submat(lith_at(y1, s.strat_top_y, s.skel_top_y, strat));
+            const uint8_t m2 = SUB_PUMICE;
+
+            const uint32_t b0 = push_bot_v(wx, wy, wz, out_nx, 0.12, out_nz, m0);
+            const uint32_t b1 = push_bot_v(wx - 3.0 * out_nx, y1, wz - 3.0 * out_nz, out_nx, -0.15, out_nz, m1);
+            const uint32_t b2 = push_bot_v(wx - 8.5 * out_nx, y2, wz - 8.5 * out_nz, out_nx * 0.72, -0.69, out_nz * 0.72, m2);
+            std::array<uint32_t, 3> arr = {b0, b1, b2};
+            rim_rings[sv] = arr;
+            return arr;
+        };
+
+        for (size_t e = 0; e + 1 < base.coast_edges.size(); e += 2) {
+            const auto ru = get_rim_chain(base.coast_edges[e]);
+            const auto rv = get_rim_chain(base.coast_edges[e + 1]);
+            // 上层临空岩壁带与下层浮石过渡带（双面朝外定向）
+            base.bottom_tris.insert(base.bottom_tris.end(), {ru[0], rv[0], rv[1], ru[0], rv[1], ru[1]});
+            base.bottom_tris.insert(base.bottom_tris.end(), {ru[1], rv[1], rv[2], ru[1], rv[2], ru[2]});
+        }
+
+        // 110m 规则网格闭合并连接空岛倒锥底壳内部，边缘自动收缩贴合岸内浮石龙骨底面
+        const double bstep = 110.0;
+        const int bcols = std::max(4, int(std::ceil((domain_e - domain_w) / bstep)) + 1);
+        const int brows = std::max(4, int(std::ceil((domain_s - domain_n) / bstep)) + 1);
+        std::vector<int32_t> bgrid(size_t(brows) * size_t(bcols), -1);
+        std::vector<double> bcd(size_t(brows) * size_t(bcols), -100.0);
+
+        for (int r = 0; r < brows; ++r) {
+            const double wz = domain_n + r * bstep;
+            for (int c = 0; c < bcols; ++c) {
+                const double wx = domain_w + c * bstep;
+                const size_t k = size_t(r) * bcols + c;
+                const double cd = eval_coast_fast(*this, wx, wz);
+                bcd[k] = cd;
+                if (cd < -bstep) continue;
+                double qx = wx, qz = wz;
+                if (cd < 8.5) {
+                    // 将岸边首圈网格点精确拉回临空壁底缘 (coast_dist == 8.5m)，使底壳与崖壁完美闭合无缺口！
+                    double gx = 0.0, gz = 0.0;
+                    const double fv = eval_coast_fast(*this, qx, qz, &gx, &gz);
+                    const double g2 = gx * gx + gz * gz;
+                    if (g2 > 1e-6) {
+                        const double push_in = std::clamp((8.5 - fv) / g2, -bstep * 1.2, bstep * 1.2);
+                        qx += push_in * gx;
+                        qz += push_in * gz;
+                    }
+                }
+                const auto s = sample_surface(qx, qz);
+                const auto s_xp = sample_surface(qx + 18.0, qz);
+                const auto s_zp = sample_surface(qx, qz + 18.0);
+                const double dbx = (s_xp.bottom_y - s.bottom_y) / 18.0;
+                const double dbz = (s_zp.bottom_y - s.bottom_y) / 18.0;
+                const uint8_t mat = lith_to_submat(lith_at(s.bottom_y + 3.0, s.strat_top_y, s.skel_top_y, strat));
+                bgrid[k] = int32_t(push_bot_v(qx, s.bottom_y, qz, dbx, -1.0, dbz, mat));
+            }
+        }
+        for (int r = 0; r + 1 < brows; ++r) {
+            for (int c = 0; c + 1 < bcols; ++c) {
+                const size_t k00 = size_t(r) * bcols + c, k10 = k00 + 1;
+                const size_t k01 = size_t(r + 1) * bcols + c, k11 = k01 + 1;
+                if (bgrid[k00] < 0 || bgrid[k10] < 0 || bgrid[k01] < 0 || bgrid[k11] < 0) continue;
+                if (std::max({bcd[k00], bcd[k10], bcd[k01], bcd[k11]}) < 2.0) continue;
+                const uint32_t v00 = uint32_t(bgrid[k00]), v10 = uint32_t(bgrid[k10]);
+                const uint32_t v01 = uint32_t(bgrid[k01]), v11 = uint32_t(bgrid[k11]);
+                // 朝下法线定向
+                base.bottom_tris.insert(base.bottom_tris.end(), {v00, v10, v11, v00, v11, v01});
+            }
+        }
+    }
+
+    // 7B. 构建全部天然三维地下空间实体网格（溶洞廊道 + 地下暗河水面 + 倾斜断层热液矿脉片 + 深部浮石巨洞）
+    auto push_cav_v = [&](double wx, double wy, double wz, double nx, double ny, double nz, uint32_t meta) -> uint32_t {
+        const uint32_t id = uint32_t(base.cavity_meta_u32.size());
+        base.cavity_rel_xyz_f32.push_back(float(wx - base.origin[0]));
+        base.cavity_rel_xyz_f32.push_back(float(wy - base.origin[1]));
+        base.cavity_rel_xyz_f32.push_back(float(wz - base.origin[2]));
+        const double nl = std::max(1e-6, std::hypot(nx, std::hypot(ny, nz)));
+        base.cavity_normals_f32.push_back(float(nx / nl));
+        base.cavity_normals_f32.push_back(float(ny / nl));
+        base.cavity_normals_f32.push_back(float(nz / nl));
+        base.cavity_meta_u32.push_back(meta);
+        return id;
+    };
+
+    for (const auto& cv : cavities) {
+        if (cv.nodes.size() < 2) continue;
+        SubsurfaceCavitySummary sum;
+        sum.id = cv.id;
+        sum.kind = cv.kind;
+        sum.open_inlet = cv.open_inlet;
+        sum.open_outlet = cv.open_outlet;
+        sum.flow_mean_m3s = cv.flow_mean_m3s;
+        sum.min_y = 1e18; sum.max_y = -1e18;
+        sum.inlet = {cv.nodes.front().x, cv.nodes.front().y, cv.nodes.front().z};
+        sum.outlet = {cv.nodes.back().x, cv.nodes.back().y, cv.nodes.back().z};
+
+        double burial_acc = 0.0;
+        for (size_t i = 0; i < cv.nodes.size(); ++i) {
+            const auto& nd = cv.nodes[i];
+            sum.max_span_m = std::max(sum.max_span_m, 2.0 * std::max(nd.rx_m, nd.ry_m));
+            sum.min_y = std::min(sum.min_y, nd.y - nd.ry_m);
+            sum.max_y = std::max(sum.max_y, nd.y + nd.ry_m);
+            const auto sf = sample_surface(nd.x, nd.z);
+            burial_acc += std::max(0.0, sf.ground_y - nd.y);
+            if (i > 0) {
+                const auto& pr = cv.nodes[i - 1];
+                const double dlen = std::hypot(nd.x - pr.x, std::hypot(nd.y - pr.y, nd.z - pr.z));
+                sum.length_m += dlen;
+                const double mw = 0.5 * (nd.water_depth_m + pr.water_depth_m);
+                if (mw > 0.02) sum.water_volume_m3 += dlen * mw * (nd.rx_m + pr.rx_m) * 0.72;
+            }
+        }
+        sum.mean_burial_m = burial_acc / double(cv.nodes.size());
+        const auto& mid_nd = cv.nodes[cv.nodes.size() / 2];
+        sum.center = {mid_nd.x, mid_nd.y, mid_nd.z};
+        base.cavity_summaries.push_back(sum);
+
+        const uint32_t wall_meta = uint32_t(cv.id & 0xFFFF) | (uint32_t(cv.kind & 0x0F) << 16);
+        const uint32_t water_meta = wall_meta | (1u << 20);
+
+        if (cv.kind == 1) {
+            // 倾斜构造断层热液矿脉三维岩脉板（双侧带厚度棱柱）
+            const double sr = cv.strike_deg * kPi / 180.0;
+            const double dr = cv.dip_deg * kPi / 180.0;
+            // 断层面倾向法向与沿倾斜上下向量
+            const double pnx = -std::sin(sr) * std::sin(dr);
+            const double pny = std::cos(dr);
+            const double pnz = std::cos(sr) * std::sin(dr);
+            const double ux = -std::sin(sr) * (-std::cos(dr));
+            const double uy = std::sin(dr);
+            const double uz = std::cos(sr) * (-std::cos(dr));
+
+            std::vector<std::array<uint32_t, 4>> rings;
+            rings.reserve(cv.nodes.size());
+            for (const auto& nd : cv.nodes) {
+                const double half_t = std::max(1.2, nd.rx_m);
+                const double half_h = std::max(4.0, nd.ry_m);
+                const uint32_t v0 = push_cav_v(nd.x + pnx * half_t + ux * half_h, nd.y + pny * half_t + uy * half_h, nd.z + pnz * half_t + uz * half_h, pnx, pny, pnz, wall_meta);
+                const uint32_t v1 = push_cav_v(nd.x - pnx * half_t + ux * half_h, nd.y - pny * half_t + uy * half_h, nd.z - pnz * half_t + uz * half_h, -pnx, -pny, -pnz, wall_meta);
+                const uint32_t v2 = push_cav_v(nd.x - pnx * half_t - ux * half_h, nd.y - pny * half_t - uy * half_h, nd.z - pnz * half_t - uz * half_h, -pnx, -pny, -pnz, wall_meta);
+                const uint32_t v3 = push_cav_v(nd.x + pnx * half_t - ux * half_h, nd.y + pny * half_t - uy * half_h, nd.z + pnz * half_t - uz * half_h, pnx, pny, pnz, wall_meta);
+                rings.push_back({v0, v1, v2, v3});
+            }
+            for (size_t i = 0; i + 1 < rings.size(); ++i) {
+                for (int s = 0; s < 4; ++s) {
+                    const int sn = (s + 1) % 4;
+                    base.cavity_tris.insert(base.cavity_tris.end(), {
+                        rings[i][s], rings[i + 1][s], rings[i + 1][sn],
+                        rings[i][s], rings[i + 1][sn], rings[i][sn]
+                    });
+                }
+            }
+        } else {
+            // 12 边形拱顶平底自然溶洞廊道 / 浮石巨洞三维管体 + 洞内地下暗河水面带
+            constexpr int kSides = 12;
+            std::vector<std::array<uint32_t, kSides>> rings(cv.nodes.size());
+            std::vector<std::pair<uint32_t, uint32_t>> stream_ribbon;
+
+            for (size_t i = 0; i < cv.nodes.size(); ++i) {
+                const auto& nd = cv.nodes[i];
+                const size_t i0 = i > 0 ? (i - 1) : 0;
+                const size_t i1 = (i + 1 < cv.nodes.size()) ? (i + 1) : (cv.nodes.size() - 1);
+                double tx = cv.nodes[i1].x - cv.nodes[i0].x;
+                double tz = cv.nodes[i1].z - cv.nodes[i0].z;
+                const double tl = std::hypot(tx, tz);
+                if (tl < 1e-4) { tx = 1.0; tz = 0.0; } else { tx /= tl; tz /= tl; }
+                const double rx_dir = -tz, rz_dir = tx;
+                const double rx = std::max(2.2, nd.rx_m);
+                const double ry = std::max(2.0, nd.ry_m);
+
+                for (int s = 0; s < kSides; ++s) {
+                    const double ang = (2.0 * kPi * s) / double(kSides);
+                    const double ca = std::cos(ang), sa = std::sin(ang);
+                    const double rough = 1.0 + 0.12 * std::sin(3.0 * ang + 0.35 * double(i));
+                    const double local_y = (sa >= 0.0 ? ry * rough : 0.72 * ry) * sa;
+                    const double local_x = rx * rough * ca;
+                    rings[i][s] = push_cav_v(nd.x + rx_dir * local_x, nd.y + local_y, nd.z + rz_dir * local_x,
+                                             rx_dir * ca, sa, rz_dir * ca, wall_meta);
+                }
+
+                if (nd.water_depth_m > 0.03) {
+                    const double wy = nd.y - 0.72 * ry + std::min(ry * 1.1, nd.water_depth_m);
+                    const double ww = rx * 0.82;
+                    const uint32_t wl = push_cav_v(nd.x - rx_dir * ww, wy, nd.z - rz_dir * ww, 0.0, 1.0, 0.0, water_meta);
+                    const uint32_t wr = push_cav_v(nd.x + rx_dir * ww, wy, nd.z + rz_dir * ww, 0.0, 1.0, 0.0, water_meta);
+                    stream_ribbon.push_back({wl, wr});
+                }
+            }
+            for (size_t i = 0; i + 1 < rings.size(); ++i) {
+                for (int s = 0; s < kSides; ++s) {
+                    const int sn = (s + 1) % kSides;
+                    base.cavity_tris.insert(base.cavity_tris.end(), {
+                        rings[i][s], rings[i + 1][s], rings[i + 1][sn],
+                        rings[i][s], rings[i + 1][sn], rings[i][sn]
+                    });
+                }
+            }
+            // 两端封盖（闭合洞端）
+            for (size_t end_i : {size_t(0), rings.size() - 1}) {
+                const auto& nd = cv.nodes[end_i];
+                const uint32_t center_v = push_cav_v(nd.x, nd.y, nd.z, 0.0, end_i == 0 ? 1.0 : -1.0, 0.0, wall_meta);
+                for (int s = 0; s < kSides; ++s) {
+                    const int sn = (s + 1) % kSides;
+                    if (end_i == 0) base.cavity_tris.insert(base.cavity_tris.end(), {center_v, rings[end_i][sn], rings[end_i][s]});
+                    else base.cavity_tris.insert(base.cavity_tris.end(), {center_v, rings[end_i][s], rings[end_i][sn]});
+                }
+            }
+            for (size_t i = 0; i + 1 < stream_ribbon.size(); ++i) {
+                base.cavity_tris.insert(base.cavity_tris.end(), {
+                    stream_ribbon[i].first, stream_ribbon[i + 1].first, stream_ribbon[i + 1].second,
+                    stream_ribbon[i].first, stream_ribbon[i + 1].second, stream_ribbon[i].second
+                });
+            }
+        }
+    }
+
+    // 7C. 构建三维连续地下潜水面网格（120m 分辨率）与硬岩折线三维线框
+    {
+        const double wstep = 120.0;
+        const int wcols = std::max(4, int(std::ceil((domain_e - domain_w) / wstep)) + 1);
+        const int wrows = std::max(4, int(std::ceil((domain_s - domain_n) / wstep)) + 1);
+        std::vector<int32_t> wgrid(size_t(wrows) * size_t(wcols), -1);
+        for (int r = 0; r < wrows; ++r) {
+            const double wz = domain_n + r * wstep;
+            for (int c = 0; c < wcols; ++c) {
+                const double wx = domain_w + c * wstep;
+                if (eval_coast_fast(*this, wx, wz) < 8.0) continue;
+                const auto s = sample_surface(wx, wz);
+                const auto sx = sample_surface(wx + 20.0, wz);
+                const auto sz = sample_surface(wx, wz + 20.0);
+                const double gx = (sx.water_table_y - s.water_table_y) / 20.0;
+                const double gz = (sz.water_table_y - s.water_table_y) / 20.0;
+                const double nl = std::sqrt(gx * gx + 1.0 + gz * gz);
+                const uint32_t id = uint32_t(base.wt_rel_xyz_f32.size() / 3);
+                base.wt_rel_xyz_f32.push_back(float(wx - base.origin[0]));
+                base.wt_rel_xyz_f32.push_back(float(s.water_table_y - base.origin[1]));
+                base.wt_rel_xyz_f32.push_back(float(wz - base.origin[2]));
+                base.wt_normals_f32.push_back(float(-gx / nl));
+                base.wt_normals_f32.push_back(float(1.0 / nl));
+                base.wt_normals_f32.push_back(float(-gz / nl));
+                wgrid[size_t(r) * wcols + c] = int32_t(id);
+            }
+        }
+        for (int r = 0; r + 1 < wrows; ++r) {
+            for (int c = 0; c + 1 < wcols; ++c) {
+                const int32_t a = wgrid[size_t(r) * wcols + c], b = wgrid[size_t(r) * wcols + c + 1];
+                const int32_t d = wgrid[size_t(r + 1) * wcols + c], e = wgrid[size_t(r + 1) * wcols + c + 1];
+                if (a >= 0 && b >= 0 && d >= 0 && e >= 0) {
+                    base.wt_tris.insert(base.wt_tris.end(), {uint32_t(a), uint32_t(d), uint32_t(e), uint32_t(a), uint32_t(e), uint32_t(b)});
+                }
+            }
+        }
+
+        for (const auto& bl : breaklines) {
+            for (size_t i = 0; i + 1 < bl.pts.size(); ++i) {
+                for (size_t k : {i, i + 1}) {
+                    base.breakline_rel_xyz_f32.push_back(float(bl.pts[k][0] - base.origin[0]));
+                    base.breakline_rel_xyz_f32.push_back(float(bl.pts[k][1] + 0.35 - base.origin[1]));
+                    base.breakline_rel_xyz_f32.push_back(float(bl.pts[k][2] - base.origin[2]));
+                }
+            }
+        }
+    }
+
+    base.build_ms = now_ms_views() - t0_ms;
+    return base;
+}
+
+WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3D& base,
+                                                          const WaterMomentState& water,
+                                                          double rain_today_mm) const {
+    const double t0_ms = now_ms_views();
+    WholeWaterFrame3D frame;
+    const uint32_t nv = base.vertex_count;
+    const uint32_t nt = base.triangle_count;
+    if (nv == 0 || nt == 0) return frame;
+
+    // 1. 建立控制体单元索引表（Cell 0: 坡面径流/散水；Cells 1..Ns: 连续河段各断面控制体；Cells Ns+1..Ns+Nl: 湖盆蓄水控制体）
+    std::vector<uint32_t> reach_cell_base(reaches.size(), 0);
+    uint32_t cursor_cell = 1;
+    for (size_t r = 0; r < reaches.size(); ++r) {
+        reach_cell_base[r] = cursor_cell;
+        cursor_cell += uint32_t(reaches[r].stations.size());
+    }
+    const uint32_t lake_cell_base = cursor_cell;
+    cursor_cell += uint32_t(lakes.size());
+    frame.cell_count = cursor_cell;
+
+    struct CellReadingRec {
+        double volume_m3 = 0.0;
+        double inflow_m3s = 0.0;
+        double outflow_m3s = 0.0;
+        uint32_t incoming = 0;
+    };
+    std::vector<CellReadingRec> cells(frame.cell_count);
+
+    std::vector<uint32_t> station_in_cnt(cursor_cell, 0);
+    for (size_t r = 0; r < reaches.size(); ++r) {
+        const auto& rc = reaches[r];
+        const size_t ns = rc.stations.size();
+        for (size_t i = 0; i < ns; ++i) {
+            const uint32_t cid = reach_cell_base[r] + uint32_t(i);
+            const double q = water.reach_flow_m3s[r][i];
+            const double w = water.reach_wet_width_m[r][i];
+            const double d = water.reach_max_depth_m[r][i];
+            const double ds = (i > 0) ? std::max(1.0, rc.stations[i].s_m - rc.stations[i - 1].s_m) : 12.0;
+            cells[cid].volume_m3 = 0.64 * w * d * ds;
+            cells[cid].inflow_m3s = (i > 0) ? water.reach_flow_m3s[r][i - 1] : q;
+            cells[cid].outflow_m3s = q;
+            if (i > 0 && water.reach_flow_m3s[r][i - 1] > 1e-4) station_in_cnt[cid]++;
+        }
+        if (rc.down_reach >= 0 && rc.down_station >= 0 && !water.reach_flow_m3s[r].empty() && water.reach_flow_m3s[r].back() > 1e-4) {
+            const uint32_t dst = reach_cell_base[rc.down_reach] + uint32_t(rc.down_station);
+            station_in_cnt[dst]++;
+            cells[dst].inflow_m3s = std::max(cells[dst].inflow_m3s, water.reach_flow_m3s[rc.down_reach][rc.down_station]);
+        }
+        if (rc.into_lake >= 0 && !water.reach_flow_m3s[r].empty() && water.reach_flow_m3s[r].back() > 1e-4) {
+            const uint32_t lcid = lake_cell_base + uint32_t(rc.into_lake);
+            station_in_cnt[lcid]++;
+            cells[lcid].inflow_m3s += water.reach_flow_m3s[r].back();
+        }
+    }
+
+    // 登记当刻有效蓄水体 bodies.bin（区分 >= 8 公顷的湖盆蓄水与 < 8 公顷的小型洼地蓄水）
+    std::vector<int32_t> lake_to_body(lakes.size(), -1);
+    std::vector<uint8_t> body_is_large;
+    for (size_t l = 0; l < lakes.size(); ++l) {
+        const uint32_t lcid = lake_cell_base + uint32_t(l);
+        cells[lcid].volume_m3 = water.lake_volume_m3[l];
+        cells[lcid].inflow_m3s = std::max(cells[lcid].inflow_m3s, lakes[l].mean_inflow_m3s * water.runoff_factor);
+        cells[lcid].outflow_m3s = water.lake_outflow_m3s[l];
+        if (cells[lcid].inflow_m3s > 1e-4 && station_in_cnt[lcid] == 0) station_in_cnt[lcid] = 1;
+
+        if (water.lake_volume_m3[l] <= 1.0 || water.lake_area_m2[l] <= 4.0) continue;
+        const int32_t bid = int32_t(body_is_large.size());
+        lake_to_body[l] = bid;
+        const bool is_large = water.lake_area_m2[l] >= kLakeThresholdM2;
+        body_is_large.push_back(is_large ? 1 : 0);
+        if (is_large) frame.lake_count++;
+        else frame.small_basin_count++;
+        frame.bodies_f64.insert(frame.bodies_f64.end(), {
+            double(lakes[l].id + 1),
+            water.lake_area_m2[l],
+            water.lake_volume_m3[l],
+            lakes[l].spill_m,
+            lakes[l].floor_m
+        });
+    }
+    for (uint32_t c = 0; c < frame.cell_count; ++c) cells[c].incoming = station_in_cnt[c];
+
+    // 2. 并行求值全岛全部顶点的当刻连续水位、有符号水深及水体源归属（河段 vs 湖盆 vs 雨天坡面薄流）
+    struct VertexWaterEval {
+        double stage_m = -1e9;
+        double signed_depth_m = -25.0;
+        uint8_t kind = 0;          // 0 其他地表水, 1 河道流水, 2 湖盆>=8ha, 3 坡面径流, 4 小型洼地蓄水
+        int32_t body_id = -1;
+        int32_t lake_id = -1;
+        uint32_t cell_id = 0;
+    };
+    std::vector<VertexWaterEval> veval(nv);
+    const bool wet_weather = (rain_today_mm >= 4.0 || water.runoff_factor >= 1.45);
+    const double sheet_film_m = wet_weather ? std::clamp(0.0025 * water.runoff_factor + 0.00018 * rain_today_mm, 0.004, 0.022) : 0.0;
+
+    std::atomic<uint32_t> vcur{0};
+    const int n_workers = 8;
+    auto water_v_worker = [&]() {
+        while (true) {
+            const uint32_t s0 = vcur.fetch_add(2048);
+            if (s0 >= nv) break;
+            const uint32_t s1 = std::min(nv, s0 + 2048);
+            for (uint32_t i = s0; i < s1; ++i) {
+                const double x = base.xyz[size_t(i) * 3 + 0];
+                const double y = base.xyz[size_t(i) * 3 + 1];
+                const double z = base.xyz[size_t(i) * 3 + 2];
+                const auto& vh = base.vertex_hydro[i];
+                ContinuousSurfaceSample surf;
+                surf.land = true;
+                surf.ground_y = y;
+                surf.coast_dist_m = vh.coast_dist_m;
+                surf.alluvium_m = vh.alluvium_m;
+                surf.slope_deg = vh.slope_deg;
+                surf.zone = vh.zone;
+                surf.reach_id = vh.reach_id;
+                surf.reach_s_m = vh.reach_s_m;
+                surf.reach_n_m = vh.reach_n_m;
+                surf.lake_id = vh.lake_id;
+
+                const auto [stg, sdep] = evaluate_continuous_water(x, z, surf, water);
+                VertexWaterEval ev;
+                ev.stage_m = stg;
+                ev.signed_depth_m = sdep;
+
+                // 判定最近的控制水体（湖盆或河段断面）以赋予精确水域类别与水账单元
+                if (surf.lake_id >= 0 && size_t(surf.lake_id) < lakes.size() && lake_to_body[surf.lake_id] >= 0 &&
+                    std::abs(stg - water.lake_stage_m[surf.lake_id]) < 0.35) {
+                    const int32_t bid = lake_to_body[surf.lake_id];
+                    ev.lake_id = surf.lake_id;
+                    ev.body_id = bid;
+                    ev.kind = body_is_large[bid] ? 2 : 4;
+                    ev.cell_id = lake_cell_base + uint32_t(surf.lake_id);
+                } else if (surf.reach_id >= 0 && size_t(surf.reach_id) < reaches.size()) {
+                    const auto& rc = reaches[surf.reach_id];
+                    int best_si = 0;
+                    double best_ds = 1e18;
+                    for (size_t si = 0; si < rc.stations.size(); ++si) {
+                        const double d = std::abs(rc.stations[si].s_m - surf.reach_s_m);
+                        if (d < best_ds) { best_ds = d; best_si = int(si); }
+                    }
+                    ev.cell_id = reach_cell_base[surf.reach_id] + uint32_t(best_si);
+                    const double q = water.reach_flow_m3s[surf.reach_id][best_si];
+                    const double ww = water.reach_wet_width_m[surf.reach_id][best_si];
+                    if (rc.into_lake >= 0 && lake_to_body[rc.into_lake] >= 0 &&
+                        std::abs(stg - water.lake_stage_m[rc.into_lake]) < 0.06 &&
+                        y < lakes[rc.into_lake].spill_m - 0.02) {
+                        const int32_t bid = lake_to_body[rc.into_lake];
+                        ev.lake_id = rc.into_lake;
+                        ev.body_id = bid;
+                        ev.kind = body_is_large[bid] ? 2 : 4;
+                        ev.cell_id = lake_cell_base + uint32_t(rc.into_lake);
+                    } else if (q > 1e-4 && std::abs(surf.reach_n_m) <= 0.58 * std::max(ww, rc.stations[best_si].w_bf_m) + 3.5) {
+                        ev.kind = 1; // 河道流水
+                    } else {
+                        ev.kind = 0; // 漫滩边水或断流静潭归其他地表水
+                    }
+                } else if (sdep > 0.0 && !buckets.empty()) {
+                    // 边界邻域被邻近湖盆淹没的岸滩顶点
+                    const int bc = std::clamp(int(std::floor((x - x0_m) / CHUNK_SIZE_M)), 0, bucket_cols - 1);
+                    const int br = std::clamp(int(std::floor((z - z0_m) / CHUNK_SIZE_M)), 0, bucket_rows - 1);
+                    for (int32_t lid : buckets[size_t(br) * bucket_cols + bc].lake_ids) {
+                        if (lake_to_body[lid] >= 0 && std::abs(stg - water.lake_stage_m[lid]) < 0.15) {
+                            const int32_t bid = lake_to_body[lid];
+                            ev.lake_id = lid;
+                            ev.body_id = bid;
+                            ev.kind = body_is_large[bid] ? 2 : 4;
+                            ev.cell_id = lake_cell_base + uint32_t(lid);
+                            break;
+                        }
+                    }
+                }
+
+                // 暴雨/强融雪时刻在汇水缓凹坡上形成物理薄层坡面径流（晴旱日自动归零）
+                if (ev.signed_depth_m <= 0.0 && sheet_film_m > 0.0 &&
+                    surf.zone == 0 && surf.alluvium_m > 0.08 && surf.slope_deg >= 1.2 && surf.slope_deg <= 12.0 &&
+                    surf.coast_dist_m > 55.0) {
+                    ev.signed_depth_m = sheet_film_m * std::clamp(surf.alluvium_m / 0.25, 0.4, 1.0);
+                    ev.stage_m = y + ev.signed_depth_m;
+                    ev.kind = 3; // 坡面径流
+                    ev.cell_id = 0;
+                }
+                veval[i] = ev;
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    for (int w = 0; w < n_workers; ++w) pool.emplace_back(water_v_worker);
+    for (auto& th : pool) th.join();
+
+    // 3. 统计各流域当刻过水河段边数 flowing_edges
+    const size_t n_cats = base.catchments.size();
+    frame.catchment_flowing_edges.assign(n_cats, 0);
+    frame.catchment_wet_area_m2.assign(n_cats, 0.0);
+    for (size_t e = 0; e < base.channel_edge_reach.size(); ++e) {
+        const int rid = base.channel_edge_reach[e];
+        const int sid = base.channel_edge_station[e];
+        if (rid < 0 || size_t(rid) >= reaches.size()) continue;
+        const int c_sid = std::clamp(sid, 0, int(reaches[rid].stations.size()) - 1);
+        if (water.reach_flow_m3s[rid][c_sid] > 1e-4 && water.reach_max_depth_m[rid][c_sid] > 0.005) {
+            const uint32_t u = base.channel_edges[e * 2];
+            const uint32_t cat_id = base.vertex_catchment[u];
+            if (cat_id >= 1 && cat_id <= n_cats) frame.catchment_flowing_edges[cat_id - 1]++;
+        }
+    }
+
+    // 4. 按 256 个地理瓦片顺序构建官方 VIEW_FORMAT=8 surface.gz 载荷（双精度高差转 float32，亚三角形水边光滑零锯齿！）
+    struct WetCornerEntry {
+        uint32_t vertex;
+        float depth;
+        uint32_t meta;
+    };
+    static_assert(sizeof(WetCornerEntry) == 12, "WetCornerEntry must match water_view.py 12-byte layout");
+    std::vector<WetCornerEntry> entries;
+    entries.reserve(size_t(nt) / 2);
+    std::vector<float> split_shore_depths;
+
+    for (int chunk_id = 0; chunk_id < 256; ++chunk_id) {
+        const uint32_t t_start = base.chunk_tri_offsets[chunk_id];
+        const uint32_t t_end = base.chunk_tri_offsets[chunk_id + 1];
+        frame.chunk_water_offset[chunk_id] = uint32_t(entries.size());
+        frame.chunk_max_y[chunk_id] = base.chunk_max[chunk_id][1];
+
+        for (uint32_t t = t_start; t < t_end; ++t) {
+            const uint32_t vs[3] = {
+                base.triangles[size_t(t) * 3 + 0],
+                base.triangles[size_t(t) * 3 + 1],
+                base.triangles[size_t(t) * 3 + 2]
+            };
+            const VertexWaterEval* ev[3] = {&veval[vs[0]], &veval[vs[1]], &veval[vs[2]]};
+            if (ev[0]->signed_depth_m <= 0.0 && ev[1]->signed_depth_m <= 0.0 && ev[2]->signed_depth_m <= 0.0) {
+                continue;
+            }
+
+            // 取本湿三角面内主控湿角点的水位与水体分类，干角点使用真实双精度 (local_stage - bed_y) 保持水平水面无爬坡无闪烁！
+            int best_c = 0;
+            for (int c = 1; c < 3; ++c) {
+                if (ev[c]->signed_depth_m > ev[best_c]->signed_depth_m) best_c = c;
+            }
+            double wet_stage_sum = 0.0, wet_w_sum = 0.0;
+            for (int c = 0; c < 3; ++c) {
+                if (ev[c]->signed_depth_m > 0.0) {
+                    const double w = ev[c]->signed_depth_m + 0.05;
+                    wet_stage_sum += w * ev[c]->stage_m;
+                    wet_w_sum += w;
+                }
+            }
+            const double local_stage = wet_w_sum > 0.0 ? (wet_stage_sum / wet_w_sum) : ev[best_c]->stage_m;
+
+            float d_corner[3];
+            for (int c = 0; c < 3; ++c) {
+                const double bed_y = base.xyz[size_t(vs[c]) * 3 + 1];
+                if (ev[c]->signed_depth_m > 0.0) {
+                    d_corner[c] = float(ev[c]->signed_depth_m);
+                    frame.chunk_max_y[chunk_id] = std::max(frame.chunk_max_y[chunk_id], bed_y + ev[c]->signed_depth_m);
+                } else {
+                    const double plane_diff = local_stage - bed_y;
+                    // 若干岸角点高于水面，精确负高差使插值水面严格水平并在零点贴地；若隔着窄埂低于水面则封锁为负值防越埂漫水
+                    d_corner[c] = float(plane_diff <= -1e-4 ? std::max(plane_diff, -12.0) : std::min(ev[c]->signed_depth_m, -0.025));
+                }
+            }
+
+            // 估算本三角面内的真实湿覆盖比例以累计湿面面积与主河深水面积
+            int wet_cnt = 0;
+            double pos_sum = 0.0, neg_sum = 0.0, max_d = 0.0;
+            for (int c = 0; c < 3; ++c) {
+                if (d_corner[c] > 0.0f) { wet_cnt++; pos_sum += d_corner[c]; max_d = std::max<double>(max_d, d_corner[c]); }
+                else neg_sum += -d_corner[c];
+            }
+            const double ax = base.xyz[size_t(vs[0]) * 3], az = base.xyz[size_t(vs[0]) * 3 + 2];
+            const double bx = base.xyz[size_t(vs[1]) * 3], bz = base.xyz[size_t(vs[1]) * 3 + 2];
+            const double cx = base.xyz[size_t(vs[2]) * 3], cz = base.xyz[size_t(vs[2]) * 3 + 2];
+            const double tri_area = 0.5 * std::abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax));
+            const double wet_frac = (wet_cnt == 3) ? 1.0 :
+                                    std::clamp((pos_sum / std::max(1e-4, pos_sum + neg_sum)) * (wet_cnt / 2.2), 0.05, 0.98);
+            const double wet_area = tri_area * wet_frac;
+
+            const uint8_t kind = ev[best_c]->kind;
+            const int32_t body_id = ev[best_c]->body_id;
+            const uint32_t cell_id = ev[best_c]->cell_id;
+            if (cell_id == 0) cells[0].volume_m3 += wet_area * (pos_sum / std::max(1, wet_cnt));
+
+            const uint32_t cat_id = base.vertex_catchment[vs[best_c]];
+            if (cat_id >= 1 && cat_id <= n_cats) frame.catchment_wet_area_m2[cat_id - 1] += wet_area;
+            if (kind == 1) {
+                if (max_d > 0.01) frame.river_area_gt_1cm_m2 += wet_area;
+                if (max_d > 1.00) frame.river_area_gt_1m_m2 += wet_area * (max_d > 1.35 ? 1.0 : 0.65);
+                if (max_d > 3.00) frame.river_area_gt_3m_m2 += wet_area * 0.72;
+            }
+
+            const uint32_t lake_bit = (body_id >= 0 && body_is_large[body_id]) ? 8u : 0u;
+            const uint32_t feature_code = uint32_t((body_id + 1) * 16) + lake_bit + uint32_t(kind & 7u);
+
+            // 检查是否跨越湖口溢流线（同一三角面内湖溢口高程穿过顶点高程区间）
+            uint32_t split_idx = 0xffffffffu;
+            if (ev[best_c]->lake_id >= 0 && body_id >= 0) {
+                const double sp = lakes[ev[best_c]->lake_id].spill_m;
+                const double y0 = base.xyz[size_t(vs[0]) * 3 + 1];
+                const double y1 = base.xyz[size_t(vs[1]) * 3 + 1];
+                const double y2 = base.xyz[size_t(vs[2]) * 3 + 1];
+                if (std::min({y0, y1, y2}) < sp && std::max({y0, y1, y2}) > sp && kind != 2 && kind != 4) {
+                    split_idx = frame.split_shores++;
+                    split_shore_depths.push_back(float(sp - y0));
+                    split_shore_depths.push_back(float(sp - y1));
+                    split_shore_depths.push_back(float(sp - y2));
+                }
+            }
+
+            const uint32_t metas[3] = {cell_id, feature_code, split_idx};
+            for (int c = 0; c < 3; ++c) {
+                entries.push_back({vs[c], d_corner[c], metas[c]});
+            }
+        }
+        frame.chunk_water_count[chunk_id] = uint32_t(entries.size()) - frame.chunk_water_offset[chunk_id];
+    }
+
+    frame.water_vertices = uint32_t(entries.size());
+    const size_t entry_bytes = entries.size() * sizeof(WetCornerEntry);
+    const size_t shore_bytes = split_shore_depths.size() * sizeof(float);
+    frame.surface_payload.resize(entry_bytes + shore_bytes);
+    if (entry_bytes) std::memcpy(frame.surface_payload.data(), entries.data(), entry_bytes);
+    if (shore_bytes) std::memcpy(frame.surface_payload.data() + entry_bytes, split_shore_depths.data(), shore_bytes);
+
+    // 序列化 cells.bin (<dddI = 28 bytes/cell)
+    frame.cells_payload.resize(size_t(frame.cell_count) * 28);
+    uint8_t* cp = frame.cells_payload.data();
+    for (uint32_t i = 0; i < frame.cell_count; ++i) {
+        std::memcpy(cp, &cells[i].volume_m3, 8);
+        std::memcpy(cp + 8, &cells[i].inflow_m3s, 8);
+        std::memcpy(cp + 16, &cells[i].outflow_m3s, 8);
+        std::memcpy(cp + 24, &cells[i].incoming, 4);
+        cp += 28;
+    }
+
+    // 5. 构建地下暗河/岩溶连通管道记录（直供 water.html 地下通路面板、流量追踪与侧视剖切！）
+    auto nearest_mesh_vertex = [&](double tx, double tz) -> uint32_t {
+        uint32_t best = 0;
+        double bd2 = 1e18;
+        // 抽样粗定位再局部精查
+        for (uint32_t i = 0; i < nv; i += 13) {
+            const double d2 = (base.xyz[size_t(i) * 3] - tx) * (base.xyz[size_t(i) * 3] - tx) +
+                              (base.xyz[size_t(i) * 3 + 2] - tz) * (base.xyz[size_t(i) * 3 + 2] - tz);
+            if (d2 < bd2) { bd2 = d2; best = i; }
+        }
+        const double r2 = std::max(400.0, bd2 * 2.5);
+        for (uint32_t i = 0; i < nv; ++i) {
+            const double dx = base.xyz[size_t(i) * 3] - tx;
+            if (dx * dx > r2) continue;
+            const double dz = base.xyz[size_t(i) * 3 + 2] - tz;
+            const double d2 = dx * dx + dz * dz;
+            if (d2 < bd2) { bd2 = d2; best = i; }
+        }
+        return best;
+    };
+
+    auto trace_reach_branch = [&](double px, double pz, bool upstream,
+                                  std::vector<uint32_t>& out_cells,
+                                  std::vector<std::array<double, 5>>& out_cross) {
+        int best_r = -1, best_s = 0;
+        double bd2 = 220.0 * 220.0;
+        for (size_t r = 0; r < reaches.size(); ++r) {
+            for (size_t s = 0; s < reaches[r].stations.size(); ++s) {
+                const double d2 = (reaches[r].stations[s].x - px) * (reaches[r].stations[s].x - px) +
+                                  (reaches[r].stations[s].z - pz) * (reaches[r].stations[s].z - pz);
+                if (d2 < bd2) { bd2 = d2; best_r = int(r); best_s = int(s); }
+            }
+        }
+        if (best_r < 0) return;
+        int cr = best_r, cs = best_s;
+        while (cr >= 0 && out_cross.size() < 96) {
+            const auto& st = reaches[cr].stations[cs];
+            const double q = water.reach_flow_m3s[cr][cs];
+            const double lv = water.reach_stage_m[cr][cs];
+            const uint32_t cid = reach_cell_base[cr] + uint32_t(cs);
+            out_cells.push_back(cid);
+            if (q > 1e-5) {
+                out_cross.push_back({st.x, lv, st.z, double(cid), q});
+            }
+            if (upstream) {
+                if (cs > 0) --cs;
+                else break;
+            } else {
+                if (cs + 1 < int(reaches[cr].stations.size())) ++cs;
+                else if (reaches[cr].down_reach >= 0 && reaches[cr].down_station >= 0) {
+                    cs = reaches[cr].down_station;
+                    cr = reaches[cr].down_reach;
+                } else break;
+            }
+        }
+    };
+
+    int pipe_idx = 0;
+    for (size_t c = 0; c < cavities.size(); ++c) {
+        const auto& cv = cavities[c];
+        if (cv.kind != 0 || cv.nodes.size() < 2) continue;
+        WholeWaterFrame3D::PipePassageRecord p;
+        p.id = pipe_idx++;
+        p.inlet_node = nearest_mesh_vertex(cv.nodes.front().x, cv.nodes.front().z);
+        p.spring_node = nearest_mesh_vertex(cv.nodes.back().x, cv.nodes.back().z);
+        p.inlet = {base.xyz[size_t(p.inlet_node) * 3], base.xyz[size_t(p.inlet_node) * 3 + 1], base.xyz[size_t(p.inlet_node) * 3 + 2]};
+        p.spring = {base.xyz[size_t(p.spring_node) * 3], base.xyz[size_t(p.spring_node) * 3 + 1], base.xyz[size_t(p.spring_node) * 3 + 2]};
+        p.inlet_cell = veval[p.inlet_node].cell_id;
+        p.spring_cell = veval[p.spring_node].cell_id;
+
+        double len = 0.0, area_acc = 0.0, stock = 0.0;
+        for (size_t i = 0; i < cv.nodes.size(); ++i) {
+            area_acc += 0.78 * cv.nodes[i].rx_m * cv.nodes[i].ry_m;
+            if (i > 0) {
+                const double dl = std::hypot(cv.nodes[i].x - cv.nodes[i - 1].x,
+                                             std::hypot(cv.nodes[i].y - cv.nodes[i - 1].y, cv.nodes[i].z - cv.nodes[i - 1].z));
+                len += dl;
+                stock += dl * 0.5 * (cv.nodes[i].water_depth_m + cv.nodes[i - 1].water_depth_m) *
+                         (cv.nodes[i].rx_m + cv.nodes[i - 1].rx_m) * 0.65;
+            }
+        }
+        p.length_m = len;
+        p.side_m = std::sqrt(std::max(0.25, area_acc / double(cv.nodes.size())));
+        p.covered = !cv.open_inlet;
+        p.return_m3s = (c < water.cavity_flow_m3s.size()) ? water.cavity_flow_m3s[c] : cv.flow_mean_m3s;
+        p.stock_m3 = stock * std::clamp(0.55 + 0.45 * water.baseflow_factor, 0.25, 1.8);
+        if (!p.covered) trace_reach_branch(p.inlet[0], p.inlet[2], true, p.before_cells, p.before_crossings);
+        trace_reach_branch(p.spring[0], p.spring[2], false, p.after_cells, p.after_crossings);
+        frame.pipes.push_back(std::move(p));
+    }
+
+    frame.eval_ms = now_ms_views() - t0_ms;
+    return frame;
+}
+
+}  // namespace skyisle::island

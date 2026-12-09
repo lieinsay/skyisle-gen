@@ -1587,6 +1587,20 @@ int main() try {
             }
         }
         CHECK(matched_seam_pts >= 4);
+
+        // 验证整岛无缝三维底座（地表非规则贴线三角网 + 地貌九分类 + 空岛底壳 + 地下三维空间）与水系帧导出契约
+        const auto whole = restored.build_whole_island_base(2, 512.0);
+        CHECK(whole.vertex_count > 100 && whole.triangle_count > 150);
+        CHECK(!whole.coast_edges.empty() && !whole.channel_edges.empty());
+        CHECK(!whole.catchments.empty() && whole.vertex_catchment.size() == whole.vertex_count);
+        CHECK(!whole.bottom_tris.empty());
+        double lf_area_sum = 0.0;
+        for (double a : whole.landform_area_m2) lf_area_sum += a;
+        CHECK(lf_area_sum > 4.0e6);
+        const auto wframe = restored.evaluate_water_view_frame(whole, wm, 55.0);
+        CHECK(wframe.cell_count >= 1 && wframe.water_vertices > 0 && (wframe.water_vertices % 3) == 0);
+        CHECK(wframe.surface_payload.size() == 12u * (size_t(wframe.water_vertices) + size_t(wframe.split_shores)));
+        CHECK(wframe.cells_payload.size() == 28u * size_t(wframe.cell_count));
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

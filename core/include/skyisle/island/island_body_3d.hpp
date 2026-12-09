@@ -256,6 +256,172 @@ struct DeepReachMetric {
     double center_x = 0.0, center_z = 0.0;
 };
 
+// 地表成因地貌九分类（服务「岛屿地形与地下 3D 透视」分类审核）
+enum SurfaceLandformClass : uint8_t {
+    LF_COASTAL_RIM = 0,        // 海岸与临空岛缘过渡带
+    LF_BARE_CLIFF = 1,         // 裸岩陡崖与硬棱岩壁（坡度 >= 26.5° 且薄土，启用几何硬法线）
+    LF_ROCK_RIDGE = 2,         // 裸岩山脊、峰岭与层阶岩台
+    LF_TALUS_SLOPE = 3,        // 崖脚崩积倒石堆（粗角砾，休止角 ~36°）
+    LF_REGOLITH_SLOPE = 4,     // 风化残积覆土丘陵与山坡（坡度 >= 7.5°，休止角 ~27.5°）
+    LF_GENTLE_PLATEAU = 5,     // 连绵缓坡、山间平坝与构造台地（坡度 < 7.5°）
+    LF_ALLUVIAL_VALLEY = 6,    // 冲积河谷与漫滩阶地（砂砾粉砂，休止角 ~32°）
+    LF_CHANNEL_BED = 7,        // 连续河槽床面（含弯道凹岸深潭与砾石浅滩槛）
+    LF_LAKE_BASIN = 8,         // 成因湖盆与汇水洼地底床
+    LF_CLASS_COUNT = 9
+};
+
+struct BodyCatchmentInfo {
+    uint32_t id = 0;                   // 1..M
+    uint32_t outlet_node = 0;          // 整岛网格顶点下标
+    int channel_rank = 0;              // 按面积排序的有河流域编号（1, 2, ...；无河坡面为 0）
+    bool major_scale = false;          // 是否属于主河流域（Strahler >= 3 且达主河面积档）
+    int stream_order = 0;              // 出口最高 Strahler 河序
+    int headwaters = 0;                // 源头支流数
+    double longest_channel_m = 0.0;    // 最长连续调查河路（m）
+    double area_m2 = 0.0;              // 汇水陆地水平面积（m²）
+    int tree_id = -1;                  // 对应的连续河网树编号（无河坡面为 -1）
+};
+
+struct LandformHotspot {
+    uint8_t landform = 0;              // SurfaceLandformClass
+    double x = 0.0, y = 0.0, z = 0.0;  // 代表性观测中心世界坐标（m）
+    double span_m = 420.0;             // 建议观察跨度（m）
+    double metric_value = 0.0;         // 代表性指标（如崖面坡度、深槽深度、漫滩宽度、台地连片面积）
+};
+
+struct SubsurfaceCavitySummary {
+    int id = 0;
+    uint8_t kind = 0;                  // 0 石灰岩溶洞与暗河 / 1 断层热液矿脉 / 2 浮石骨架巨洞
+    bool open_inlet = false;
+    bool open_outlet = false;
+    double length_m = 0.0;
+    double max_span_m = 0.0;
+    double min_y = 0.0, max_y = 0.0;
+    double mean_burial_m = 0.0;        // 平均埋深（距地表米数）
+    double flow_mean_m3s = 0.0;
+    double water_volume_m3 = 0.0;
+    std::array<double, 3> center{};
+    std::array<double, 3> inlet{};
+    std::array<double, 3> outlet{};
+};
+
+// 整岛无缝三维连续网格与地下实体底座（跨历日共享同一份顶点、分块索引、流域归属、地貌分类与地下三维网格）
+struct WholeIslandBase3D {
+    double build_ms = 0.0;
+    std::array<double, 3> origin{};
+    std::array<double, 3> surface_low{}, surface_high{};
+    std::array<double, 3> full_low{}, full_high{}; // 含空岛浮石底壳的完整三维包围盒
+
+    // 1. 地表无缝非规则贴线三角网（按 16×16 空间瓦片排序，共 N 个顶点、T 个三角形）
+    uint32_t vertex_count = 0;
+    uint32_t triangle_count = 0;
+    std::vector<double> xyz;               // [N * 3] 世界双精度坐标 (x, ground_y, z)
+    std::vector<float> rel_xyz_f32;        // [N * 3] 相对 origin 的 float32 坐标（直供 WebGL）
+    std::vector<float> soil_wt_f32;        // [N * 2] (soil_m, ground_y - water_table_y)
+    std::vector<float> normals_f32;        // [N * 3] C2 连续解析单位法线
+    std::vector<uint32_t> vertex_meta;     // [N] bits 0..3: 地貌类, 4..7: 表层材料, 8..11: 下伏基岩, 12: 硬棱标记, 13..24: 流域号
+    std::vector<uint32_t> vertex_catchment;// [N] 1..M 流域编号（直供 water.html）
+
+    std::vector<uint32_t> triangles;       // [T * 3] 顶点索引（已按 256 个地理瓦片分块连续排列）
+    std::vector<uint8_t> tri_landform;     // [T] 三角面主地貌分类 0..8
+    std::vector<uint8_t> tri_hard_face;    // [T] 是否为 >= 26.5° 硬岩陡崖折角面
+    std::array<uint32_t, 257> chunk_tri_offsets{}; // 16×16 瓦片的起始三角形下标
+    std::array<std::array<double, 3>, 256> chunk_min{}, chunk_max{};
+
+    std::vector<uint32_t> coast_edges;     // [E_coast * 2] 精确贴合 coast_dist == 0 的闭合外海岸边
+    std::vector<uint32_t> channel_edges;   // [E_chan * 2] 共用床面顶点的连续河道中心线边
+    std::vector<int32_t> channel_edge_reach;   // [E_chan] 所属河段编号
+    std::vector<int32_t> channel_edge_station; // [E_chan] 所属断面下标
+
+    std::vector<BodyCatchmentInfo> catchments;
+    std::array<double, LF_CLASS_COUNT> landform_area_m2{};
+    std::array<uint32_t, LF_CLASS_COUNT> landform_tri_count{};
+    std::array<double, SUB_MAT_COUNT> surface_mat_area_m2{};
+    std::array<double, SUB_MAT_COUNT> bedrock_mat_area_m2{};
+    uint32_t hard_cliff_tri_count = 0;
+    double hard_cliff_area_m2 = 0.0;
+    std::vector<LandformHotspot> hotspots;
+
+    // 2. 空岛临空断崖壁 + 倒锥浮石底壳三维闭合网格（与地表 coast_edges 逐顶点无缝缝合）
+    std::vector<float> bottom_rel_xyz_f32; // [Nb * 3]
+    std::vector<float> bottom_normals_f32; // [Nb * 3]
+    std::vector<uint8_t> bottom_mat_u8;    // [Nb] SubsurfaceMat
+    std::vector<uint32_t> bottom_tris;     // [Tb * 3]
+
+    // 3. 天然三维地下空间网格（溶洞廊道、地下暗河水面、倾斜断层矿脉片、深部浮石空腔）
+    std::vector<float> cavity_rel_xyz_f32; // [Nc * 3]
+    std::vector<float> cavity_normals_f32; // [Nc * 3]
+    std::vector<uint32_t> cavity_meta_u32; // [Nc] bits 0..15: cavity_id, 16..19: kind, 20: is_underground_water
+    std::vector<uint32_t> cavity_tris;     // [Tc * 3]
+    std::vector<SubsurfaceCavitySummary> cavity_summaries;
+
+    // 4. 三维连续地下潜水面网格与硬岩折线线框
+    std::vector<float> wt_rel_xyz_f32;     // [Nw * 3]
+    std::vector<float> wt_normals_f32;     // [Nw * 3]
+    std::vector<uint32_t> wt_tris;         // [Tw * 3]
+    std::vector<float> breakline_rel_xyz_f32; // [E_brk * 2 * 3] GL_LINES 端点相对坐标
+
+    // 5. 预缓存各顶点的河段/湖盆投影参数，使任意历日水情切换无需重跑地表样条差分（~200ms 极速换日）
+    struct CachedVertexHydro {
+        int32_t reach_id = -1;
+        int32_t lake_id = -1;
+        float reach_s_m = 0.0f;
+        float reach_n_m = 0.0f;
+        float alluvium_m = 0.0f;
+        float slope_deg = 0.0f;
+        float coast_dist_m = 0.0f;
+        uint8_t zone = 0;
+    };
+    std::vector<CachedVertexHydro> vertex_hydro;
+};
+
+// 指定历日时刻在 WholeIslandBase3D 上的三维水系视图帧（直接对接官方 water.html VIEW_FORMAT = 8）
+struct WholeWaterFrame3D {
+    double eval_ms = 0.0;
+    uint32_t cell_count = 0;
+    uint32_t water_vertices = 0;           // 湿三角形数 * 3
+    uint32_t split_shores = 0;
+    int lake_count = 0;                    // 面积 >= 8 公顷的湖盆数
+    int small_basin_count = 0;             // 面积 < 8 公顷的小型洼地蓄水数
+
+    // 与官方 surface.gz 逐字节同构的湿面记录：[water_vertices] 项 (vertex_u32, depth_f32, meta_u32) + [split_shores * 3] 项 float32
+    std::vector<uint8_t> surface_payload;
+    // 与官方 cells.bin 逐字节同构：[cell_count] 项 <dddI (volume_m3, inflow_m3s, outflow_m3s, incoming_faces)
+    std::vector<uint8_t> cells_payload;
+    // 与官方 bodies.bin 逐字节同构：[num_bodies * 5] 项 float64 (id, area_m2, volume_m3, spill_m, bottom_m)
+    std::vector<double> bodies_f64;
+
+    std::array<uint32_t, 256> chunk_water_offset{};
+    std::array<uint32_t, 256> chunk_water_count{};
+    std::array<double, 256> chunk_max_y{};
+
+    std::vector<int> catchment_flowing_edges;
+    std::vector<double> catchment_wet_area_m2;
+    double river_area_gt_1cm_m2 = 0.0;
+    double river_area_gt_1m_m2 = 0.0;
+    double river_area_gt_3m_m2 = 0.0;
+
+    struct PipePassageRecord {
+        int id = 0;
+        uint32_t inlet_node = 0;
+        uint32_t spring_node = 0;
+        std::array<double, 3> inlet{};
+        std::array<double, 3> spring{};
+        uint32_t inlet_cell = 0;
+        uint32_t spring_cell = 0;
+        double length_m = 0.0;
+        double side_m = 0.0;
+        bool covered = false;
+        double stock_m3 = 0.0;
+        double return_m3s = 0.0;
+        std::vector<uint32_t> before_cells;
+        std::vector<std::array<double, 5>> before_crossings;
+        std::vector<uint32_t> after_cells;
+        std::vector<std::array<double, 5>> after_crossings;
+    };
+    std::vector<PipePassageRecord> pipes;
+};
+
 class IslandBody3D {
 public:
     static constexpr double CHUNK_SIZE_M = 256.0;
@@ -345,6 +511,13 @@ public:
     OverviewRaster sample_overview_raster(double west, double north, double east, double south,
                                           int width, int height,
                                           const WaterMomentState* water = nullptr) const;
+
+    // 构建整岛无缝三维贴线网格、地貌九分类、流域分区与地下三维实体底座（供水系 3D 透视与地形地下 3D 透视共用）
+    WholeIslandBase3D build_whole_island_base(int threads = 8, double tile_size_m = 512.0) const;
+
+    // 在整岛三维底座上求值指定时刻的三维水面、湿边裁剪、水账控制体与岩溶暗河通路（直供 water.html VIEW_FORMAT = 8）
+    WholeWaterFrame3D evaluate_water_view_frame(const WholeIslandBase3D& base, const WaterMomentState& water,
+                                                double rain_today_mm = 0.0) const;
 };
 
 }  // namespace skyisle::island

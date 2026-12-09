@@ -111,6 +111,188 @@ nb::dict mesh_to_dict(ChunkSurfaceMesh&& m) {
 }  // namespace
 
 void bind_island_body(nb::module_& m) {
+    nb::class_<WholeIslandBase3D>(m, "WholeIslandBase3D")
+        .def_ro("build_ms", &WholeIslandBase3D::build_ms)
+        .def_ro("vertex_count", &WholeIslandBase3D::vertex_count)
+        .def_ro("triangle_count", &WholeIslandBase3D::triangle_count)
+        .def_ro("origin", &WholeIslandBase3D::origin)
+        .def_ro("surface_low", &WholeIslandBase3D::surface_low)
+        .def_ro("surface_high", &WholeIslandBase3D::surface_high)
+        .def_ro("full_low", &WholeIslandBase3D::full_low)
+        .def_ro("full_high", &WholeIslandBase3D::full_high)
+        .def_ro("hard_cliff_tri_count", &WholeIslandBase3D::hard_cliff_tri_count)
+        .def_ro("hard_cliff_area_m2", &WholeIslandBase3D::hard_cliff_area_m2)
+        .def("export_water_terrain_bytes", [](const WholeIslandBase3D& self) {
+            // 逐字节对齐官方 water_view.py 的 terrain.gz 解压内容：
+            //   rel_xyz_f32 [3*N*4] + triangles [3*T*4] + coast_edges [2*Ec*4] + channel_edges [2*Eh*4] + vertex_catchment [N*4]
+            const size_t b_xyz = self.rel_xyz_f32.size() * sizeof(float);
+            const size_t b_tri = self.triangles.size() * sizeof(uint32_t);
+            const size_t b_cst = self.coast_edges.size() * sizeof(uint32_t);
+            const size_t b_chn = self.channel_edges.size() * sizeof(uint32_t);
+            const size_t b_own = self.vertex_catchment.size() * sizeof(uint32_t);
+            std::vector<uint8_t> buf(b_xyz + b_tri + b_cst + b_chn + b_own);
+            uint8_t* p = buf.data();
+            if (b_xyz) { std::memcpy(p, self.rel_xyz_f32.data(), b_xyz); p += b_xyz; }
+            if (b_tri) { std::memcpy(p, self.triangles.data(), b_tri); p += b_tri; }
+            if (b_cst) { std::memcpy(p, self.coast_edges.data(), b_cst); p += b_cst; }
+            if (b_chn) { std::memcpy(p, self.channel_edges.data(), b_chn); p += b_chn; }
+            if (b_own) { std::memcpy(p, self.vertex_catchment.data(), b_own); p += b_own; }
+            return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
+        })
+        .def("export_terrain3d_surface_bytes", [](const WholeIslandBase3D& self) {
+            // 地形与地下 3D 透视地表二进制包：
+            //   rel_xyz_f32 [3*N*4] + soil_wt_f32 [2*N*4] + normals_f32 [3*N*4] + vertex_meta [N*4] +
+            //   triangles [3*T*4] + coast_edges [2*Ec*4] + channel_edges [2*Eh*4]
+            const size_t b0 = self.rel_xyz_f32.size() * sizeof(float);
+            const size_t b1 = self.soil_wt_f32.size() * sizeof(float);
+            const size_t b2 = self.normals_f32.size() * sizeof(float);
+            const size_t b3 = self.vertex_meta.size() * sizeof(uint32_t);
+            const size_t b4 = self.triangles.size() * sizeof(uint32_t);
+            const size_t b5 = self.coast_edges.size() * sizeof(uint32_t);
+            const size_t b6 = self.channel_edges.size() * sizeof(uint32_t);
+            std::vector<uint8_t> buf(b0 + b1 + b2 + b3 + b4 + b5 + b6);
+            uint8_t* p = buf.data();
+            auto push = [&](const void* src, size_t n) { if (n) { std::memcpy(p, src, n); p += n; } };
+            push(self.rel_xyz_f32.data(), b0);
+            push(self.soil_wt_f32.data(), b1);
+            push(self.normals_f32.data(), b2);
+            push(self.vertex_meta.data(), b3);
+            push(self.triangles.data(), b4);
+            push(self.coast_edges.data(), b5);
+            push(self.channel_edges.data(), b6);
+            return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
+        })
+        .def("export_terrain3d_subsurface_bytes", [](const WholeIslandBase3D& self) {
+            // 地下三维实体二进制包：
+            //   1. 空岛底壳与临空壁：bottom_xyz [3*Nb*4], bottom_norm [3*Nb*4], bottom_mat_u32 [Nb*4], bottom_tris [3*Tb*4]
+            //   2. 地下三维空间（溶洞/暗河/矿脉/巨洞）：cav_xyz [3*Nc*4], cav_norm [3*Nc*4], cav_meta [Nc*4], cav_tris [3*Tc*4]
+            //   3. 地下连续潜水面：wt_xyz [3*Nw*4], wt_norm [3*Nw*4], wt_tris [3*Tw*4]
+            //   4. 硬岩山崖特征折线：breakline_xyz [Eb*2*3*4]
+            std::vector<uint32_t> bmat32(self.bottom_mat_u8.size());
+            for (size_t i = 0; i < bmat32.size(); ++i) bmat32[i] = uint32_t(self.bottom_mat_u8[i]);
+
+            const size_t s_bx = self.bottom_rel_xyz_f32.size() * 4;
+            const size_t s_bn = self.bottom_normals_f32.size() * 4;
+            const size_t s_bm = bmat32.size() * 4;
+            const size_t s_bt = self.bottom_tris.size() * 4;
+            const size_t s_cx = self.cavity_rel_xyz_f32.size() * 4;
+            const size_t s_cn = self.cavity_normals_f32.size() * 4;
+            const size_t s_cm = self.cavity_meta_u32.size() * 4;
+            const size_t s_ct = self.cavity_tris.size() * 4;
+            const size_t s_wx = self.wt_rel_xyz_f32.size() * 4;
+            const size_t s_wn = self.wt_normals_f32.size() * 4;
+            const size_t s_wt = self.wt_tris.size() * 4;
+            const size_t s_bl = self.breakline_rel_xyz_f32.size() * 4;
+
+            std::vector<uint8_t> buf(s_bx + s_bn + s_bm + s_bt + s_cx + s_cn + s_cm + s_ct + s_wx + s_wn + s_wt + s_bl);
+            uint8_t* p = buf.data();
+            auto push = [&](const void* src, size_t n) { if (n) { std::memcpy(p, src, n); p += n; } };
+            push(self.bottom_rel_xyz_f32.data(), s_bx);
+            push(self.bottom_normals_f32.data(), s_bn);
+            push(bmat32.data(), s_bm);
+            push(self.bottom_tris.data(), s_bt);
+            push(self.cavity_rel_xyz_f32.data(), s_cx);
+            push(self.cavity_normals_f32.data(), s_cn);
+            push(self.cavity_meta_u32.data(), s_cm);
+            push(self.cavity_tris.data(), s_ct);
+            push(self.wt_rel_xyz_f32.data(), s_wx);
+            push(self.wt_normals_f32.data(), s_wn);
+            push(self.wt_tris.data(), s_wt);
+            push(self.breakline_rel_xyz_f32.data(), s_bl);
+            return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
+        })
+        .def("metadata", [](const WholeIslandBase3D& self) {
+            nb::dict d;
+            d["build_ms"] = self.build_ms;
+            d["origin"] = self.origin;
+            d["surface_bounds"] = std::array<std::array<double, 3>, 2>{self.surface_low, self.surface_high};
+            d["full_bounds"] = std::array<std::array<double, 3>, 2>{self.full_low, self.full_high};
+            d["points"] = self.vertex_count;
+            d["triangles"] = self.triangle_count;
+            d["coast_edges"] = self.coast_edges.size() / 2;
+            d["channel_edges"] = self.channel_edges.size() / 2;
+            d["hard_cliff_triangles"] = self.hard_cliff_tri_count;
+            d["hard_cliff_area_m2"] = self.hard_cliff_area_m2;
+            d["landform_area_m2"] = self.landform_area_m2;
+            d["landform_tri_count"] = self.landform_tri_count;
+            d["surface_mat_area_m2"] = self.surface_mat_area_m2;
+            d["bedrock_mat_area_m2"] = self.bedrock_mat_area_m2;
+
+            d["bottom_vertices"] = self.bottom_mat_u8.size();
+            d["bottom_triangles"] = self.bottom_tris.size() / 3;
+            d["cavity_vertices"] = self.cavity_meta_u32.size();
+            d["cavity_triangles"] = self.cavity_tris.size() / 3;
+            d["wt_vertices"] = self.wt_rel_xyz_f32.size() / 3;
+            d["wt_triangles"] = self.wt_tris.size() / 3;
+            d["breakline_segments"] = self.breakline_rel_xyz_f32.size() / 6;
+
+            nb::list chunks;
+            for (int k = 0; k < 256; ++k) {
+                const uint32_t s = self.chunk_tri_offsets[k], e = self.chunk_tri_offsets[k + 1];
+                if (e <= s) continue;
+                nb::dict ck;
+                ck["key"] = k;
+                ck["min"] = self.chunk_min[k];
+                ck["max"] = self.chunk_max[k];
+                ck["land"] = std::array<uint32_t, 2>{s * 3, (e - s) * 3};
+                chunks.append(ck);
+            }
+            d["chunks"] = chunks;
+
+            nb::list cats;
+            for (const auto& c : self.catchments) {
+                nb::dict cd;
+                cd["id"] = c.id;
+                cd["outlet_node"] = c.outlet_node;
+                cd["outlet"] = std::array<double, 3>{
+                    self.xyz[size_t(c.outlet_node) * 3],
+                    self.xyz[size_t(c.outlet_node) * 3 + 1],
+                    self.xyz[size_t(c.outlet_node) * 3 + 2]
+                };
+                cd["channel_rank"] = c.channel_rank;
+                cd["major_scale"] = c.major_scale;
+                cd["stream_order"] = c.stream_order;
+                cd["headwaters"] = c.headwaters;
+                cd["longest_channel_m"] = c.longest_channel_m;
+                cd["area_m2"] = c.area_m2;
+                cats.append(cd);
+            }
+            d["catchments"] = cats;
+
+            nb::list hots;
+            for (const auto& h : self.hotspots) {
+                nb::dict hd;
+                hd["landform"] = int(h.landform);
+                hd["x"] = h.x; hd["y"] = h.y; hd["z"] = h.z;
+                hd["span_m"] = h.span_m;
+                hd["metric_value"] = h.metric_value;
+                hots.append(hd);
+            }
+            d["hotspots"] = hots;
+
+            nb::list cavs;
+            for (const auto& cv : self.cavity_summaries) {
+                nb::dict cd;
+                cd["id"] = cv.id;
+                cd["kind"] = int(cv.kind);
+                cd["open_inlet"] = cv.open_inlet;
+                cd["open_outlet"] = cv.open_outlet;
+                cd["length_m"] = cv.length_m;
+                cd["max_span_m"] = cv.max_span_m;
+                cd["min_y"] = cv.min_y;
+                cd["max_y"] = cv.max_y;
+                cd["mean_burial_m"] = cv.mean_burial_m;
+                cd["flow_mean_m3s"] = cv.flow_mean_m3s;
+                cd["water_volume_m3"] = cv.water_volume_m3;
+                cd["center"] = cv.center;
+                cd["inlet"] = cv.inlet;
+                cd["outlet"] = cv.outlet;
+                cavs.append(cd);
+            }
+            d["cavities"] = cavs;
+            return d;
+        });
+
     nb::class_<WaterMomentState>(m, "WaterMomentState")
         .def_ro("day", &WaterMomentState::day)
         .def_ro("seconds", &WaterMomentState::seconds)
@@ -216,6 +398,101 @@ void bind_island_body(nb::module_& m) {
             }
             return mesh_to_dict(std::move(mesh));
         }, "west"_a, "north"_a, "east"_a, "south"_a, "water"_a = nb::none(), "detail_scale"_a = 1.0)
+        .def("sample_surface", [](const IslandBody3D& self, double x, double z) {
+            const auto s = self.sample_surface(x, z);
+            nb::dict d;
+            d["land"] = s.land;
+            d["coast_dist_m"] = s.coast_dist_m;
+            d["ground_y"] = s.ground_y;
+            d["rock_y"] = s.rock_y;
+            d["soil_m"] = s.soil_m;
+            d["alluvium_m"] = s.alluvium_m;
+            d["talus_m"] = s.talus_m;
+            d["water_table_y"] = s.water_table_y;
+            d["bottom_y"] = s.bottom_y;
+            d["slope_deg"] = s.slope_deg;
+            d["normal"] = std::array<double, 3>{s.nx, s.ny, s.nz};
+            d["surface_mat"] = int(s.surface_mat);
+            d["bedrock_lith"] = int(s.bedrock_lith);
+            d["zone"] = int(s.zone);
+            d["reach_id"] = s.reach_id;
+            d["lake_id"] = s.lake_id;
+            return d;
+        }, "x"_a, "z"_a)
+        .def("evaluate_water_at", [](const IslandBody3D& self, double x, double z, const WaterMomentState& water) {
+            const auto s = self.sample_surface(x, z);
+            const auto [stg, sdep] = self.evaluate_continuous_water(x, z, s, water);
+            nb::dict d;
+            d["ground_y"] = s.ground_y;
+            d["stage_m"] = stg;
+            d["signed_depth_m"] = sdep;
+            d["depth_m"] = std::max(0.0, sdep);
+            return d;
+        }, "x"_a, "z"_a, "water"_a)
+        .def("build_whole_island_base", [](const IslandBody3D& self, int threads, double tile_size_m) {
+            WholeIslandBase3D out;
+            {
+                nb::gil_scoped_release rel;
+                out = self.build_whole_island_base(threads, tile_size_m);
+            }
+            return out;
+        }, "threads"_a = 8, "tile_size_m"_a = 512.0)
+        .def("evaluate_water_view_frame", [](const IslandBody3D& self, const WholeIslandBase3D& base,
+                                             const WaterMomentState& water, double rain_today_mm) {
+            WholeWaterFrame3D fr;
+            {
+                nb::gil_scoped_release rel;
+                fr = self.evaluate_water_view_frame(base, water, rain_today_mm);
+            }
+            nb::dict d;
+            d["eval_ms"] = fr.eval_ms;
+            d["cell_count"] = fr.cell_count;
+            d["water_vertices"] = fr.water_vertices;
+            d["split_shores"] = fr.split_shores;
+            d["lake_count"] = fr.lake_count;
+            d["small_basin_count"] = fr.small_basin_count;
+            d["river_area_gt_1cm_m2"] = fr.river_area_gt_1cm_m2;
+            d["river_area_gt_1m_m2"] = fr.river_area_gt_1m_m2;
+            d["river_area_gt_3m_m2"] = fr.river_area_gt_3m_m2;
+            d["surface_bytes"] = nb::bytes(reinterpret_cast<const char*>(fr.surface_payload.data()), fr.surface_payload.size());
+            d["cells_bytes"] = nb::bytes(reinterpret_cast<const char*>(fr.cells_payload.data()), fr.cells_payload.size());
+            d["bodies_bytes"] = nb::bytes(reinterpret_cast<const char*>(fr.bodies_f64.data()), fr.bodies_f64.size() * sizeof(double));
+            d["chunk_water_offset"] = fr.chunk_water_offset;
+            d["chunk_water_count"] = fr.chunk_water_count;
+            d["chunk_max_y"] = fr.chunk_max_y;
+            d["catchment_flowing_edges"] = fr.catchment_flowing_edges;
+            d["catchment_wet_area_m2"] = fr.catchment_wet_area_m2;
+
+            nb::list plist;
+            for (const auto& p : fr.pipes) {
+                nb::dict pd;
+                pd["id"] = p.id;
+                pd["inlet_node"] = p.inlet_node;
+                pd["spring_node"] = p.spring_node;
+                pd["inlet"] = p.inlet;
+                pd["spring"] = p.spring;
+                pd["inlet_cell"] = p.inlet_cell;
+                pd["spring_cell"] = p.spring_cell;
+                pd["length_m"] = p.length_m;
+                pd["side_m"] = p.side_m;
+                pd["covered"] = p.covered;
+                pd["stock_m3"] = p.stock_m3;
+                pd["return_m3s"] = p.return_m3s;
+                if (!p.covered) {
+                    nb::dict bef;
+                    bef["cells"] = p.before_cells;
+                    bef["crossings"] = p.before_crossings;
+                    pd["before"] = bef;
+                }
+                nb::dict aft;
+                aft["cells"] = p.after_cells;
+                aft["crossings"] = p.after_crossings;
+                pd["after"] = aft;
+                plist.append(pd);
+            }
+            d["pipes"] = plist;
+            return d;
+        }, "base"_a, "water"_a, "rain_today_mm"_a = 0.0)
         .def("sample_geology_3d", [](const IslandBody3D& self, double x, double y, double z) {
             const auto gp = self.sample_geology_3d(x, y, z);
             nb::dict d;
