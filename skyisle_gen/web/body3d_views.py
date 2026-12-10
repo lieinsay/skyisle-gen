@@ -23,7 +23,20 @@ from ..island import resolve_island_settings, with_island_profile
 from ..island.engine import flat_config, inputs, planet_obj
 from .water_source import Archive, matches_manifest, published_weather
 
-TERRAIN3D_FORMAT = 2
+TERRAIN3D_FORMAT = 3
+
+STRATA_LAYERS_ZH = [
+    {"index": 0, "key": "topsoil", "name": "① 表土与河谷冲积覆盖层", "color": "#c59a5d",
+     "host_desc": "风化坡积松土、河湖冲积砂砾与崖脚倒石堆（裸岩陡崖处自然尖灭露岩）"},
+    {"index": 1, "key": "sedimentary", "name": "② 海相灰岩与泥灰岩沉积盖层", "color": "#88a4b0",
+     "host_desc": "褶皱互层海相沉积岩 · 内嵌全岛岩溶溶洞、地下暗河与连续潜水面"},
+    {"index": 2, "key": "gabbro_base", "name": "③ 坚硬辉长岩结晶基底山核", "color": "#586875",
+     "host_desc": "中部隆起捅穿沉积层成高山陡崖 · 内穿顺构造主轴斜插的热液富金属矿脉"},
+    {"index": 3, "key": "serpentinite", "name": "④ 深部变质蛇纹岩超基性层", "color": "#4f735e",
+     "host_desc": "结晶基底下部超基性变质岩层，低渗致密承托上覆岩核"},
+    {"index": 4, "key": "pumice_keel", "name": "⑤ 空岛闭孔浮石核心底壳", "color": "#cfc4b4",
+     "host_desc": "倒锥形轻质浮力骨架底壳 · 内含深部巨型浮石气泡空腔"},
+]
 
 LANDFORM_CLASSES_ZH = [
     {"id": 0, "key": "coastal_rim", "name": "海岸与临空岛缘", "color": "#c7b287",
@@ -205,9 +218,8 @@ RUNTIME = _RuntimeManager()
 
 
 def extended_review_points(base_points: list[dict], body, meta: dict, water_state=None) -> list[dict]:
-    """保留原有 6 个验收站位（如 station=4 反馈截图原位），并从真实 C++ 几何场自动定位主河 3m+ 深潭心、非凸湖岸、裸岩陡崖与出生点。"""
-    pts = [dict(p) for p in base_points]
-    existing_names = {p.get("name") for p in pts}
+    """清理早期规则网格修补遗留的失效固定点位，仅保留由当前 C++ 几何场实时测定的三处代表性地貌速览地标。"""
+    _ = base_points
 
     # 1. 自动取主河干流最深独立深水潭（不含湖回水）的真实外弯深泓坐标
     b_sum = body.summary()
@@ -243,17 +255,13 @@ def extended_review_points(base_points: list[dict], body, meta: dict, water_stat
     lake_hots = [h for h in meta.get("hotspots", []) if h["landform"] == 8]
     lake_x, lake_z = (float(lake_hots[0]["x"]), float(lake_hots[0]["z"])) if lake_hots else (23490.0, -33410.0)
 
-    extras = [
+    if (body.node_id, body.island_id) != (6068, 1):
+        return []
+    return [
         {"name": "主河3m+独立深潭", "x": round(pool_x, 2), "z": round(pool_z, 2), "span_m": 220},
         {"name": "非凸湖岸与半岛", "x": round(lake_x, 2), "z": round(lake_z, 2), "span_m": 650},
         {"name": "裸岩陡崖硬棱", "x": round(cliff_x, 2), "z": round(cliff_z, 2), "span_m": 440},
-        {"name": "剧情出生点", "x": 24790.0, "z": -32330.0, "span_m": 320},
     ]
-    if (body.node_id, body.island_id) == (6068, 1):
-        for item in extras:
-            if item["name"] not in existing_names:
-                pts.append(item)
-    return pts
 
 
 def measure_review_points_on_body(stations: list[dict], body, water_state=None) -> list[dict]:
@@ -522,7 +530,7 @@ class Terrain3DViews:
         from .. import _core
         zib_info = find_zib_entry(ctx, self.catalog, node, island)
         ident_parts = [
-            "terrain3d-v2", rid, ctx.seed, node, island,
+            "terrain3d-v3", rid, ctx.seed, node, island,
             str(Path(_core.__file__).resolve()), Path(_core.__file__).stat().st_mtime_ns,
         ]
         if zib_info:
@@ -589,6 +597,19 @@ class Terrain3DViews:
                     for cv in meta["cavities"]:
                         cavs.append(dict(cv, kind_name=CAVITY_KINDS_ZH.get(cv["kind"], "天然地下空间")))
 
+                    strata_layers = []
+                    s_mean = meta.get("strata_mean_thick_m", [0.0] * 5)
+                    s_max = meta.get("strata_max_thick_m", [0.0] * 5)
+                    s_vol = meta.get("strata_volume_km3", [0.0] * 5)
+                    for st_item in STRATA_LAYERS_ZH:
+                        li = st_item["index"]
+                        strata_layers.append(dict(
+                            **st_item,
+                            mean_thick_m=round(float(s_mean[li]), 2),
+                            max_thick_m=round(float(s_max[li]), 1),
+                            volume_km3=round(float(s_vol[li]), 3),
+                        ))
+
                     zib_bytes = zpath.stat().st_size if zpath.is_file() else 0
                     scene = {
                         "format": TERRAIN3D_FORMAT,
@@ -620,6 +641,10 @@ class Terrain3DViews:
                         "wt_vertices": int(meta["wt_vertices"]),
                         "wt_triangles": int(meta["wt_triangles"]),
                         "breakline_segments": int(meta["breakline_segments"]),
+                        "strata_vertices": int(meta.get("strata_vertices", 0)),
+                        "strata_triangles": int(meta.get("strata_triangles", 0)),
+                        "strata_rim_edges": int(meta.get("strata_rim_edges", 0)),
+                        "strata_layers": strata_layers,
                         "chunks": meta["chunks"],
                         "landforms": landforms,
                         "materials": materials,
@@ -802,6 +827,10 @@ class Terrain3DViews:
             "surface_mat_name": SUBSURFACE_MATS_ZH[min(int(sf["surface_mat"]), 11)]["name"],
             "repose_deg": round(float(top_gp["repose_deg"]), 1),
             "tensile_mpa": round(float(top_gp["tensile_mpa"]), 1),
+            "ksat_m_day": round(float(top_gp.get("ksat_m_day", 0.0)), 3),
+            "sed_base_y": round(float(sf.get("sed_base_y", sf["rock_y"])), 2),
+            "gabbro_base_y": round(float(sf.get("gabbro_base_y", sf["rock_y"])), 2),
+            "skel_top_y": round(float(sf.get("skel_top_y", sf["bottom_y"])), 2),
             "layers": layers,
         }
 

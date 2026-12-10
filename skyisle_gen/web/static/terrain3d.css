@@ -176,7 +176,6 @@ button.mini {
 
 .view-tools, .legend {
   position: absolute;
-  top: 14px;
   display: flex;
   align-items: center;
   gap: 2px;
@@ -187,7 +186,10 @@ button.mini {
 }
 
 .view-tools {
+  top: 14px;
   right: 14px;
+  flex-wrap: wrap;
+  max-width: calc(100% - 28px);
 }
 
 .view-tools button {
@@ -202,7 +204,7 @@ button.mini {
   color: #f5ffff;
 }
 
-#vox-btn[aria-pressed=true] {
+#explode-btn[aria-pressed=true] {
   background: #d89b44;
   color: #1c1306;
   font-weight: 660;
@@ -216,13 +218,14 @@ button.mini {
 
 .legend {
   left: 14px;
+  bottom: 42px;
   gap: 12px;
   font-size: 12px;
   background: #17292bcc;
   padding: 6px 11px;
   pointer-events: none;
   flex-wrap: wrap;
-  max-width: calc(100% - 310px);
+  max-width: calc(100% - 28px);
 }
 
 .legend span {
@@ -588,18 +591,141 @@ input[type=range] {
   text-overflow: ellipsis;
 }
 
-.voxel-sec {
-  background: linear-gradient(180deg, #1d3135 0%, var(--panel) 100%);
+.brand-tag {
+  color: #9ed9c8;
+  font-weight: 600;
+  font-size: 12.5px;
+  letter-spacing: .03em;
 }
 
-.voxel-card {
-  margin: 8px 0;
+.strata-sec {
+  background: linear-gradient(180deg, #1b3136 0%, var(--panel) 100%);
+}
+
+.preset-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 9px 0 8px;
+}
+
+.preset-grid button.mini {
+  padding: 5px 8px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.preset-grid button.mini.active {
+  background: #2f5a58;
+  color: #effffb;
+  border-color: #7ad8c5;
+}
+
+.preset-grid button.mini.accent {
+  border-color: #c89d58;
+  color: #ffe3ae;
+}
+
+.preset-grid button.mini.accent.active {
+  background: #6c4f24;
+  border-color: #f4c675;
+  color: #fff8ea;
+}
+
+.strata-list {
+  display: grid;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.strata-item {
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--panel-deep);
+  border: 1px solid #2b4246;
+  display: grid;
+  gap: 4px;
+}
+
+.strata-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.strata-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.strata-name span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.strata-modes {
+  display: inline-flex;
+  border: 1px solid #3c595d;
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.strata-modes button {
+  border: 0;
+  border-right: 1px solid #355054;
+  border-radius: 0;
+  padding: 2px 7px;
+  font-size: 11px;
+  background: #162629;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.strata-modes button:last-child {
+  border-right: 0;
+}
+
+.strata-modes button.on-2 {
+  background: #2e5958;
+  color: #f2fffc;
+  font-weight: 600;
+}
+
+.strata-modes button.on-1 {
+  background: #2c4a63;
+  color: #bfe8ff;
+  font-weight: 600;
+}
+
+.strata-modes button.on-0 {
+  background: #472c2a;
+  color: #ffc5bc;
+  font-weight: 600;
+}
+
+.strata-sub {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.strata-card {
+  margin-top: 8px;
   padding: 8px 10px;
   border-radius: 6px;
   background: #122124;
   border: 1px solid #3c5b5f;
   display: grid;
-  gap: 3px;
+  gap: 4px;
 }
 
 .vc-head {
@@ -611,35 +737,6 @@ input[type=range] {
 
 .vc-head strong {
   flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.voxel-mat-list {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px 6px;
-  font-size: 11.5px;
-}
-
-.vox-mat-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 3px 6px;
-  border-radius: 4px;
-  background: var(--panel-deep);
-  border: 1px solid #283d40;
-}
-
-.vox-mat-item label {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  cursor: pointer;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

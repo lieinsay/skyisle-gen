@@ -8,11 +8,10 @@
 </head>
 <body>
 <header>
-  <a id="back" href="/island.html">‹ 岛群调试台</a>
+  <span class="brand-tag">三维地质与地形终验台</span>
   <span class="divider"></span>
   <span id="place"></span>
   <div class="header-links">
-    <a id="compare-review" hidden target="_blank" rel="noopener">新旧对照台 (8666) ↗</a>
     <a id="water-review" href="/water.html">岛屿水系 3D 透视 ↗</a>
   </div>
 </header>
@@ -23,15 +22,16 @@
   </div>
   <div class="workspace">
     <section id="stage" aria-label="岛屿地形与地下三维模型">
-      <canvas id="model" tabindex="0" aria-label="左键拖动旋转，右键、中键或 Shift 加拖动平移，滚轮缩放。单击任意地面钻孔取样。"></canvas>
+      <canvas id="model" tabindex="0" aria-label="左键拖动旋转，右键、中键或 Shift 加拖动平移，滚轮缩放。单击任意地面或分层岩体读取完整地层柱。"></canvas>
       <canvas id="ink" aria-hidden="true"></canvas>
-      <div class="view-tools" aria-label="相机视角">
+      <div class="view-tools" aria-label="相机视角与地下全貌">
         <button id="fit" title="恢复全岛三维视角">全岛</button>
         <button id="top" title="正上方俯视全岛分类">俯视</button>
-        <button id="side" title="低仰角平视山体起伏、陡崖与剖切墙">侧视</button>
+        <button id="side" title="低仰角平视山体起伏与地层叠置">侧视</button>
         <button id="under" title="从空岛下方仰视浮石底壳与深部结构">仰视岛底</button>
         <span></span>
-        <button id="vox-btn" title="开启或关闭 MC 式三维实心方块地质探区">MC 方块地质</button>
+        <button id="peel-quick-btn" title="整岛一键剥去表土覆盖层，直看全岛三维基岩顶面">剥土看基岩</button>
+        <button id="explode-btn" title="将整座岛五套三维实心地层与溶洞矿脉沿垂直方向拉开展示全貌">五层爆炸全貌</button>
         <span></span>
         <button id="closer" aria-label="放大">＋</button>
         <button id="farther" aria-label="缩小">−</button>
@@ -44,23 +44,48 @@
         <span><i class="dot valley"></i>冲积河谷/河槽</span>
         <span><i class="dot cave"></i>地下溶洞/矿脉</span>
       </div>
-      <div id="load" role="status">正在读取整岛三维贴线三角网与地下三维实体…</div>
+      <div id="load" role="status">正在读取整岛三维贴线三角网与五层实心地质体…</div>
       <div class="stage-foot">
         <span id="scale"></span>
         <span id="cutaway-badge" hidden>实心三维地质剖切生效 · 切口封口映射褶皱地层与溶洞矿脉</span>
-        <span>左键旋转 · 右键平移 · 滚轮缩放 · 单击钻探或移动 MC 探区</span>
+        <span>左键旋转 · 右键平移 · 滚轮缩放 · 悬停或单击岛体查整柱地层</span>
       </div>
     </section>
 
     <aside>
-      <section id="review" hidden>
-        <h2>样板验收点</h2>
-        <div id="review-stations" class="station-grid"></div>
-        <p id="review-reading" class="muted"></p>
+      <section id="strata-sec" class="strata-sec">
+        <h2>整岛地下三维地层结构（五层实心体）</h2>
+        <p class="muted">无需切小块即可从整体审视全岛五套三维地层叠置、尖灭天窗与层内溶洞矿脉：可垂直爆炸拉开或像剥洋葱一样逐层揭开。</p>
+
+        <div class="preset-grid">
+          <button id="preset-intact" class="mini active">完整原位岛体</button>
+          <button id="preset-bedrock" class="mini">整岛剥土看基岩</button>
+          <button id="preset-xray" class="mini">透视岩层看暗河矿脉</button>
+          <button id="preset-explode" class="mini accent">五层垂直爆炸全貌</button>
+        </div>
+
+        <label class="range-row" for="explode-gap">
+          <span>三维地层垂直爆炸间距</span>
+          <output id="explode-gap-val">0 m（原位闭合）</output>
+        </label>
+        <input type="range" id="explode-gap" min="0" max="3600" value="0" step="50">
+
+        <div class="class-header">
+          <span>自上而下五套整岛地层（实心 / 半透 / 剥离）</span>
+        </div>
+        <div id="strata-layer-list" class="strata-list"></div>
+
+        <div id="strata-hover-card" class="strata-card">
+          <div class="vc-head">
+            <i id="sc-swatch" class="swatch" style="background:#88a4b0"></i>
+            <strong id="sc-title">指向或单击左侧岛体读取全柱五层厚度</strong>
+          </div>
+          <div id="sc-detail" class="bh-meta">开启「五层垂直爆炸全貌」或将上层设为「半透 / 剥离」，即可直观查看全岛各层岩体与暗河矿脉穿插关系。</div>
+        </div>
       </section>
 
       <section class="theme-sec">
-        <h2>地形分类与设色</h2>
+        <h2>地表地貌分类与设色</h2>
         <label class="select-label" for="theme-mode">三维地表着色主题</label>
         <select id="theme-mode">
           <option value="0">成因地貌九分类（默认审核）</option>
@@ -72,7 +97,7 @@
 
         <div class="check-row">
           <label><input id="solid-classes" type="checkbox"> 用实色检查分类</label>
-          <label><input id="peel-soil" type="checkbox"> 剥离松土直看基岩面</label>
+          <label><input id="peel-soil" type="checkbox"> 地表剥土直看基岩色</label>
         </div>
         <div class="check-row">
           <label><input id="show-contours" type="checkbox" checked> 自适应等高线</label>
@@ -87,73 +112,30 @@
         <div id="landform-list" class="landform-list"></div>
       </section>
 
-      <section id="voxel-sec" class="voxel-sec">
-        <h2>MC 式三维实心方块地质探查</h2>
-        <p class="muted">将任意区域从地表到岛底化为实心三维地质方块，可逐层削顶剥开、隐藏围岩透视矿脉暗河，或点块测试松土坍塌。</p>
-        <button id="voxel-toggle-main" class="primary">
-          <span id="voxel-toggle-text">开启 MC 三维实心方块探区</span><b aria-hidden="true">▤</b>
-        </button>
-        <div id="voxel-panel" hidden>
-          <label class="select-label" for="voxel-preset">探区范围与方块尺寸（单击岛上任意位置可移位）</label>
-          <select id="voxel-preset">
-            <option value="128:2">精细 128×128 m（2 m 方块 · 查薄松土与河床砾石）</option>
-            <option value="256:4" selected>标准 256×256 m（4 m 方块 · 查整段河谷与地层）</option>
-            <option value="384:4">宽域 384×384 m（4 m 方块 · 查溶洞暗河与断层脉）</option>
-            <option value="512:6">广域 512×512 m（6 m 方块 · 查宏观褶皱与底壳）</option>
-          </select>
-
-          <div class="check-row">
-            <label><input id="voxel-isolate" type="checkbox"> 独立检视此地质块（隐去外围全岛）</label>
-            <label><input id="voxel-dig-mode" type="checkbox"> 左键点块挖掘（测松土休止角坍塌）</label>
-          </div>
-
-          <label class="range-row" for="voxel-slice">
-            <span>逐层往下剥开（Y 层削顶）</span>
-            <output id="voxel-slice-val">全部层</output>
-          </label>
-          <input type="range" id="voxel-slice" min="1" max="112" value="112" step="1">
-
-          <div class="cut-actions">
-            <button id="voxel-xray-special" class="mini">仅看松土+矿脉+溶洞暗河</button>
-            <button id="voxel-show-all" class="mini">全部岩层</button>
-            <button id="voxel-reset-dig" class="mini" hidden>还原挖掘</button>
-          </div>
-
-          <div id="voxel-hover-card" class="voxel-card">
-            <div class="vc-head">
-              <i id="vc-swatch" class="swatch"></i>
-              <strong id="vc-name">移动鼠标指向三维方块查看地质</strong>
-              <span id="vc-tag" class="tag-pill" hidden></span>
-            </div>
-            <div id="vc-coords" class="bh-meta">左键点击岛面其他位置可将该 MC 方块探区移过去</div>
-            <div id="vc-mech" class="bh-meta"></div>
-          </div>
-
-          <div class="class-header">
-            <span>本探区岩土方块组成（取消勾选可剥去围岩透视）</span>
-          </div>
-          <div id="voxel-mat-filters" class="voxel-mat-list"></div>
-        </div>
+      <section id="review" hidden>
+        <h2>典型地貌速览定位</h2>
+        <div id="review-stations" class="station-grid"></div>
+        <p id="review-reading" class="muted"></p>
       </section>
 
       <section class="subsurface-sec">
-        <h2>整岛实心剖切与深部透视</h2>
+        <h2>整岛实心剖切与地下要素开关</h2>
         <label class="range-row" for="alpha">
-          <span>地表外壳 X 光透视度（查全岛溶洞矿脉走向）</span>
+          <span>地表外壳 X 光透视度</span>
           <output id="alpha-value">0%</output>
         </label>
         <input type="range" id="alpha" min="0" max="92" value="0" step="1">
 
         <div class="sub-layers">
           <label><input id="show-bottom" type="checkbox" checked><i class="swatch keel"></i> 空岛临空崖壁与倒锥浮石底壳</label>
-          <label><input id="show-cav-0" type="checkbox" checked><i class="swatch karst"></i> 天然石灰岩溶洞与地下暗河</label>
-          <label><input id="show-cav-1" type="checkbox" checked><i class="swatch vein"></i> 构造断层裂隙与热液富金属矿脉</label>
-          <label><input id="show-cav-2" type="checkbox" checked><i class="swatch void"></i> 深部浮石骨架巨型空腔</label>
+          <label><input id="show-cav-0" type="checkbox" checked><i class="swatch karst"></i> 天然石灰岩溶洞与地下暗河（嵌于第 ② 层）</label>
+          <label><input id="show-cav-1" type="checkbox" checked><i class="swatch vein"></i> 构造断层裂隙与富金属矿脉（穿插第 ③ 层）</label>
+          <label><input id="show-cav-2" type="checkbox" checked><i class="swatch void"></i> 深部浮石骨架巨型空腔（嵌于第 ⑤ 层）</label>
           <label><input id="show-wt" type="checkbox"><i class="swatch wt"></i> 地下连续潜水面（饱水顶界）</label>
         </div>
 
         <div class="cut-box">
-          <label class="select-label" for="cut-mode">三维地质实时剖切墙</label>
+          <label class="select-label" for="cut-mode">三维地质实时剖切墙（辅助切面）</label>
           <select id="cut-mode">
             <option value="0">不剖切（完整三维空岛实体）</option>
             <option value="1">南北推拉剖切（看东西向三维地层墙）</option>
@@ -180,11 +162,11 @@
 
       <section id="probe-sec" aria-live="polite">
         <h2>三维地表与钻孔柱状取样</h2>
-        <p id="probe-summary" class="muted">在左侧三维岛体上单击任意位置，读取地貌分类、松土坍塌角及从地表直达空岛底壳的完整岩层序列。</p>
+        <p id="probe-summary" class="muted">在左侧三维岛体或任意揭开的地层上单击，读取松土坍塌角、岩土渗透率及从地表直达岛底的精确岩层序列。</p>
         <dl id="probe-metrics" class="metrics" hidden>
           <div><dt>地表高程 / 坡度</dt><dd id="pm-ground"></dd></div>
           <div><dt>松散覆土 / 休止角</dt><dd id="pm-soil"></dd></div>
-          <div><dt>潜水位 / 埋深</dt><dd id="pm-wt"></dd></div>
+          <div><dt>潜水位 / 渗透系数</dt><dd id="pm-wt"></dd></div>
           <div><dt>浮石底壳 / 总厚</dt><dd id="pm-bottom"></dd></div>
         </dl>
         <div id="borehole-bars" class="borehole-list" hidden></div>
