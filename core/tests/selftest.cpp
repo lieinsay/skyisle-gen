@@ -1588,9 +1588,10 @@ int main() try {
         }
         CHECK(matched_seam_pts >= 4);
 
-        // 验证整岛无缝三维底座（地表非规则贴线三角网 + 地貌九分类 + 空岛底壳 + 地下三维空间）与水系帧导出契约
+        // 验证整岛无缝三维底座（地表非规则贴线三角网 + 连续地貌过渡场 + 空岛底壳 + 地下三维空间 + MC 三维体素地质块）与水系帧导出契约
         const auto whole = restored.build_whole_island_base(2, 512.0);
         CHECK(whole.vertex_count > 100 && whole.triangle_count > 150);
+        CHECK(whole.vertex_blend_f32.size() == size_t(whole.vertex_count) * 4);
         CHECK(!whole.coast_edges.empty() && !whole.channel_edges.empty());
         CHECK(!whole.catchments.empty() && whole.vertex_catchment.size() == whole.vertex_count);
         CHECK(!whole.bottom_tris.empty());
@@ -1601,6 +1602,14 @@ int main() try {
         CHECK(wframe.cell_count >= 1 && wframe.water_vertices > 0 && (wframe.water_vertices % 3) == 0);
         CHECK(wframe.surface_payload.size() == 12u * (size_t(wframe.water_vertices) + size_t(wframe.split_shores)));
         CHECK(wframe.cells_payload.size() == 28u * size_t(wframe.cell_count));
+
+        // 验证 MC 式三维实心方块地质体素采样（非空固体方块数 > 0 且尺寸精确对齐）
+        const auto vox = restored.sample_voxel_geology(cx, cz, 96.0, 4.0, 64, 2);
+        CHECK(vox.nx == 24 && vox.nz == 24 && vox.ny >= 24);
+        CHECK(vox.rg_vol.size() == size_t(vox.nx) * size_t(vox.ny) * size_t(vox.nz) * 2);
+        uint64_t solid_vox = 0;
+        for (size_t m = 1; m < SUB_MAT_COUNT; ++m) solid_vox += vox.mat_counts[m];
+        CHECK(solid_vox > 500);
     }
     if (fails) {
         std::printf("%d 项失败\n", fails);

@@ -140,9 +140,9 @@ void bind_island_body(nb::module_& m) {
             return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
         })
         .def("export_terrain3d_surface_bytes", [](const WholeIslandBase3D& self) {
-            // 地形与地下 3D 透视地表二进制包：
+            // 地形与地下 3D 透视地表二进制包（FORMAT = 2，含 C++ 连续成因过渡场 vertex_blend_f32）：
             //   rel_xyz_f32 [3*N*4] + soil_wt_f32 [2*N*4] + normals_f32 [3*N*4] + vertex_meta [N*4] +
-            //   triangles [3*T*4] + coast_edges [2*Ec*4] + channel_edges [2*Eh*4]
+            //   triangles [3*T*4] + coast_edges [2*Ec*4] + channel_edges [2*Eh*4] + vertex_blend_f32 [4*N*4]
             const size_t b0 = self.rel_xyz_f32.size() * sizeof(float);
             const size_t b1 = self.soil_wt_f32.size() * sizeof(float);
             const size_t b2 = self.normals_f32.size() * sizeof(float);
@@ -150,7 +150,8 @@ void bind_island_body(nb::module_& m) {
             const size_t b4 = self.triangles.size() * sizeof(uint32_t);
             const size_t b5 = self.coast_edges.size() * sizeof(uint32_t);
             const size_t b6 = self.channel_edges.size() * sizeof(uint32_t);
-            std::vector<uint8_t> buf(b0 + b1 + b2 + b3 + b4 + b5 + b6);
+            const size_t b7 = self.vertex_blend_f32.size() * sizeof(float);
+            std::vector<uint8_t> buf(b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7);
             uint8_t* p = buf.data();
             auto push = [&](const void* src, size_t n) { if (n) { std::memcpy(p, src, n); p += n; } };
             push(self.rel_xyz_f32.data(), b0);
@@ -160,6 +161,7 @@ void bind_island_body(nb::module_& m) {
             push(self.triangles.data(), b4);
             push(self.coast_edges.data(), b5);
             push(self.channel_edges.data(), b6);
+            push(self.vertex_blend_f32.data(), b7);
             return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
         })
         .def("export_terrain3d_subsurface_bytes", [](const WholeIslandBase3D& self) {
@@ -411,6 +413,9 @@ void bind_island_body(nb::module_& m) {
             d["water_table_y"] = s.water_table_y;
             d["bottom_y"] = s.bottom_y;
             d["slope_deg"] = s.slope_deg;
+            d["macro_slope_deg"] = s.macro_slope_deg;
+            d["chan_valley_w"] = s.chan_valley_w;
+            d["lake_basin_w"] = s.lake_basin_w;
             d["normal"] = std::array<double, 3>{s.nx, s.ny, s.nz};
             d["surface_mat"] = int(s.surface_mat);
             d["bedrock_lith"] = int(s.bedrock_lith);
@@ -510,6 +515,28 @@ void bind_island_body(nb::module_& m) {
             d["cavity_id"] = gp.cavity_id;
             return d;
         }, "x"_a, "y"_a, "z"_a)
+        .def("sample_voxel_geology", [](const IslandBody3D& self, double cx, double cz,
+                                        double span_xz_m, double voxel_m, int max_ny, int threads) {
+            VoxelGeologyVolume vol;
+            {
+                nb::gil_scoped_release rel;
+                vol = self.sample_voxel_geology(cx, cz, span_xz_m, voxel_m, max_ny, threads);
+            }
+            nb::dict d;
+            d["x0"] = vol.x0;
+            d["y0"] = vol.y0;
+            d["z0"] = vol.z0;
+            d["voxel_m"] = vol.voxel_m;
+            d["nx"] = vol.nx;
+            d["ny"] = vol.ny;
+            d["nz"] = vol.nz;
+            d["surface_min_y"] = vol.surface_min_y;
+            d["surface_max_y"] = vol.surface_max_y;
+            d["eval_ms"] = vol.eval_ms;
+            d["mat_counts"] = vol.mat_counts;
+            d["rg_bytes"] = nb::bytes(reinterpret_cast<const char*>(vol.rg_vol.data()), vol.rg_vol.size());
+            return d;
+        }, "center_x"_a, "center_z"_a, "span_xz_m"_a = 256.0, "voxel_m"_a = 4.0, "max_ny"_a = 112, "threads"_a = 8)
         .def("sample_cross_section", [](const IslandBody3D& self, double x0, double z0, double x1, double z1,
                                         int nx, int ny, const WaterMomentState* water) {
             GeologicalCrossSection sec;

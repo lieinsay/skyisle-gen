@@ -67,6 +67,9 @@ struct ContinuousSurfaceSample {
     double bottom_y = 0.0;
     double nx = 0.0, ny = 1.0, nz = 0.0;  // 连续曲面解析单位法线
     double slope_deg = 0.0;
+    double macro_slope_deg = 0.0;         // 去微节理高频起伏后的成因宏观坡度（保证地貌分区连片不碎）
+    double chan_valley_w = 0.0;           // 连续河道/漫滩过渡权重（>=1 为河槽内，0.32..1 为冲积漫滩，0 为谷外）
+    double lake_basin_w = 0.0;            // 连续湖盆底床过渡权重（>=1 为常水湖盆内，0..1 为近岸滩地）
     uint8_t bedrock_lith = LI_VOID;
     uint8_t surface_mat = SUB_AIR;
     uint8_t zone = 0;                     // 0 普通坡地 / 1 河槽 / 2 漫滩 / 3 湖盆 / 4 露岩陡崖 / 5 洞口
@@ -244,6 +247,17 @@ struct GeologicalCrossSection {
     std::vector<uint8_t> sat_grid;     // [ny * nx] 地下水饱水状态矩阵
 };
 
+// MC 式局部三维实心方块地质体素探区输出（直供 WebGL 2 TEXTURE_3D 体素 DDA 与分层剥离/岩层过滤/挖掘坍塌检视）
+struct VoxelGeologyVolume {
+    double x0 = 0.0, y0 = 0.0, z0 = 0.0;  // 体素盒最小角世界坐标（m）
+    double voxel_m = 4.0;                 // 单个立方体方块边长（m）
+    int nx = 0, ny = 0, nz = 0;           // 三维体素网格分辨率
+    double surface_min_y = 0.0, surface_max_y = 0.0;
+    double eval_ms = 0.0;
+    std::vector<uint8_t> rg_vol;          // [nz * ny * nx * 2] 交错 (mat_u8, flags_u8: bit0=饱水, bit1=自然空腔壁邻接)
+    std::array<uint32_t, SUB_MAT_COUNT> mat_counts{};
+};
+
 // 主河深水段定量核验摘要
 struct DeepReachMetric {
     int reach_id = -1;
@@ -319,6 +333,7 @@ struct WholeIslandBase3D {
     std::vector<float> rel_xyz_f32;        // [N * 3] 相对 origin 的 float32 坐标（直供 WebGL）
     std::vector<float> soil_wt_f32;        // [N * 2] (soil_m, ground_y - water_table_y)
     std::vector<float> normals_f32;        // [N * 3] C2 连续解析单位法线
+    std::vector<float> vertex_blend_f32;   // [N * 4] (macro_slope_deg, coast_dist_m, chan_valley_w, lake_or_neg_talus_w) 连续成因过渡场
     std::vector<uint32_t> vertex_meta;     // [N] bits 0..3: 地貌类, 4..7: 表层材料, 8..11: 下伏基岩, 12: 硬棱标记, 13..24: 流域号
     std::vector<uint32_t> vertex_catchment;// [N] 1..M 流域编号（直供 water.html）
 
@@ -504,10 +519,13 @@ public:
     ChunkSurfaceMesh build_window_mesh(double west, double north, double east, double south,
                                        const WaterMomentState* water = nullptr, double detail_scale = 1.0) const;
 
-    // 交互式三维地质剖面仪采样与全岛高清鸟瞰采样
+    // 交互式三维地质剖面仪采样、MC 式三维实心方块地质体素采样与全岛高清鸟瞰采样
     GeologicalCrossSection sample_cross_section(double x0, double z0, double x1, double z1,
                                                 int nx = 320, int ny = 180,
                                                 const WaterMomentState* water = nullptr) const;
+    VoxelGeologyVolume sample_voxel_geology(double center_x, double center_z,
+                                            double span_xz_m = 256.0, double voxel_m = 4.0,
+                                            int max_ny = 112, int threads = 8) const;
     OverviewRaster sample_overview_raster(double west, double north, double east, double south,
                                           int width, int height,
                                           const WaterMomentState* water = nullptr) const;

@@ -353,13 +353,11 @@ ChunkSurfaceMesh IslandBody3D::build_window_mesh(double west, double north, doub
         }
     }
 
-    // 2. 嵌入顺应水流方向的河槽中心线、槽脚线与两岸平岸肩线（方案 A 核心：网格顺着河岸走！）
+    // 2. 嵌入顺应水流方向的 7 流线护肩河槽条带（深泓、常流内槽边、平岸槽肩与外侧干岸护肩约束线）
     for (size_t r = 0; r < reaches.size(); ++r) {
         if (!reach_seen[r]) continue;
         const auto& st = reaches[r].stations;
-        // 5 条平行顺流流线：深泓线、左右半腰水边线、左右平岸槽肩线
-        const double offsets_u[5] = {0.0, -0.48, 0.48, -1.0, 1.0};
-        for (int lane = 0; lane < 5; ++lane) {
+        for (int lane = 0; lane < 7; ++lane) {
             int32_t prev_id = -1;
             for (size_t i = 0; i + 1 < st.size(); ++i) {
                 const auto& a = st[i];
@@ -380,20 +378,23 @@ ChunkSurfaceMesh IslandBody3D::build_window_mesh(double west, double north, doub
                     const double tx = a.tx + f * (b.tx - a.tx), tz = a.tz + f * (b.tz - a.tz);
                     const double tl = std::max(1e-6, std::hypot(tx, tz));
                     const double nx = -tz / tl, nz = tx / tl;
-                    const double hw = 0.5 * (a.w_bf_m + f * (b.w_bf_m - a.w_bf_m));
-                    const double asym = (a.asymmetry + f * (b.asymmetry - a.asymmetry)) * hw;
+                    const double hw = std::max(1.5, 0.5 * (a.w_bf_m + f * (b.w_bf_m - a.w_bf_m)));
+                    const double asym = (a.asymmetry + f * (b.asymmetry - a.asymmetry)) * 0.56 * hw;
+                    const double skirt = std::clamp(0.65 * hw, 3.2, 8.5);
                     double n_off = 0.0;
                     uint8_t is_hard = 0;
                     if (lane == 0) n_off = asym;
-                    else if (lane == 1) n_off = 0.5 * (asym - hw);
-                    else if (lane == 2) n_off = 0.5 * (asym + hw);
+                    else if (lane == 1) n_off = asym - 0.54 * (hw + asym);
+                    else if (lane == 2) n_off = asym + 0.54 * (hw - asym);
                     else if (lane == 3) { n_off = -hw; is_hard = a.hard_right ? 1 : 0; }
-                    else { n_off = hw; is_hard = a.hard_left ? 1 : 0; }
+                    else if (lane == 4) { n_off = hw; is_hard = a.hard_left ? 1 : 0; }
+                    else if (lane == 5) { n_off = -(hw + skirt); is_hard = a.hard_right ? 1 : 0; }
+                    else { n_off = hw + skirt; is_hard = a.hard_left ? 1 : 0; }
 
-                    const int32_t cur_id = add_point(cx + nx * n_off, cz + nz * n_off, is_hard);
+                    const int32_t cur_id = add_point(cx + nx * n_off, cz + nz * n_off, is_hard, 0.45 * scale_mult);
                     if (cur_id >= 0 && prev_id >= 0 && cur_id != prev_id) {
                         const double d = std::hypot(pts[cur_id].x - pts[prev_id].x, pts[cur_id].z - pts[prev_id].z);
-                        if (d < 32.0 * scale_mult) raw_constraints.push_back({prev_id, cur_id});
+                        if ((lane == 0 || lane >= 3) && d < 32.0 * scale_mult) raw_constraints.push_back({prev_id, cur_id});
                     }
                     prev_id = cur_id;
                 }
@@ -505,12 +506,12 @@ ChunkSurfaceMesh IslandBody3D::build_window_mesh(double west, double north, doub
                     continue;
                 }
                 const auto s = sample_surface(wx, wz);
-                if (s.coast_dist_m < -25.0) continue;
+                if (s.coast_dist_m < -25.0 || s.chan_valley_w > 0.78) continue;
 
                 bool accept = true;
                 if (tiers[ti].mode == 0) {
-                    // 第 0 档高密点投放在河道、湖岸、陡崖及 >11.5° 薄土露岩斜坡（既杜绝跨岩台尖刺又保持平顶块 ~10ms 极速建网）
-                    accept = (s.zone != 0) || (s.slope_deg > 22.0) || (s.soil_m < 0.16 && s.slope_deg > 11.5) || (std::abs(s.coast_dist_m) < 35.0);
+                    accept = (s.zone == 2 || s.zone == 3 || s.zone == 4 || s.zone == 5) ||
+                             (s.slope_deg > 22.0) || (s.soil_m < 0.16 && s.slope_deg > 11.5) || (std::abs(s.coast_dist_m) < 35.0);
                 } else if (tiers[ti].mode == 1) {
                     accept = (s.zone != 0) || (s.slope_deg > 9.0) || (s.soil_m < 0.24) || (std::abs(s.coast_dist_m) < 90.0);
                 }

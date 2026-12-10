@@ -94,19 +94,20 @@ uint8_t lith_to_submat(uint8_t li) {
 }
 
 uint8_t classify_vertex_landform(const ContinuousSurfaceSample& s, bool hard_v) {
-    if (s.zone == 1) return LF_CHANNEL_BED;
-    if (s.zone == 3) return LF_LAKE_BASIN;
+    if (s.zone == 1 || s.chan_valley_w >= 1.0) return LF_CHANNEL_BED;
+    if (s.zone == 3 || s.lake_basin_w >= 1.0) return LF_LAKE_BASIN;
     if ((hard_v && s.slope_deg >= 24.5 && s.soil_m < 0.18) || (s.slope_deg >= 26.5 && s.soil_m < 0.16)) {
         return LF_BARE_CLIFF;
     }
-    if (s.coast_dist_m < 42.0) return LF_COASTAL_RIM;
-    if (s.zone == 2 || (s.alluvium_m >= 0.14 && s.slope_deg < 11.5)) return LF_ALLUVIAL_VALLEY;
-    if (s.surface_mat == SUB_TALUS || (s.talus_m >= 0.10 && s.slope_deg >= 18.0) ||
-        (s.slope_deg >= 19.5 && s.slope_deg < 26.5 && s.soil_m >= 0.09 && s.soil_m < 0.36)) {
+    if (s.coast_dist_m < 40.0) return LF_COASTAL_RIM;
+    if (s.chan_valley_w >= 0.34 || (s.zone == 2 && s.lake_basin_w < 0.35)) {
+        return LF_ALLUVIAL_VALLEY;
+    }
+    if (s.surface_mat == SUB_TALUS || s.talus_m >= 0.14) {
         return LF_TALUS_SLOPE;
     }
-    if (s.soil_m < 0.09) return LF_ROCK_RIDGE;
-    if (s.slope_deg >= 7.5) return LF_REGOLITH_SLOPE;
+    if (s.soil_m < 0.095) return LF_ROCK_RIDGE;
+    if (s.macro_slope_deg >= 7.5) return LF_REGOLITH_SLOPE;
     return LF_GENTLE_PLATEAU;
 }
 
@@ -445,37 +446,41 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
 
     for (const auto& cs : extract_coastline_segments(*this)) register_seg(cs);
 
-    // 平行顺流河道折线：主河与宽河（>=8.5m）完整 5 流线 8m 步距，窄小溪涧（<8.5m）采用 3 流线（深泓+左右槽肩）16m 步距，兼顾全岛 60FPS 与深潭弯道高精度
+    // 全河网统一 7 流线顺流护肩贴线条带（深泓 + 左右常流内槽边 + 左右平岸槽肩 + 左右干岸外扩护肩强约束边）：
+    // 把外部 30~58m 背景三角形 100% 阻隔在河槽以外，确保主河与支流在任何水位下岸线均圆顺无锯齿！
     for (size_t r = 0; r < reaches.size(); ++r) {
         const auto& st = reaches[r].stations;
         if (st.size() < 2) continue;
-        const bool full_lanes = reaches[r].is_main_stem || st.back().w_bf_m >= 8.5;
-        for (int lane = 0; lane < 5; ++lane) {
-            if (!full_lanes && (lane == 1 || lane == 2)) continue;
+        for (int lane = 0; lane < 7; ++lane) {
             bool has_prev = false;
             double px = 0.0, pz = 0.0;
             int32_t prev_sid = 0;
-            for (size_t i = 0; i < st.size(); ++i) {
-                if (!full_lanes && i > 0 && i + 1 < st.size() && (i & 1)) continue;
+            for (size_t i = 0; i < st.size(); ) {
                 const auto& a = st[i];
                 const double nx = -a.tz, nz = a.tx;
-                const double hw = 0.5 * a.w_bf_m;
-                const double asym = a.asymmetry * hw;
+                const double hw = std::max(1.5, 0.5 * a.w_bf_m);
+                const double asym = a.asymmetry * 0.56 * hw;
+                const double skirt = std::clamp(0.65 * hw, 3.2, 8.5);
                 double n_off = 0.0;
                 uint8_t is_hard = 0;
                 if (lane == 0) n_off = asym;
-                else if (lane == 1) n_off = 0.5 * (asym - hw);
-                else if (lane == 2) n_off = 0.5 * (asym + hw);
+                else if (lane == 1) n_off = asym - 0.54 * (hw + asym);
+                else if (lane == 2) n_off = asym + 0.54 * (hw - asym);
                 else if (lane == 3) { n_off = -hw; is_hard = a.hard_right ? 1 : 0; }
-                else { n_off = hw; is_hard = a.hard_left ? 1 : 0; }
+                else if (lane == 4) { n_off = hw; is_hard = a.hard_left ? 1 : 0; }
+                else if (lane == 5) { n_off = -(hw + skirt); is_hard = a.hard_right ? 1 : 0; }
+                else { n_off = hw + skirt; is_hard = a.hard_left ? 1 : 0; }
+
                 const double qx = quant32(a.x + nx * n_off);
                 const double qz = quant32(a.z + nz * n_off);
-                if (has_prev && std::hypot(qx - px, qz - pz) > 0.35) {
+                if (has_prev && std::hypot(qx - px, qz - pz) > 0.30) {
                     const uint8_t constrain = (lane == 0 || lane >= 3) ? 1 : 0;
                     register_seg({px, pz, qx, qz, is_hard, constrain,
                                   lane == 0 ? int32_t(r) : -1, lane == 0 ? prev_sid : -1});
                 }
                 px = qx; pz = qz; prev_sid = int32_t(i); has_prev = true;
+                if (i + 1 == st.size()) break;
+                i = std::min(st.size() - 1, i + 2);
             }
         }
     }
@@ -686,10 +691,11 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
             for (const auto& cs : clipped) {
                 const double seg_len = std::hypot(cs.x1 - cs.x0, cs.z1 - cs.z0);
                 const int nsub = std::clamp(int(std::ceil(seg_len / 26.0)), 1, 12);
-                int32_t prev_id = add_pt(cs.x0, cs.z0, cs.hard, 1.85);
+                // 0.48m 去重容差确保 3m 窄支流的 7 道平行河岸流线不会互相吞并塌缩！
+                int32_t prev_id = add_pt(cs.x0, cs.z0, cs.hard, 0.48);
                 for (int k = 1; k <= nsub; ++k) {
                     const double f = double(k) / double(nsub);
-                    const int32_t cid = add_pt(cs.x0 + f * (cs.x1 - cs.x0), cs.z0 + f * (cs.z1 - cs.z0), cs.hard, 1.85);
+                    const int32_t cid = add_pt(cs.x0 + f * (cs.x1 - cs.x0), cs.z0 + f * (cs.z1 - cs.z0), cs.hard, 0.48);
                     if (prev_id >= 0 && cid >= 0 && prev_id != cid) {
                         if (cs.constrain) constraints.push_back({prev_id, cid});
                         if (cs.reach_id >= 0) out.chan_edges.push_back({prev_id, cid, cs.reach_id, cs.station_id});
@@ -698,9 +704,9 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                 }
             }
 
-            // 三档非正交旋转六角自适应背景点（陡崖/近岸 13m 精细，中坡 30m，开阔缓坡台地 58m）
+            // 三档非正交旋转六角自适应背景点（严格禁止散点打入 7 流线河道护肩条带内部，同时加密地貌过渡带！）
             struct BgTier { double step; int mode; };
-            const BgTier tiers[3] = {{13.0, 0}, {30.0, 1}, {58.0, 2}};
+            const BgTier tiers[3] = {{15.5, 0}, {30.0, 1}, {58.0, 2}};
             const double cx4[4] = {west, east, east, west}, cz4[4] = {north, north, south, south};
 
             for (int ti = 0; ti < 3; ++ti) {
@@ -726,17 +732,24 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                         const double wz = u * sin_r + v * cos_r;
                         if (wx <= west + 1.5 || wx >= east - 1.5 || wz <= north + 1.5 || wz >= south - 1.5) continue;
                         const double cd_fast = eval_coast_fast(*this, wx, wz);
-                        if (cd_fast < 1.8) continue; // 严格落在精确 coast_dist == 0 陆内
+                        if (cd_fast < 1.8) continue;
+                        const auto s = sample_surface(wx, wz);
+                        // 禁止随机背景散点落入 7 流线河道护肩条带内，彻底消除斜跨三角形切碎水边！
+                        if (s.chan_valley_w > 0.78) continue;
                         if (tiers[ti].mode == 2) {
                             add_pt(wx, wz, 0, 0.58 * step);
                         } else {
-                            const auto s = sample_surface(wx, wz);
                             bool accept = false;
+                            const bool on_transition = (std::abs(s.macro_slope_deg - 7.5) < 1.6) ||
+                                                       (std::abs(s.soil_m - 0.095) < 0.045) ||
+                                                       (s.talus_m > 0.08);
                             if (tiers[ti].mode == 0) {
-                                accept = (s.zone == 1 || s.zone == 3 || s.zone == 4 || s.zone == 5) ||
+                                accept = (s.zone == 3 || s.zone == 4 || s.zone == 5) ||
+                                         (s.chan_valley_w > 0.28) ||
                                          (s.slope_deg > 24.5 && s.soil_m < 0.22);
                             } else {
-                                accept = (s.zone != 0) || (s.slope_deg > 11.5) || (s.soil_m < 0.20) || (s.coast_dist_m < 65.0);
+                                accept = on_transition || (s.zone != 0) || (s.slope_deg > 18.5) ||
+                                         (s.soil_m < 0.16) || (s.coast_dist_m < 65.0);
                             }
                             if (accept) add_pt(wx, wz, (s.zone == 4) ? 1 : 0, 0.58 * step);
                         }
@@ -823,12 +836,13 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
     const uint32_t nt = uint32_t(gtris.size());
     if (nv < 3 || nt == 0) return base;
 
-    // 4. 并行求值全部顶点的精确三维连续地表属性
+    // 4. 并行求值全部顶点的精确三维连续地表属性与连续地貌过渡场
     base.vertex_count = nv;
     base.triangle_count = nt;
     base.xyz.resize(size_t(nv) * 3);
     base.soil_wt_f32.resize(size_t(nv) * 2);
     base.normals_f32.resize(size_t(nv) * 3);
+    base.vertex_blend_f32.resize(size_t(nv) * 4);
     base.vertex_hydro.resize(nv);
     std::vector<ContinuousSurfaceSample> vsamples(nv);
 
@@ -851,6 +865,11 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                 base.normals_f32[size_t(i) * 3 + 0] = float(s.nx);
                 base.normals_f32[size_t(i) * 3 + 1] = float(s.ny);
                 base.normals_f32[size_t(i) * 3 + 2] = float(s.nz);
+                const float talus_norm = float(std::clamp(s.talus_m / 0.28, 0.0, 2.0));
+                base.vertex_blend_f32[size_t(i) * 4 + 0] = float(s.macro_slope_deg);
+                base.vertex_blend_f32[size_t(i) * 4 + 1] = float(s.coast_dist_m);
+                base.vertex_blend_f32[size_t(i) * 4 + 2] = float(s.chan_valley_w);
+                base.vertex_blend_f32[size_t(i) * 4 + 3] = (s.lake_basin_w > 0.05) ? float(s.lake_basin_w) : -talus_norm;
                 base.vertex_hydro[i] = {
                     s.reach_id, s.lake_id,
                     float(s.reach_s_m), float(s.reach_n_m),
@@ -2149,6 +2168,118 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
 
     frame.eval_ms = now_ms_views() - t0_ms;
     return frame;
+}
+
+VoxelGeologyVolume IslandBody3D::sample_voxel_geology(double center_x, double center_z,
+                                                      double span_xz_m, double voxel_m,
+                                                      int max_ny, int threads) const {
+    const double t0_ms = now_ms_views();
+    VoxelGeologyVolume vol;
+    const double step = std::clamp(voxel_m, 1.0, 16.0);
+    const int nx = std::clamp(int(std::lround(span_xz_m / step)), 16, 112);
+    const int nz = nx;
+    vol.voxel_m = step;
+    vol.nx = nx;
+    vol.nz = nz;
+    vol.x0 = std::floor((center_x - 0.5 * double(nx) * step) / step) * step;
+    vol.z0 = std::floor((center_z - 0.5 * double(nz) * step) / step) * step;
+
+    std::vector<ContinuousSurfaceSample> cols_surf(size_t(nx) * size_t(nz));
+    double s_min_y = 1e18, s_max_y = -1e18, b_min_y = 1e18;
+    bool any_land = false;
+    for (int iz = 0; iz < nz; ++iz) {
+        const double wz = vol.z0 + (double(iz) + 0.5) * step;
+        for (int ix = 0; ix < nx; ++ix) {
+            const double wx = vol.x0 + (double(ix) + 0.5) * step;
+            const auto s = sample_surface(wx, wz);
+            cols_surf[size_t(iz) * size_t(nx) + size_t(ix)] = s;
+            if (s.land) {
+                any_land = true;
+                s_min_y = std::min(s_min_y, s.ground_y);
+                s_max_y = std::max(s_max_y, s.ground_y);
+                b_min_y = std::min(b_min_y, s.bottom_y);
+            }
+        }
+    }
+    if (!any_land) {
+        vol.ny = 16;
+        vol.y0 = rim_m - 8.0 * step;
+        vol.surface_min_y = vol.y0;
+        vol.surface_max_y = vol.y0 + 16.0 * step;
+        vol.rg_vol.assign(size_t(nx) * size_t(vol.ny) * size_t(nz) * 2, 0);
+        vol.eval_ms = now_ms_views() - t0_ms;
+        return vol;
+    }
+
+    vol.surface_min_y = s_min_y;
+    vol.surface_max_y = s_max_y;
+    const double y_top = std::ceil((s_max_y + step) / step) * step;
+    const int cap_ny = std::clamp(max_ny, 32, 160);
+    const int full_ny = int(std::ceil((y_top - b_min_y) / step)) + 1;
+    vol.ny = std::clamp(full_ny, 24, cap_ny);
+    vol.y0 = y_top - double(vol.ny) * step;
+
+    vol.rg_vol.assign(size_t(nx) * size_t(vol.ny) * size_t(nz) * 2, 0);
+    const int n_workers = std::clamp(threads, 1, 16);
+    std::vector<std::array<uint32_t, SUB_MAT_COUNT>> thr_counts(n_workers);
+    std::atomic<int> z_cur{0};
+
+    auto worker = [&](int wid) {
+        auto& local_cnt = thr_counts[wid];
+        while (true) {
+            const int iz = z_cur.fetch_add(1);
+            if (iz >= nz) break;
+            const double wz = vol.z0 + (double(iz) + 0.5) * step;
+            const int br = !buckets.empty() ? std::clamp(int(std::floor((wz - z0_m) / CHUNK_SIZE_M)), 0, bucket_rows - 1) : 0;
+
+            for (int ix = 0; ix < nx; ++ix) {
+                const auto& sf = cols_surf[size_t(iz) * size_t(nx) + size_t(ix)];
+                if (!sf.land) continue;
+                const double wx = vol.x0 + (double(ix) + 0.5) * step;
+                const int bc = !buckets.empty() ? std::clamp(int(std::floor((wx - x0_m) / CHUNK_SIZE_M)), 0, bucket_cols - 1) : 0;
+                const bool has_cavs = !buckets.empty() && !buckets[size_t(br) * size_t(bucket_cols) + size_t(bc)].cavity_ids.empty();
+
+                for (int iy = 0; iy < vol.ny; ++iy) {
+                    const double wy = vol.y0 + (double(iy) + 0.5) * step;
+                    if (wy > sf.ground_y || wy < sf.bottom_y) continue;
+
+                    uint8_t mat = SUB_AIR;
+                    bool sat = (wy <= sf.water_table_y);
+                    bool in_cav = false;
+
+                    if (has_cavs) {
+                        const auto gp = sample_geology_3d(wx, wy, wz);
+                        if (!gp.inside_island || gp.mat == SUB_AIR) continue;
+                        mat = gp.mat;
+                        sat = gp.saturated;
+                        in_cav = (gp.cavity_id >= 0);
+                    } else if (wy > sf.rock_y) {
+                        if (sf.alluvium_m > 0.05 && wy <= sf.rock_y + sf.alluvium_m) mat = SUB_ALLUVIUM;
+                        else if (sf.talus_m > 0.12) mat = SUB_TALUS;
+                        else mat = SUB_REGOLITH;
+                    } else {
+                        mat = lith_to_submat(lith_at(wy, sf.strat_top_y, sf.skel_top_y, strat));
+                    }
+
+                    const size_t idx2 = ((size_t(iz) * size_t(vol.ny) + size_t(iy)) * size_t(nx) + size_t(ix)) * 2;
+                    vol.rg_vol[idx2 + 0] = mat;
+                    vol.rg_vol[idx2 + 1] = uint8_t((sat ? 1u : 0u) | (in_cav ? 2u : 0u));
+                    if (mat < SUB_MAT_COUNT) local_cnt[mat]++;
+                }
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(n_workers);
+    for (int w = 0; w < n_workers; ++w) pool.emplace_back(worker, w);
+    for (auto& th : pool) th.join();
+
+    for (int w = 0; w < n_workers; ++w) {
+        for (size_t m = 0; m < SUB_MAT_COUNT; ++m) vol.mat_counts[m] += thr_counts[w][m];
+    }
+    vol.eval_ms = now_ms_views() - t0_ms;
+    return vol;
 }
 
 }  // namespace skyisle::island
