@@ -197,6 +197,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.app.terrain3d.section(q))
             elif p == "/api/island/terrain3d/probe":
                 self._json(self.app.terrain3d.probe(q))
+            elif p == "/api/island/terrain3d/voxels":
+                gz_payload = self.app.terrain3d.voxels(q)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(gz_payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(gz_payload)
             elif p == "/api/island/water":
                 token = self.app.water.prepare(q)
                 self._water_status(token, wait=q.get("prepare") != "1")

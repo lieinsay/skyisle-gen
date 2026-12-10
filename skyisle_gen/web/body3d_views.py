@@ -23,7 +23,7 @@ from ..island import resolve_island_settings, with_island_profile
 from ..island.engine import flat_config, inputs, planet_obj
 from .water_source import Archive, matches_manifest, published_weather
 
-TERRAIN3D_FORMAT = 1
+TERRAIN3D_FORMAT = 2
 
 LANDFORM_CLASSES_ZH = [
     {"id": 0, "key": "coastal_rim", "name": "海岸与临空岛缘", "color": "#c7b287",
@@ -209,14 +209,24 @@ def extended_review_points(base_points: list[dict], body, meta: dict, water_stat
     pts = [dict(p) for p in base_points]
     existing_names = {p.get("name") for p in pts}
 
-    # 1. 自动取主河最深独立深水潭（不含湖回水）的真实泓心坐标
-    pool_x, pool_z = 22745.0, -35605.0
+    # 1. 自动取主河干流最深独立深水潭（不含湖回水）的真实外弯深泓坐标
+    b_sum = body.summary()
+    main_map = {int(r["id"]): bool(r["is_main_stem"]) for r in b_sum["reaches"]}
+    pool_x, pool_z = 22621.1, -35830.0
     if water_state is not None:
         dms = body.measure_deep_reaches(water_state, 3.0)
-        if dms:
-            pool_x, pool_z = float(dms[0]["center"][0]), float(dms[0]["center"][1])
+        main_dms = [m for m in dms if main_map.get(int(m["reach_id"]), False) and float(m["max_continuous_len_m"]) > 0.0]
+        pick_list = main_dms if main_dms else [m for m in dms if float(m["max_continuous_len_m"]) > 0.0]
+        if pick_list:
+            cx, cz = float(pick_list[0]["center"][0]), float(pick_list[0]["center"][1])
+            best_w = -1.0
+            for dx in (-3.0, -1.5, 0.0, 1.5, 3.0):
+                for dz in (-3.0, -1.5, 0.0, 1.5, 3.0):
+                    d_here = float(body.evaluate_water_at(cx + dx, cz + dz, water_state)["depth_m"])
+                    if d_here > best_w:
+                        best_w = d_here
+                        pool_x, pool_z = cx + dx, cz + dz
     else:
-        b_sum = body.summary()
         best_d = -1.0
         for r in b_sum["reaches"]:
             if not r["is_main_stem"] or r["into_lake"] >= 0:
@@ -512,7 +522,7 @@ class Terrain3DViews:
         from .. import _core
         zib_info = find_zib_entry(ctx, self.catalog, node, island)
         ident_parts = [
-            "terrain3d-v1", rid, ctx.seed, node, island,
+            "terrain3d-v2", rid, ctx.seed, node, island,
             str(Path(_core.__file__).resolve()), Path(_core.__file__).stat().st_mtime_ns,
         ]
         if zib_info:
@@ -672,8 +682,8 @@ class Terrain3DViews:
     def section(self, q: dict) -> dict:
         ctx, body, _base, _meta, zinfo, node = self._resolve_body(q)
         x0, z0, x1, z1 = (float(q[k]) for k in ("x0", "z0", "x1", "z1"))
-        nx = max(64, min(520, int(q.get("nx", 360))))
-        ny = max(64, min(280, int(q.get("ny", 190))))
+        nx = max(64, min(640, int(q.get("nx", 512))))
+        ny = max(64, min(320, int(q.get("ny", 260))))
         day = int(q.get("day", 85))
         wm = None
         try:
@@ -794,3 +804,31 @@ class Terrain3DViews:
             "tensile_mpa": round(float(top_gp["tensile_mpa"]), 1),
             "layers": layers,
         }
+
+    def voxels(self, q: dict) -> bytes:
+        """采样局部三维实心方块地质体素（4字节头长 + UTF-8 JSON 元数据 + RG8UI 三维材质/饱水字节流，gzip 压缩传输）。"""
+        import struct
+        _ctx, body, _base, meta, _zinfo, _node = self._resolve_body(q)
+        lo, hi = meta["surface_bounds"]
+        cx = float(q.get("x", 0.5 * (lo[0] + hi[0])))
+        cz = float(q.get("z", 0.5 * (lo[2] + hi[2])))
+        span = max(64.0, min(640.0, float(q.get("span", 256.0))))
+        voxel_m = max(1.0, min(12.0, float(q.get("voxel", 4.0))))
+        max_ny = max(32, min(144, int(q.get("max_ny", 112))))
+        vol = body.sample_voxel_geology(cx, cz, span, voxel_m, max_ny, 8)
+        header = json.dumps({
+            "center": [round(cx, 2), round(cz, 2)],
+            "x0": round(float(vol["x0"]), 3),
+            "y0": round(float(vol["y0"]), 3),
+            "z0": round(float(vol["z0"]), 3),
+            "voxel_m": round(float(vol["voxel_m"]), 3),
+            "nx": int(vol["nx"]),
+            "ny": int(vol["ny"]),
+            "nz": int(vol["nz"]),
+            "surface_min_y": round(float(vol["surface_min_y"]), 2),
+            "surface_max_y": round(float(vol["surface_max_y"]), 2),
+            "eval_ms": round(float(vol["eval_ms"]), 2),
+            "mat_counts": [int(c) for c in vol["mat_counts"]],
+        }, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        raw = struct.pack("<I", len(header)) + header + bytes(vol["rg_bytes"])
+        return gzip.compress(raw, compresslevel=1)
