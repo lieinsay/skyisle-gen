@@ -36,6 +36,7 @@ enum SubsurfaceMat : uint8_t {
 };
 
 const char* subsurface_mat_name(uint8_t mat);
+double subsurface_mat_ksat_m_day(uint8_t mat);
 
 // 任意三维坐标 (x, y, z) 的地质与挖掘力学点查结果
 struct GeologyPoint3D {
@@ -49,6 +50,7 @@ struct GeologyPoint3D {
     double pore_head_m = 0.0;     // 地下水压力水头（m，饱水带 > 0）
     double tensile_mpa = 0.0;     // 岩石抗拉强度（MPa；松散层为 0）
     double repose_deg = 0.0;      // 松散层天然休止角（度；无支护挖掘坍塌角）
+    double ksat_m_day = 0.0;      // 饱和渗透系数 K_sat（m/day；衔接雨洼下渗与筑坝/挖渠防渗）
     int cavity_id = -1;           // 所在天然地下空间编号（不在空腔内为 -1）
 };
 
@@ -68,6 +70,7 @@ struct ContinuousSurfaceSample {
     double nx = 0.0, ny = 1.0, nz = 0.0;  // 连续曲面解析单位法线
     double slope_deg = 0.0;
     double macro_slope_deg = 0.0;         // 去微节理高频起伏后的成因宏观坡度（保证地貌分区连片不碎）
+    double ridge_convex_m = 0.0;          // 240m 尺度正地形山脊凸起高差（m；>0 为凸起山梁，<0 为凹陷盆底）
     double chan_valley_w = 0.0;           // 连续河道/漫滩过渡权重（>=1 为河槽内，0.32..1 为冲积漫滩，0 为谷外）
     double lake_basin_w = 0.0;            // 连续湖盆底床过渡权重（>=1 为常水湖盆内，0..1 为近岸滩地）
     uint8_t bedrock_lith = LI_VOID;
@@ -108,6 +111,7 @@ struct ContinuousReach {
     int id = 0;
     int order = 1;                // Strahler 河序
     bool is_main_stem = false;    // 是否属于本岛主河干流
+    bool is_ephemeral = false;    // 是否为上游暴雨临时山溪（平时干沟无水，仅大雨/强融雪超渗时起流）
     int down_reach = -1;          // 汇入的下游河段（-1 表示直通岛缘、湖盆或落水洞）
     int down_station = -1;        // 汇入下游河段的断面下标
     int into_lake = -1;           // 汇入的湖盆编号（-1 为无）
@@ -165,12 +169,23 @@ struct HardBreakline {
     std::vector<std::array<double, 3>> pts; // (x, y, z)
 };
 
+// 动态人工水工节点覆写预留（大坝抬堰蓄水、水闸控流、抽水器守恒源汇；天然状态为空，防止后续动态水玩法引发底层大改）
+struct HydraulicNodeOverride {
+    int reach_id = -1;
+    int station_id = -1;
+    int lake_id = -1;
+    double crest_elev_m = -1e9;        // 人工坝顶/闸槛高程（> -1e8 时生效，抬高上游蓄水位）
+    double gate_width_m = -1.0;        // 闸门过流净宽（m；0 表示关闸截流，<0 表示自由溢流）
+    double source_sink_m3s = 0.0;      // 抽水器/输水渠守恒源汇流量（m³/s；+Q 注入，-Q 抽排）
+};
+
 // 指定历日时刻的全岛水情瞬时解（毫秒级求算）
 struct WaterMomentState {
     int day = 0;
     double seconds = 0.0;
     double runoff_factor = 1.0;        // 当刻快流+融雪+基流综合产流倍率（相对年均）
     double baseflow_factor = 1.0;      // 当刻慢速地下水/岩溶返泉倍率
+    double topsoil_saturation = 0.0;   // 当刻全岛表土孔隙含水饱和度 [0, 1]（供游戏地形 Shader 渲染平地浅雨洼与坡面湿润）
     double total_outflow_m3s = 0.0;    // 全岛地表+泉口总出流（m³/s）
     double total_surface_water_m3 = 0.0;
 
@@ -376,6 +391,20 @@ struct WholeIslandBase3D {
     std::vector<uint32_t> wt_tris;         // [Tw * 3]
     std::vector<float> breakline_rel_xyz_f32; // [E_brk * 2 * 3] GL_LINES 端点相对坐标
 
+    // 4B. 整岛五层实心三维地质层体网格（服务「整岛三维地层逐层剥离 + 垂直爆炸全貌」，顶底闭合 + 外缘海岸侧壁封口）
+    uint32_t strata_vertex_count = 0;
+    uint32_t strata_tri_count = 0;
+    uint32_t strata_rim_edge_count = 0;
+    std::vector<float> strata_xz_f32;      // [Ns * 2] (rel_x, rel_z)
+    std::vector<float> strata_y_f32;       // [Ns * 6] 相对 origin[1] 的 (H0_ground, H1_rock, H2_sed_base, H3_gab_base, H4_skel_top, H5_bottom)
+    std::vector<float> strata_aux_f32;     // [Ns * 2] 相对 origin[1] 的 (strat_top_y, water_table_y)
+    std::vector<uint32_t> strata_mat_u32;  // [Ns] bits 0..7: 表土材料, bits 8..15: 沉积顶材料
+    std::vector<uint32_t> strata_tris;     // [Ts * 3] 陆地内部三角形索引 (CCW 朝上)
+    std::vector<uint32_t> strata_rim_edges;// [Es * 2] 闭合外缘海岸有向边对 (u -> v)
+    std::array<double, 5> strata_mean_thick_m{};
+    std::array<double, 5> strata_max_thick_m{};
+    std::array<double, 5> strata_volume_km3{};
+
     // 5. 预缓存各顶点的河段/湖盆投影参数，使任意历日水情切换无需重跑地表样条差分（~200ms 极速换日）
     struct CachedVertexHydro {
         int32_t reach_id = -1;
@@ -505,8 +534,9 @@ public:
     ContinuousSurfaceSample sample_surface(double x, double z) const;
     GeologyPoint3D sample_geology_3d(double x, double y, double z) const;
 
-    // 毫秒级多历日水情求解与主河深水段统计
-    WaterMomentState solve_water_moment(const LocalWaterForcing& weather, int day, double seconds = 27000.0) const;
+    // 毫秒级多历日水情求解与主河深水段统计（支持可选动态人工水工节点覆写）
+    WaterMomentState solve_water_moment(const LocalWaterForcing& weather, int day, double seconds = 27000.0,
+                                        const std::vector<HydraulicNodeOverride>* overrides = nullptr) const;
     std::vector<DeepReachMetric> measure_deep_reaches(const WaterMomentState& water, double depth_threshold_m = 3.0) const;
 
     // 共享顶点连续水位求值（含横断面分水干脊阻隔校验，返回 {stage_m, signed_depth_m}）

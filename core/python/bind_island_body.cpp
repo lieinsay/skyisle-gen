@@ -185,8 +185,15 @@ void bind_island_body(nb::module_& m) {
             const size_t s_wn = self.wt_normals_f32.size() * 4;
             const size_t s_wt = self.wt_tris.size() * 4;
             const size_t s_bl = self.breakline_rel_xyz_f32.size() * 4;
+            const size_t s_sx = self.strata_xz_f32.size() * 4;
+            const size_t s_sy = self.strata_y_f32.size() * 4;
+            const size_t s_sa = self.strata_aux_f32.size() * 4;
+            const size_t s_sm = self.strata_mat_u32.size() * 4;
+            const size_t s_st = self.strata_tris.size() * 4;
+            const size_t s_sr = self.strata_rim_edges.size() * 4;
 
-            std::vector<uint8_t> buf(s_bx + s_bn + s_bm + s_bt + s_cx + s_cn + s_cm + s_ct + s_wx + s_wn + s_wt + s_bl);
+            std::vector<uint8_t> buf(s_bx + s_bn + s_bm + s_bt + s_cx + s_cn + s_cm + s_ct +
+                                     s_wx + s_wn + s_wt + s_bl + s_sx + s_sy + s_sa + s_sm + s_st + s_sr);
             uint8_t* p = buf.data();
             auto push = [&](const void* src, size_t n) { if (n) { std::memcpy(p, src, n); p += n; } };
             push(self.bottom_rel_xyz_f32.data(), s_bx);
@@ -201,6 +208,12 @@ void bind_island_body(nb::module_& m) {
             push(self.wt_normals_f32.data(), s_wn);
             push(self.wt_tris.data(), s_wt);
             push(self.breakline_rel_xyz_f32.data(), s_bl);
+            push(self.strata_xz_f32.data(), s_sx);
+            push(self.strata_y_f32.data(), s_sy);
+            push(self.strata_aux_f32.data(), s_sa);
+            push(self.strata_mat_u32.data(), s_sm);
+            push(self.strata_tris.data(), s_st);
+            push(self.strata_rim_edges.data(), s_sr);
             return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
         })
         .def("metadata", [](const WholeIslandBase3D& self) {
@@ -227,6 +240,12 @@ void bind_island_body(nb::module_& m) {
             d["wt_vertices"] = self.wt_rel_xyz_f32.size() / 3;
             d["wt_triangles"] = self.wt_tris.size() / 3;
             d["breakline_segments"] = self.breakline_rel_xyz_f32.size() / 6;
+            d["strata_vertices"] = self.strata_vertex_count;
+            d["strata_triangles"] = self.strata_tri_count;
+            d["strata_rim_edges"] = self.strata_rim_edge_count;
+            d["strata_mean_thick_m"] = self.strata_mean_thick_m;
+            d["strata_max_thick_m"] = self.strata_max_thick_m;
+            d["strata_volume_km3"] = self.strata_volume_km3;
 
             nb::list chunks;
             for (int k = 0; k < 256; ++k) {
@@ -306,6 +325,7 @@ void bind_island_body(nb::module_& m) {
         .def_ro("lake_volume_m3", &WaterMomentState::lake_volume_m3)
         .def_ro("lake_area_m2", &WaterMomentState::lake_area_m2)
         .def_ro("lake_outflow_m3s", &WaterMomentState::lake_outflow_m3s)
+        .def_ro("topsoil_saturation", &WaterMomentState::topsoil_saturation)
         .def_ro("cavity_flow_m3s", &WaterMomentState::cavity_flow_m3s);
 
     nb::class_<IslandBody3D>(m, "IslandBody3D")
@@ -410,10 +430,18 @@ void bind_island_body(nb::module_& m) {
             d["soil_m"] = s.soil_m;
             d["alluvium_m"] = s.alluvium_m;
             d["talus_m"] = s.talus_m;
+            const double sc = std::max(1e-6, self.strat.scale);
+            const double sed_base_y = std::min(s.rock_y, std::max(s.skel_top_y, s.strat_top_y - self.strat.t_sed * sc));
+            const double gab_base_y = std::min(sed_base_y, std::max(s.skel_top_y, s.strat_top_y - (self.strat.t_sed + self.strat.t_gab) * sc));
             d["water_table_y"] = s.water_table_y;
+            d["strat_top_y"] = s.strat_top_y;
+            d["sed_base_y"] = sed_base_y;
+            d["gabbro_base_y"] = gab_base_y;
+            d["skel_top_y"] = s.skel_top_y;
             d["bottom_y"] = s.bottom_y;
             d["slope_deg"] = s.slope_deg;
             d["macro_slope_deg"] = s.macro_slope_deg;
+            d["ridge_convex_m"] = s.ridge_convex_m;
             d["chan_valley_w"] = s.chan_valley_w;
             d["lake_basin_w"] = s.lake_basin_w;
             d["normal"] = std::array<double, 3>{s.nx, s.ny, s.nz};
@@ -512,6 +540,7 @@ void bind_island_body(nb::module_& m) {
             d["pore_head_m"] = gp.pore_head_m;
             d["tensile_mpa"] = gp.tensile_mpa;
             d["repose_deg"] = gp.repose_deg;
+            d["ksat_m_day"] = gp.ksat_m_day;
             d["cavity_id"] = gp.cavity_id;
             return d;
         }, "x"_a, "y"_a, "z"_a)
@@ -609,6 +638,7 @@ void bind_island_body(nb::module_& m) {
                 rd["id"] = r.id;
                 rd["order"] = r.order;
                 rd["is_main_stem"] = r.is_main_stem;
+                rd["is_ephemeral"] = r.is_ephemeral;
                 rd["length_m"] = r.length_m;
                 rd["into_lake"] = r.into_lake;
                 rd["from_lake"] = r.from_lake;

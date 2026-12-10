@@ -1588,13 +1588,21 @@ int main() try {
         }
         CHECK(matched_seam_pts >= 4);
 
-        // 验证整岛无缝三维底座（地表非规则贴线三角网 + 连续地貌过渡场 + 空岛底壳 + 地下三维空间 + MC 三维体素地质块）与水系帧导出契约
+        // 验证整岛无缝三维底座（地表非规则贴线三角网 + 连续地貌过渡场 + 整岛五层实心地层 + 空岛底壳）与水系帧导出契约
+        CHECK(gp_soil.ksat_m_day > 0.0 && gp_pumice.ksat_m_day > gp_soil.ksat_m_day);
         const auto whole = restored.build_whole_island_base(2, 512.0);
         CHECK(whole.vertex_count > 100 && whole.triangle_count > 150);
         CHECK(whole.vertex_blend_f32.size() == size_t(whole.vertex_count) * 4);
         CHECK(!whole.coast_edges.empty() && !whole.channel_edges.empty());
         CHECK(!whole.catchments.empty() && whole.vertex_catchment.size() == whole.vertex_count);
         CHECK(!whole.bottom_tris.empty());
+        CHECK(whole.strata_vertex_count > 20 && whole.strata_tri_count > 20 && whole.strata_rim_edge_count > 8);
+        CHECK(whole.strata_y_f32.size() == size_t(whole.strata_vertex_count) * 6);
+        for (uint32_t sv = 0; sv < whole.strata_vertex_count; ++sv) {
+            for (int L = 0; L < 5; ++L) {
+                CHECK(whole.strata_y_f32[size_t(sv) * 6 + L] + 1e-4f >= whole.strata_y_f32[size_t(sv) * 6 + L + 1]);
+            }
+        }
         double lf_area_sum = 0.0;
         for (double a : whole.landform_area_m2) lf_area_sum += a;
         CHECK(lf_area_sum > 4.0e6);
@@ -1602,6 +1610,21 @@ int main() try {
         CHECK(wframe.cell_count >= 1 && wframe.water_vertices > 0 && (wframe.water_vertices % 3) == 0);
         CHECK(wframe.surface_payload.size() == 12u * (size_t(wframe.water_vertices) + size_t(wframe.split_shores)));
         CHECK(wframe.cells_payload.size() == 28u * size_t(wframe.cell_count));
+
+        // 验证动态水工节点预留接口（人工筑坝抬高水位 + 抽水器源汇注入，天然只读底子零修改）
+        CHECK(!restored.reaches.empty());
+        if (!restored.reaches.empty()) {
+            const int test_rid = 0;
+            const int test_sid = int(restored.reaches[test_rid].stations.size() / 2);
+            const double base_stg = wm.reach_stage_m[test_rid][test_sid];
+            const double base_q = wm.reach_flow_m3s[test_rid].back();
+            std::vector<HydraulicNodeOverride> ovs = {
+                {test_rid, test_sid, -1, base_stg + 4.5, -1.0, 2.5}
+            };
+            const auto wm_dam = restored.solve_water_moment(wf, 2, 27000.0, &ovs);
+            CHECK(wm_dam.reach_stage_m[test_rid][test_sid] >= base_stg + 4.5);
+            CHECK(wm_dam.reach_flow_m3s[test_rid].back() > base_q + 2.4);
+        }
 
         // 验证 MC 式三维实心方块地质体素采样（非空固体方块数 > 0 且尺寸精确对齐）
         const auto vox = restored.sample_voxel_geology(cx, cz, 96.0, 4.0, 64, 2);

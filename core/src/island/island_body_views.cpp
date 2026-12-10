@@ -42,6 +42,11 @@ inline double hash_unit_views(uint64_t h) {
     return double(h >> 11) * (1.0 / 9007199254740992.0);
 }
 
+inline double smoothstep3(double x) {
+    const double t = std::clamp(x, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
 inline void bspline_w4(double t, double w[4], double dw[4]) {
     const double t2 = t * t, t3 = t2 * t;
     const double omt = 1.0 - t, omt2 = omt * omt, omt3 = omt2 * omt;
@@ -93,8 +98,8 @@ uint8_t lith_to_submat(uint8_t li) {
     }
 }
 
-uint8_t classify_vertex_landform(const ContinuousSurfaceSample& s, bool hard_v) {
-    if (s.zone == 1 || s.chan_valley_w >= 1.0) return LF_CHANNEL_BED;
+uint8_t classify_vertex_landform(const ContinuousSurfaceSample& s, bool hard_v, bool is_ephemeral_reach = false) {
+    if (!is_ephemeral_reach && (s.zone == 1 || s.chan_valley_w >= 1.0)) return LF_CHANNEL_BED;
     if (s.zone == 3 || s.lake_basin_w >= 1.0) return LF_LAKE_BASIN;
     if ((hard_v && s.slope_deg >= 24.5 && s.soil_m < 0.18) || (s.slope_deg >= 26.5 && s.soil_m < 0.16)) {
         return LF_BARE_CLIFF;
@@ -106,7 +111,8 @@ uint8_t classify_vertex_landform(const ContinuousSurfaceSample& s, bool hard_v) 
     if (s.surface_mat == SUB_TALUS || s.talus_m >= 0.14) {
         return LF_TALUS_SLOPE;
     }
-    if (s.soil_m < 0.095) return LF_ROCK_RIDGE;
+    // 裸岩山脊必须同时满足薄土与正地形山脊凸度/明显坡肩，杜绝低平盆地误标为山脊
+    if (s.soil_m < 0.095 && (s.ridge_convex_m >= 1.4 || s.macro_slope_deg >= 6.8)) return LF_ROCK_RIDGE;
     if (s.macro_slope_deg >= 7.5) return LF_REGOLITH_SLOPE;
     return LF_GENTLE_PLATEAU;
 }
@@ -451,7 +457,11 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
     for (size_t r = 0; r < reaches.size(); ++r) {
         const auto& st = reaches[r].stations;
         if (st.size() < 2) continue;
-        for (int lane = 0; lane < 7; ++lane) {
+        // 常流河使用 7 道顺流护肩流线；上游暴雨临时细沟使用 3 道轻量顺谷流线，兼顾雨天走水顺滑与网格精简
+        const bool ephem = reaches[r].is_ephemeral;
+        const int n_lanes = ephem ? 3 : 7;
+        for (int li = 0; li < n_lanes; ++li) {
+            const int lane = ephem ? (li == 0 ? 0 : (li == 1 ? 3 : 4)) : li;
             bool has_prev = false;
             double px = 0.0, pz = 0.0;
             int32_t prev_sid = 0;
@@ -865,16 +875,25 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                 base.normals_f32[size_t(i) * 3 + 0] = float(s.nx);
                 base.normals_f32[size_t(i) * 3 + 1] = float(s.ny);
                 base.normals_f32[size_t(i) * 3 + 2] = float(s.nz);
+                const bool ephem_r = (s.reach_id >= 0 && size_t(s.reach_id) < reaches.size() && reaches[s.reach_id].is_ephemeral);
+                const double disp_chan_w = ephem_r ? std::min(s.chan_valley_w, 0.46) : s.chan_valley_w;
                 const float talus_norm = float(std::clamp(s.talus_m / 0.28, 0.0, 2.0));
+                const float coast_rim_w = float(1.0 - smoothstep3((s.coast_dist_m - 26.0) / 26.0));
+                const float ridge_prom_w = float(std::max(smoothstep3((s.ridge_convex_m - 1.2) / 2.6),
+                                                          smoothstep3((s.macro_slope_deg - 6.8) / 3.6)));
                 base.vertex_blend_f32[size_t(i) * 4 + 0] = float(s.macro_slope_deg);
-                base.vertex_blend_f32[size_t(i) * 4 + 1] = float(s.coast_dist_m);
-                base.vertex_blend_f32[size_t(i) * 4 + 2] = float(s.chan_valley_w);
+                base.vertex_blend_f32[size_t(i) * 4 + 1] = (s.coast_dist_m < 65.0) ? coast_rim_w : -ridge_prom_w;
+                base.vertex_blend_f32[size_t(i) * 4 + 2] = float(disp_chan_w);
                 base.vertex_blend_f32[size_t(i) * 4 + 3] = (s.lake_basin_w > 0.05) ? float(s.lake_basin_w) : -talus_norm;
                 base.vertex_hydro[i] = {
                     s.reach_id, s.lake_id,
                     float(s.reach_s_m), float(s.reach_n_m),
                     float(s.alluvium_m), float(s.slope_deg), float(s.coast_dist_m), s.zone
                 };
+                if (ephem_r && vsamples[i].zone == 1) {
+                    vsamples[i].zone = 2;
+                    vsamples[i].chan_valley_w = disp_chan_w;
+                }
             }
         }
     };
@@ -1738,6 +1757,183 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
         }
     }
 
+    // 7D. 构建整岛五层实心三维地质层体（表土层 / 海相灰岩泥灰岩沉积层 / 辉长岩结晶基底 / 深部蛇纹岩层 / 闭孔浮石底壳）
+    //     外圈节点吸附至 coast_dist == 0 光滑海岸线并提取有向封口侧壁边，供「整岛三维地层逐层剥离 + 垂直爆炸全貌」60FPS 实时渲染
+    {
+        const double sstep = 90.0;
+        const int scols = std::max(4, int(std::ceil((domain_e - domain_w) / sstep)) + 1);
+        const int srows = std::max(4, int(std::ceil((domain_s - domain_n) / sstep)) + 1);
+        const size_t stotal = size_t(srows) * size_t(scols);
+        std::vector<double> scd(stotal, -1000.0);
+        for (int r = 0; r < srows; ++r) {
+            const double wz = domain_n + r * sstep;
+            for (int c = 0; c < scols; ++c) {
+                scd[size_t(r) * scols + c] = eval_coast_fast(*this, domain_w + c * sstep, wz);
+            }
+        }
+
+        std::vector<int32_t> sgrid(stotal, -1);
+        std::vector<std::array<double, 2>> s_world_xz;
+        s_world_xz.reserve(stotal / 2);
+
+        for (int r = 0; r < srows; ++r) {
+            for (int c = 0; c < scols; ++c) {
+                const size_t k = size_t(r) * scols + c;
+                const double cd0 = scd[k];
+                bool keep = (cd0 >= 0.0);
+                if (!keep && cd0 >= -0.62 * sstep) {
+                    if ((r > 0 && scd[k - scols] >= 0.0) || (r + 1 < srows && scd[k + scols] >= 0.0) ||
+                        (c > 0 && scd[k - 1] >= 0.0) || (c + 1 < scols && scd[k + 1] >= 0.0)) {
+                        keep = true;
+                    }
+                }
+                if (!keep) continue;
+                double wx = domain_w + c * sstep;
+                double wz = domain_n + r * sstep;
+                // 将外圈临岸节点沿岸距梯度投影吸附到光滑海岸线 (cd ≈ 0.5m)，消除 90m 阶梯锯齿外缘
+                if (cd0 < 8.0) {
+                    for (int it = 0; it < 2; ++it) {
+                        const double cur_cd = eval_coast_fast(*this, wx, wz);
+                        const double gcx = (eval_coast_fast(*this, wx + 4.0, wz) - eval_coast_fast(*this, wx - 4.0, wz)) / 8.0;
+                        const double gcz = (eval_coast_fast(*this, wx, wz + 4.0) - eval_coast_fast(*this, wx, wz - 4.0)) / 8.0;
+                        const double g2 = gcx * gcx + gcz * gcz;
+                        if (g2 > 1e-4) {
+                            const double step_lim = std::clamp((0.5 - cur_cd) / std::sqrt(g2), -0.68 * sstep, 0.68 * sstep);
+                            wx += step_lim * (gcx / std::sqrt(g2));
+                            wz += step_lim * (gcz / std::sqrt(g2));
+                        }
+                    }
+                }
+                sgrid[k] = int32_t(s_world_xz.size());
+                s_world_xz.push_back({wx, wz});
+            }
+        }
+
+        const uint32_t ns_v = uint32_t(s_world_xz.size());
+        base.strata_vertex_count = ns_v;
+        base.strata_xz_f32.resize(size_t(ns_v) * 2);
+        base.strata_y_f32.resize(size_t(ns_v) * 6);
+        base.strata_aux_f32.resize(size_t(ns_v) * 2);
+        base.strata_mat_u32.resize(ns_v);
+
+        const double sc = std::max(1e-6, strat.scale);
+        std::atomic<uint32_t> sc_cur{0};
+        auto strata_worker = [&]() {
+            while (true) {
+                const uint32_t i0 = sc_cur.fetch_add(1024);
+                if (i0 >= ns_v) break;
+                const uint32_t i1 = std::min(ns_v, i0 + 1024);
+                for (uint32_t i = i0; i < i1; ++i) {
+                    const double wx = s_world_xz[i][0], wz = s_world_xz[i][1];
+                    auto s = sample_surface(wx, wz);
+                    const double h0 = s.ground_y;
+                    const double bot = std::min(h0 - 3.5, s.bottom_y);
+                    const double h1 = std::clamp(s.rock_y, bot, h0);
+                    const double sed_bot = std::max(s.skel_top_y, s.strat_top_y - strat.t_sed * sc);
+                    const double gab_bot = std::max(s.skel_top_y, s.strat_top_y - (strat.t_sed + strat.t_gab) * sc);
+                    const double h2 = std::clamp(sed_bot, bot, h1);
+                    const double h3 = std::clamp(gab_bot, bot, h2);
+                    const double h4 = std::clamp(s.skel_top_y, bot, h3);
+                    const double h5 = std::min(h4, bot);
+
+                    base.strata_xz_f32[size_t(i) * 2 + 0] = float(wx - base.origin[0]);
+                    base.strata_xz_f32[size_t(i) * 2 + 1] = float(wz - base.origin[2]);
+                    base.strata_y_f32[size_t(i) * 6 + 0] = float(h0 - base.origin[1]);
+                    base.strata_y_f32[size_t(i) * 6 + 1] = float(h1 - base.origin[1]);
+                    base.strata_y_f32[size_t(i) * 6 + 2] = float(h2 - base.origin[1]);
+                    base.strata_y_f32[size_t(i) * 6 + 3] = float(h3 - base.origin[1]);
+                    base.strata_y_f32[size_t(i) * 6 + 4] = float(h4 - base.origin[1]);
+                    base.strata_y_f32[size_t(i) * 6 + 5] = float(h5 - base.origin[1]);
+                    base.strata_aux_f32[size_t(i) * 2 + 0] = float(s.strat_top_y - base.origin[1]);
+                    base.strata_aux_f32[size_t(i) * 2 + 1] = float(s.water_table_y - base.origin[1]);
+
+                    const uint32_t m_soil = (s.alluvium_m > 0.12) ? SUB_ALLUVIUM : (s.talus_m > 0.14 ? SUB_TALUS : SUB_REGOLITH);
+                    const uint8_t li_sed = lith_at(h1 - 0.8, s.strat_top_y, s.skel_top_y, strat);
+                    const uint32_t m_sed = (li_sed == LI_MARL) ? SUB_MARL : SUB_LIMESTONE;
+                    base.strata_mat_u32[i] = (m_soil & 0xFFu) | ((m_sed & 0xFFu) << 8);
+                }
+            }
+        };
+        pool.clear();
+        for (int w = 0; w < n_workers; ++w) pool.emplace_back(strata_worker);
+        for (auto& th : pool) th.join();
+
+        base.strata_tris.reserve(size_t(ns_v) * 6);
+        std::unordered_map<uint64_t, uint8_t> dir_edges;
+        dir_edges.reserve(size_t(ns_v) * 6);
+        auto add_dir_e = [&](uint32_t u, uint32_t v) {
+            dir_edges[(uint64_t(u) << 32) | uint64_t(v)] = 1;
+        };
+
+        for (int r = 0; r + 1 < srows; ++r) {
+            for (int c = 0; c + 1 < scols; ++c) {
+                const int32_t v00 = sgrid[size_t(r) * scols + c];
+                const int32_t v10 = sgrid[size_t(r) * scols + c + 1];
+                const int32_t v01 = sgrid[size_t(r + 1) * scols + c];
+                const int32_t v11 = sgrid[size_t(r + 1) * scols + c + 1];
+                auto push_st_tri = [&](uint32_t a, uint32_t b, uint32_t d) {
+                    const double ax = base.strata_xz_f32[size_t(a) * 2], az = base.strata_xz_f32[size_t(a) * 2 + 1];
+                    const double bx = base.strata_xz_f32[size_t(b) * 2], bz = base.strata_xz_f32[size_t(b) * 2 + 1];
+                    const double dx = base.strata_xz_f32[size_t(d) * 2], dz = base.strata_xz_f32[size_t(d) * 2 + 1];
+                    // 顶视逆时针 (fny = (dz-az)*(bx-ax) - (bx-ax)... -> orient > 0 保证上法线 +Y)
+                    const double fny = (az - bz) * (dx - ax) - (ax - bx) * (dz - az);
+                    if (std::abs(fny) < 1.0) return;
+                    if (fny < 0.0) std::swap(b, d);
+                    base.strata_tris.insert(base.strata_tris.end(), {a, b, d});
+                    add_dir_e(a, b); add_dir_e(b, d); add_dir_e(d, a);
+                };
+                if (v00 >= 0 && v01 >= 0 && v11 >= 0) {
+                    push_st_tri(uint32_t(v00), uint32_t(v01), uint32_t(v11));
+                    if (v10 >= 0) push_st_tri(uint32_t(v00), uint32_t(v11), uint32_t(v10));
+                } else if (v00 >= 0 && v10 >= 0 && v11 >= 0) {
+                    push_st_tri(uint32_t(v00), uint32_t(v11), uint32_t(v10));
+                    if (v01 >= 0) push_st_tri(uint32_t(v10), uint32_t(v00), uint32_t(v01));
+                } else if (v00 >= 0 && v01 >= 0 && v10 >= 0) {
+                    push_st_tri(uint32_t(v00), uint32_t(v01), uint32_t(v10));
+                } else if (v10 >= 0 && v01 >= 0 && v11 >= 0) {
+                    push_st_tri(uint32_t(v10), uint32_t(v01), uint32_t(v11));
+                }
+            }
+        }
+        base.strata_tri_count = uint32_t(base.strata_tris.size() / 3);
+
+        // 提取严格无反向配对的有向外边界环边（保证五层实心地层外围断崖 100% 闭合封口）
+        for (size_t t = 0; t < base.strata_tris.size(); t += 3) {
+            const uint32_t vs[3] = {base.strata_tris[t], base.strata_tris[t + 1], base.strata_tris[t + 2]};
+            for (int e = 0; e < 3; ++e) {
+                const uint32_t u = vs[e], v = vs[(e + 1) % 3];
+                if (dir_edges.find((uint64_t(v) << 32) | uint64_t(u)) == dir_edges.end()) {
+                    base.strata_rim_edges.push_back(u);
+                    base.strata_rim_edges.push_back(v);
+                }
+            }
+        }
+        base.strata_rim_edge_count = uint32_t(base.strata_rim_edges.size() / 2);
+
+        // 积分五层实心地质体全岛总体积（km³）、平均厚度与最大厚度（m）
+        double tot_a = 0.0;
+        std::array<double, 5> vol_m3{};
+        for (size_t t = 0; t < base.strata_tris.size(); t += 3) {
+            const uint32_t a = base.strata_tris[t], b = base.strata_tris[t + 1], d = base.strata_tris[t + 2];
+            const double ax = base.strata_xz_f32[size_t(a) * 2], az = base.strata_xz_f32[size_t(a) * 2 + 1];
+            const double bx = base.strata_xz_f32[size_t(b) * 2], bz = base.strata_xz_f32[size_t(b) * 2 + 1];
+            const double dx = base.strata_xz_f32[size_t(d) * 2], dz = base.strata_xz_f32[size_t(d) * 2 + 1];
+            const double area = 0.5 * std::abs((bx - ax) * (dz - az) - (bz - az) * (dx - ax));
+            tot_a += area;
+            for (int L = 0; L < 5; ++L) {
+                const double ta = std::max(0.0, double(base.strata_y_f32[size_t(a) * 6 + L] - base.strata_y_f32[size_t(a) * 6 + L + 1]));
+                const double tb = std::max(0.0, double(base.strata_y_f32[size_t(b) * 6 + L] - base.strata_y_f32[size_t(b) * 6 + L + 1]));
+                const double td = std::max(0.0, double(base.strata_y_f32[size_t(d) * 6 + L] - base.strata_y_f32[size_t(d) * 6 + L + 1]));
+                vol_m3[L] += area * (ta + tb + td) / 3.0;
+                base.strata_max_thick_m[L] = std::max({base.strata_max_thick_m[L], ta, tb, td});
+            }
+        }
+        for (int L = 0; L < 5; ++L) {
+            base.strata_volume_km3[L] = vol_m3[L] * 1e-9;
+            base.strata_mean_thick_m[L] = (tot_a > 1.0) ? (vol_m3[L] / tot_a) : 0.0;
+        }
+    }
+
     base.build_ms = now_ms_views() - t0_ms;
     return base;
 }
@@ -1834,8 +2030,6 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
         uint32_t cell_id = 0;
     };
     std::vector<VertexWaterEval> veval(nv);
-    const bool wet_weather = (rain_today_mm >= 4.0 || water.runoff_factor >= 1.45);
-    const double sheet_film_m = wet_weather ? std::clamp(0.0025 * water.runoff_factor + 0.00018 * rain_today_mm, 0.004, 0.022) : 0.0;
 
     std::atomic<uint32_t> vcur{0};
     const int n_workers = 8;
@@ -1894,9 +2088,9 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                         ev.kind = body_is_large[bid] ? 2 : 4;
                         ev.cell_id = lake_cell_base + uint32_t(rc.into_lake);
                     } else if (q > 1e-4 && std::abs(surf.reach_n_m) <= 0.58 * std::max(ww, rc.stations[best_si].w_bf_m) + 3.5) {
-                        ev.kind = 1; // 河道流水
+                        ev.kind = rc.is_ephemeral ? 3 : 1; // 1=常流河道流水，3=大雨临时起流的上游暴雨山溪
                     } else {
-                        ev.kind = 0; // 漫滩边水或断流静潭归其他地表水
+                        ev.kind = 0; // 暴雨漫过河岸的低平河漫滩积水或静潭归其他地表水
                     }
                 } else if (sdep > 0.0 && !buckets.empty()) {
                     // 边界邻域被邻近湖盆淹没的岸滩顶点
@@ -1913,16 +2107,7 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                         }
                     }
                 }
-
-                // 暴雨/强融雪时刻在汇水缓凹坡上形成物理薄层坡面径流（晴旱日自动归零）
-                if (ev.signed_depth_m <= 0.0 && sheet_film_m > 0.0 &&
-                    surf.zone == 0 && surf.alluvium_m > 0.08 && surf.slope_deg >= 1.2 && surf.slope_deg <= 12.0 &&
-                    surf.coast_dist_m > 55.0) {
-                    ev.signed_depth_m = sheet_film_m * std::clamp(surf.alluvium_m / 0.25, 0.4, 1.0);
-                    ev.stage_m = y + ev.signed_depth_m;
-                    ev.kind = 3; // 坡面径流
-                    ev.cell_id = 0;
-                }
+                // 严守雨天积水三层契约：实体三维水面网格仅表达真实汇流与洼地蓄水，绝不在山坡平铺 1cm 假水皮！
                 veval[i] = ev;
             }
         }
