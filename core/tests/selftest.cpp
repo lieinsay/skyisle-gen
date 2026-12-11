@@ -39,6 +39,7 @@
 #include "../src/island/reach_base_history.hpp"
 #include "../src/island/shore_recharge.hpp"
 #include "../src/island/bed_channel_routes.hpp"
+#include "../src/island/island_body_river.hpp"
 
 using namespace skyisle;
 
@@ -1505,6 +1506,241 @@ int main() try {
     }
     {
         using namespace island;
+        LakeFloorGrid grid{0.0, 0.0, 9, 5, {}, {}};
+        const auto ground = [](double x, double z) {
+            constexpr std::array<double, 9> valley{104., 100., 100., 103., 102., 100., 98., 97., 96.};
+            const double u = x / ContinuousLake::basin_step_m;
+            const int i = std::min(int(u), 7);
+            return valley[i] + (u - i) * (valley[i + 1] - valley[i]) + std::abs(z - 32.) * .5
+                + .5 * std::max(0.0, 1.0 - std::abs(x - 52.) / 4.);
+        };
+        std::vector<LakeDrainage> drainage;
+        for (int k = 0; k < grid.cols * grid.rows; ++k) {
+            const auto p = grid.point(k);
+            grid.ground.push_back(ground(p[0], p[1]));
+            drainage.push_back(k % grid.cols >= 4 ? LakeDrainage::exterior : LakeDrainage::depression);
+        }
+        ContinuousLake lake;
+        lake.spill_m = 104.;
+        const auto basin = calibrate_lake_floor(lake, grid, drainage, ground);
+        CHECK(lake.spill_m == 103.25 && lake.outlet_x == 52. && lake.outlet_z == 32.);
+        CHECK(lake.floor_m == 100. && !basin.empty());
+        CHECK(std::none_of(basin.begin(), basin.end(), [&](int k) { return k % grid.cols >= 4; }));
+        CHECK(grid.flood_crest[2 * grid.cols + 3] >= grid.ground[2 * grid.cols + 3]);
+        const double step = bounded_lake_grid_step(100'000., 800'000., 16.);
+        CHECK(step > 16. && (std::ceil(100'000. / step)+1.) * (std::ceil(800'000. / step)+1.) <= ContinuousLake::max_grid_cells);
+    }
+    {
+        using namespace island;
+        // 同一盆地在湿/干前期气象下跨年延续，正式回放的第 0 日不重置库容。
+        IslandBody3D body;
+        body.mean_rain_mm = 0.0;
+        ContinuousLake lake;
+        lake.floor_m = 90.0;
+        lake.spill_m = 132.0;
+        for (size_t i = 0; i < 8; ++i) {
+            lake.level_curve_m[i] = lake.floor_m + 6.0 * i;
+            lake.area_curve_m2[i] = 100.0 * i;
+            lake.vol_curve_m3[i] = 300.0 * i * i;
+        }
+        lake.level_curve_m[8] = lake.spill_m + 1.5;
+        lake.area_curve_m2[8] = 715.0;
+        lake.vol_curve_m3[8] = lake.vol_curve_m3[7] + 1061.25;
+        lake.max_volume_m3 = lake.vol_curve_m3[7];
+        lake.mean_inflow_m3s = 0.0002;
+        body.lakes.push_back(lake);
+        LocalWaterForcing weather;
+        weather.rain_mm = {0.0};
+        weather.temp_c = {12.0};
+        const auto full = body.solve_water_moment(weather, 0, weather.day_seconds);
+        CHECK(full.lake_stage_m[0] >= lake.spill_m && full.lake_volume_m3[0] >= lake.max_volume_m3);
+
+        weather.antecedent_rain_mm.assign(336, 0.0);
+        weather.antecedent_temp_c.assign(336, 12.0);
+        const auto dry = body.solve_water_moment(weather, 0, weather.day_seconds);
+        CHECK(dry.lake_stage_m[0] < lake.spill_m && dry.lake_volume_m3[0] < full.lake_volume_m3[0]);
+        weather.antecedent_rain_mm.assign(336, 16.0);
+        const auto wet = body.solve_water_moment(weather, 0, weather.day_seconds);
+        CHECK(wet.lake_stage_m[0] >= lake.spill_m && wet.lake_outflow_m3s[0] > 0.0);
+
+        body.lakes[0].mean_inflow_m3s = 300.0 * 0.0028 / weather.day_seconds;
+        weather.antecedent_rain_mm.clear();
+        weather.antecedent_temp_c.clear();
+        const auto closed = body.solve_water_moment(weather, 0, 0.0);
+        CHECK(std::abs(closed.lake_stage_m[0] - lake.level_curve_m[3]) < 0.01);
+        CHECK(closed.lake_outflow_m3s[0] == 0.0);
+    }
+    {
+        using namespace island;
+        IslandBody3D body;
+        body.rows = body.cols = 65;
+        body.spacing_m = 8.0;
+        body.rim_m = 80.0;
+        const size_t cells = size_t(body.rows) * body.cols;
+        body.ctrl_coast_m.assign(cells, 200.0f);
+        body.ctrl_rock_m.resize(cells);
+        body.ctrl_soil_m.assign(cells, 0.5f);
+        body.ctrl_alluvium_m.assign(cells, 0.0f);
+        body.ctrl_strat_top_m.assign(cells, 170.0f);
+        body.ctrl_skel_top_m.assign(cells, 60.0f);
+        body.ctrl_wt_m.assign(cells, 90.0f);
+        body.ctrl_runoff_mm.assign(cells, 600.0f);
+        for (int r = 0; r < body.rows; ++r) {
+            for (int c = 0; c < body.cols; ++c) {
+                const double x = c * body.spacing_m;
+                body.ctrl_rock_m[size_t(r) * body.cols + c] = float(99.5 + 1.7 * std::max(0.0, std::min(x - 116.0, 280.0 - x)));
+            }
+        }
+        ContinuousLake lake;
+        lake.id = 0;
+        lake.cx = 112.0; lake.cz = 160.0;
+        lake.west = 32.0; lake.east = 320.0; lake.north = 80.0; lake.south = 240.0;
+        lake.floor_m = 100.0; lake.spill_m = 106.0;
+        lake.level_curve_m.fill(107.5);
+        lake.core_pts.push_back({lake.cx, lake.cz});
+        body.lakes.push_back(lake);
+        body.rebuild_spatial_index();
+        WaterMomentState lake_water;
+        lake_water.lake_stage_m = {105.0};
+        lake_water.lake_volume_m3 = {1500.0};
+        double wet_x=112.0, dry_x=130.0;
+        for (int i=0;i<32;++i) {
+            const double x = 0.5*(wet_x+dry_x);
+            if (body.sample_surface(x,160.0).ground_y > 105.0) dry_x=x; else wet_x=x;
+        }
+        const double cut_x = dry_x + 1.1;
+        const auto bank = body.sample_surface(cut_x, 160.0);
+        CHECK(bank.ground_y > 106.0 && bank.ground_y < 107.5);
+        int32_t lake_id = -1;
+        CHECK(body.evaluate_continuous_water(cut_x, 160.0, bank, lake_water).second <= 0.0);
+        const auto cut = body.evaluate_continuous_water(cut_x, 160.0, bank, lake_water, &lake_id, 104.0);
+        CHECK(cut.first == 105.0 && cut.second > 0.0 && lake_id == 0);
+        const auto behind = body.sample_surface(264.0, 160.0);
+        CHECK(body.evaluate_continuous_water(264.0, 160.0, behind, lake_water, &lake_id, 102.0).second <= 0.0 && lake_id == -1);
+
+        // 108.5 m 窄脊位于 18 m 连通网采样之间，远侧低点仍须经实床射线判干。
+        for (int r = 0; r < body.rows; ++r) {
+            for (int c = 0; c < body.cols; ++c) body.ctrl_rock_m[size_t(r) * body.cols + c] = c == 27 ? 112.25f : 99.5f;
+        }
+        body.rebuild_spatial_index();
+        CHECK(std::abs(body.sample_surface(216.0, 160.0).ground_y - 108.5) < 1e-9);
+        const auto lee = body.sample_surface(248.0, 160.0);
+        CHECK(lee.ground_y < 105.0 && body.evaluate_continuous_water(248.0, 160.0, lee, lake_water, &lake_id).second <= 0.0 && lake_id == -1);
+        const auto outside_ridge = body.sample_surface(224.0, 160.0);
+        CHECK(outside_ridge.ground_y < 105.0 && body.evaluate_continuous_water(224.0, 160.0, outside_ridge, lake_water,
+            &lake_id, outside_ridge.ground_y - 0.75).second <= 0.0 && lake_id == -1);
+        CHECK(body.evaluate_continuous_water(184.0, 160.0, body.sample_surface(184.0, 160.0), lake_water).second > 0.0);
+
+        body.lakes.clear();
+        for (int r = 0; r < body.rows; ++r) {
+            const double z = r * body.spacing_m;
+            const double ridge = std::max(0.0, 11.0 - 0.30 * std::abs(z - 320.0));
+            for (int c = 0; c < body.cols; ++c) body.ctrl_rock_m[size_t(r) * body.cols + c] = float(99.5 + ridge);
+        }
+        ContinuousReach reach;
+        reach.id = 0;
+        reach.length_m = 256.0;
+        reach.is_ephemeral = true;
+        for (int i = 0; i <= 16; ++i) {
+            RiverStation st;
+            st.s_m = 16.0 * i; st.x = 112.0 + st.s_m; st.z = 224.0;
+            st.tx = 1.0; st.tz = 0.0;
+            st.z_orig = 100.0; st.z_thalweg = 98.5; st.z_rock_bed = 98.0; st.z_sill = 98.5;
+            st.d_bf_m = st.d_max_m = 1.0; st.w_bf_m = 5.0; st.w_fp_m = 14.0;
+            st.slope = 0.003; st.area_km2 = 1.0; st.q_mean_m3s = 0.4; st.q_bf_m3s = 1.3;
+            reach.stations.push_back(st);
+        }
+        body.reaches.push_back(reach);
+        body.rebuild_spatial_index();
+        LocalWaterForcing weather;
+        weather.rain_mm = {0.0, 60.0};
+        weather.temp_c = weather.reference_temp_c = {12.0, 12.0};
+        const auto dry = body.solve_water_moment(weather, 0);
+        const auto ditch = body.sample_surface(240.0, 224.0);
+        CHECK(ditch.reach_id == 0 && dry.reach_max_depth_m[0][8] == 0.0 && dry.reach_flow_m3s[0][8] == 0.0);
+        CHECK(body.evaluate_continuous_water(240.0, 224.0, ditch, dry, nullptr, ditch.ground_y - 0.6).second == -25.0);
+        const auto storm = body.solve_water_moment(weather, 1);
+        CHECK(storm.max_overbank_extra_m == 0.0 && storm.reach_overbank_extra_m.empty());
+        const std::vector<HydraulicNodeOverride> dam{{0, 8, -1, 107.0, -1.0, 0.0}};
+        const auto empty_dam = body.solve_water_moment(weather, 0, 27000.0, &dam);
+        CHECK(empty_dam.max_overbank_extra_m == 0.0 && empty_dam.reach_max_depth_m[0][8] == 0.0 &&
+              empty_dam.total_surface_water_m3 == dry.total_surface_water_m3);
+        const auto flooded = body.solve_water_moment(weather, 1, 27000.0, &dam);
+        CHECK(flooded.max_overbank_extra_m > 100.0 && flooded.reach_wet_width_m[0][8] > 14.0);
+        const auto floodplain = body.sample_surface(240.0, 270.0);
+        CHECK(floodplain.reach_id == -1 && body.evaluate_continuous_water(240.0, 270.0, floodplain, storm).second <= 0.0);
+        CHECK(body.evaluate_continuous_water(240.0, 270.0, floodplain, flooded).second > 1.0);
+        const auto next_valley = body.sample_surface(240.0, 384.0);
+        CHECK(next_valley.ground_y < 107.0 && body.evaluate_continuous_water(240.0, 384.0, next_valley, flooded).second <= 0.0);
+        const std::vector<HydraulicNodeOverride> closed_gate{{0, 8, -1, 107.0, 0.0, 0.0}};
+        const auto backed_up = body.solve_water_moment(weather, 1, 27000.0, &closed_gate);
+        CHECK(backed_up.reach_flow_m3s[0][9] == 0.0 && backed_up.reach_stage_m[0][8] >= 107.0);
+        CHECK(body.evaluate_continuous_water(236.0, 254.0, body.sample_surface(236.0, 254.0), backed_up).second > 1.0);
+        CHECK(body.evaluate_continuous_water(244.0, 254.0, body.sample_surface(244.0, 254.0), backed_up).second <= 0.0);
+        CHECK(body.evaluate_continuous_water(244.0, 224.0, body.sample_surface(244.0, 224.0), backed_up).second <= 0.0);
+
+        auto winding = body;
+        auto& upstream = winding.reaches[0].stations;
+        upstream[2].x=260.0; upstream[2].z=272.0;
+        upstream[3].x=284.0; upstream[3].z=272.0;
+        winding.rebuild_spatial_index();
+        CHECK(backed_up.reach_dam_influence[0][2] >= 0 &&
+              winding.evaluate_continuous_water(272.0, 272.0, winding.sample_surface(272.0, 272.0), backed_up).second > 1.0);
+
+        auto outlet = body;
+        outlet.lakes.emplace_back();
+        outlet.lakes[0].outlet_crest_s_m=160.0;
+        outlet.reaches[0].from_lake=0;
+        auto natural = storm;
+        std::fill(natural.reach_stage_m[0].begin(), natural.reach_stage_m[0].end(), 103.0);
+        std::fill(natural.reach_max_depth_m[0].begin(), natural.reach_max_depth_m[0].end(), 4.5);
+        auto unrelated = natural;
+        unrelated.reach_dam_influence.emplace_back(reach.stations.size(), -1);
+        const auto approach = body.sample_surface(208.0, 224.0);
+        CHECK(body.evaluate_continuous_water(208.0, 224.0, approach, natural).second > .1);
+        CHECK(outlet.evaluate_continuous_water(208.0, 224.0, approach, unrelated) ==
+              outlet.evaluate_continuous_water(208.0, 224.0, approach, natural));
+
+        auto bend = body;
+        auto& u = bend.reaches[0].stations;
+        u.resize(4);
+        u[0].x=112.0; u[0].z=316.0; u[1].x=368.0; u[1].z=316.0;
+        u[2].x=368.0; u[2].z=410.0; u[3].x=112.0; u[3].z=410.0;
+        bend.rebuild_spatial_index();
+        WaterMomentState flood;
+        flood.reach_stage_m = {{106.,106.,106.,106.}};
+        flood.reach_flow_m3s = {{1.,1.,1.,1.}};
+        flood.reach_max_depth_m = {{7.5,7.5,7.5,7.5}};
+        flood.reach_overbank_extra_m = {{70.,70.,70.,70.}};
+        flood.max_overbank_extra_m = 70.;
+        const auto lee_flood = bend.sample_surface(160.0, 344.0);
+        CHECK(bend.evaluate_continuous_water(160.0, 344.0, lee_flood, flood).second > .5);
+
+        // 干滩在岸线上游，静水三角洲的原始候选深度故意沿程起伏。
+        ContinuousReach inlet;
+        const double bed[] = {112.0, 106.0, 105.2, 104.4, 104.5, 104.0, 103.2};
+        const double raw_cut[] = {3.0, 4.0, 3.0, 8.5, 1.5, 7.0, 6.0};
+        inlet.length_m = 48.0;
+        for (int i = 0; i < 7; ++i) {
+            RiverStation st;
+            st.s_m = 8.0 * i;
+            st.z_orig = bed[i]; st.z_thalweg = bed[i] - raw_cut[i]; st.z_rock_bed = st.z_thalweg - 0.4;
+            st.d_max_m = st.d_bf_m = raw_cut[i];
+            inlet.stations.push_back(st);
+        }
+        settle_lake_inlet(inlet, 105.0, -1);
+        CHECK(inlet.stations[1].z_thalweg >= bed[6]);
+        double prev_cut = raw_cut[1];
+        for (size_t i = 2; i < inlet.stations.size(); ++i) {
+            const auto& st = inlet.stations[i];
+            const double here = st.z_orig - st.z_thalweg;
+            CHECK(here >= 0.0 && here <= prev_cut + 1e-9 && st.z_thalweg >= bed[6] && st.z_thalweg < 105.0);
+            prev_cut = here;
+        }
+        CHECK(inlet.stations.back().z_thalweg == bed[6]);
+    }
+    {
+        using namespace island;
         // 整岛三维连续底子（方案 A）核心自检：正向河谷/三维分层/ZIB1 归档与分块共边连续性
         Group g;
         g.H = 36; g.W = 36; g.res_km = 0.1; g.x0 = 10.0; g.y0 = -20.0; g.axis = 0.35;
@@ -1587,6 +1823,66 @@ int main() try {
             }
         }
         CHECK(matched_seam_pts >= 4);
+
+        Group basin = g;
+        basin.H = 48; basin.W = 84;
+        basin.height = GridD(basin.H, basin.W, 0.0);
+        basin.island_id = Grid<int16_t>(basin.H, basin.W, -1);
+        basin.coast_dist = GridD(basin.H, basin.W, 0.0);
+        basin.strat_top = GridD(basin.H, basin.W, 0.0);
+        basin.skel_top = GridD(basin.H, basin.W, 1120.0);
+        basin.loose0 = GridD(basin.H, basin.W, 0.45);
+        for (int r = 0; r < basin.H; ++r) {
+            for (int c = 0; c < basin.W; ++c) {
+                const double x = (c - 41.5) * 100.0, z = (r - 23.5) * 100.0;
+                const double coast = 2000.0 - std::hypot(0.53 * x, z);
+                basin.coast_dist(r, c) = coast;
+                if (coast <= 0.0) continue;
+                basin.island_id(r, c) = 0;
+                const double bar = 110.0 * std::exp(-std::pow((x - 390.0) / 270.0, 2.0));
+                const double headwater = 0.075 * std::max(0.0, -x - 220.0);
+                basin.height(r, c) = 1190.0 + 0.030 * (3700.0 - x) + 0.00007 * z * z + bar + headwater;
+                basin.strat_top(r, c) = basin.height(r, c) + 90.0;
+            }
+        }
+        Group basin_survey = basin;
+        basin_survey.runoff = GridD(basin.H, basin.W, 2800.0);
+        basin_survey.rain = GridD(basin.H, basin.W, 4000.0);
+        const auto through_lake = IslandBody3D::build_from_structural_group(basin, basin_survey, cfg, 0);
+        const auto lake_archive = through_lake.serialize_zib1();
+        const auto restored_lake = IslandBody3D::deserialize_zib1(lake_archive.data(), lake_archive.size());
+        CHECK(restored_lake.lakes.size() == through_lake.lakes.size() && !restored_lake.lakes.empty());
+        const auto same_quantized_field = [](const auto& a, const auto& b) {
+            return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](float before, float after) {
+                constexpr double scale = ContinuousLake::access_archive_scale;
+                return after == float(double(std::llround(double(before) * scale)) * (1.0 / scale));
+            });
+        };
+        for (size_t i = 0; i < restored_lake.lakes.size(); ++i) {
+            const auto& a = through_lake.lakes[i];
+            const auto& b = restored_lake.lakes[i];
+            CHECK(a.basin.exterior == b.basin.exterior && a.basin.step == b.basin.step);
+            CHECK(same_quantized_field(a.access.head, b.access.head) && same_quantized_field(a.access.spill_loss, b.access.spill_loss) &&
+                a.core_access_m == b.core_access_m);
+        }
+        for (const auto& lk : through_lake.lakes) {
+            CHECK(lk.level_curve_m.front() == lk.floor_m && lk.level_curve_m[7] == lk.spill_m);
+            CHECK(lk.level_curve_m.back() == lk.spill_m + 1.5);
+            CHECK(lk.max_volume_m3 == std::max(100.0, lk.vol_curve_m3[7]));
+        }
+        int outlets = 0;
+        for (const auto& r : through_lake.reaches) {
+            if (r.from_lake >= 0) {
+                ++outlets;
+                const auto& lk = through_lake.lakes[r.from_lake];
+                CHECK(r.stations.front().z_thalweg == r.stations.front().z_orig);
+                for (const auto& st : r.stations) {
+                    if (st.s_m >= lk.outlet_crest_s_m) break;
+                    CHECK(st.z_thalweg >= st.z_orig);
+                }
+            }
+        }
+        CHECK(outlets > 0);
 
         // 验证整岛无缝三维底座（地表非规则贴线三角网 + 连续地貌过渡场 + 整岛五层实心地层 + 空岛底壳）与水系帧导出契约
         CHECK(gp_soil.ksat_m_day > 0.0 && gp_pumice.ksat_m_day > gp_soil.ksat_m_day);

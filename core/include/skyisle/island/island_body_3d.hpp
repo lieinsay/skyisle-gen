@@ -6,8 +6,11 @@
 //   5. 提供紧凑无损归档 ZIB1 编解码，兼顾极小基础包体积与游戏瞬移毫秒级分块求值。
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -123,6 +126,16 @@ struct ContinuousReach {
 };
 
 struct ContinuousLake {
+    static constexpr double high_stage_fraction = 1.5;
+    static constexpr double basin_step_m = 16.0;
+    static constexpr uint32_t basin_archive_tag = 0x314d424c; // LBM1
+    static constexpr uint32_t lake_cache_archive_tag = 0x324d424c; // LBM2，旧浮点缓存
+    static constexpr uint32_t packed_lake_cache_archive_tag = 0x334d424c; // LBM3
+    static constexpr double access_archive_scale = 2000.0;
+    static constexpr uint64_t max_grid_cells = 500'000;
+    static bool valid_grid_dimensions(uint32_t rows, uint32_t cols) {
+        return (rows == 0) == (cols == 0) && uint64_t(rows) * cols <= max_grid_cells;
+    }
     int id = 0;
     double cx = 0.0, cz = 0.0;                    // 盆心世界坐标（m）
     double west = 0.0, east = 0.0, north = 0.0, south = 0.0;
@@ -140,12 +153,23 @@ struct ContinuousLake {
     std::array<double, 9> level_curve_m{};        // 分段水位表（floor → spill + 1.5m）
     std::array<double, 9> area_curve_m2{};        // 对应水面面积
     std::array<double, 9> vol_curve_m3{};         // 对应库容体积
+    double natural_flood_ceiling_m() const {
+        const double high = level_curve_m.back();
+        return std::max(high + 0.65, high + (high_stage_fraction - 1.0) * (high - level_curve_m[7]));
+    }
     std::vector<std::array<double, 2>> core_pts;  // 盆内深水骨架种子点（支持任意非凸弯曲/分叉湖盆连通水深求交）
     std::vector<std::array<double, 2>> core_access_m;  // 实床鞍高与含泄流损失的水头，运行时重建
+    struct BasinGrid {
+        double west = 0.0, north = 0.0;
+        int rows = 0, cols = 0;
+        std::vector<uint8_t> exterior; // 汇水拓扑给出的湖盆外侧
+        double step = basin_step_m;
+    } basin;
     struct AccessField {
         double west = 0, north = 0, step = 0;
         int rows = 0, cols = 0;
         std::vector<float> head;
+        std::vector<float> spill_loss;
     } access;
     std::vector<std::array<double, 2>> shoreline; // 主闭合岸线环（供摘要与总览兼容）
     std::vector<std::vector<std::array<double, 2>>> shore_loops; // 溢口等高线非凸光滑岸线环集合（含湖湾与湖心岛岸线）
@@ -207,6 +231,17 @@ struct WaterMomentState {
     std::vector<std::vector<double>> reach_max_depth_m;
     std::vector<std::vector<double>> reach_wet_width_m;
     std::vector<std::vector<double>> reach_velocity_ms;
+
+    // 只有人工控制槛抬高水面时才分配，与河站一一对应。
+    std::vector<std::vector<double>> reach_overbank_extra_m;
+    struct DamControl {
+        int reach_id;
+        int station_id;
+        bool blocks_downstream;
+    };
+    std::vector<DamControl> dam_controls;
+    std::vector<std::vector<int>> reach_dam_influence;
+    double max_overbank_extra_m = 0.0;
 
     std::vector<double> cavity_flow_m3s;
 };
@@ -532,14 +567,17 @@ public:
     static IslandBody3D build_from_structural_group(const Group& structural_group, const Group& hydro_survey,
                                                     const Config& cfg, int target_island = 1);
 
-    void rebuild_spatial_index();
+    void rebuild_spatial_index(bool keep_lake_cache = false);
 
     // 紧凑无损二进制包 ZIB1 序列化与反序列化（边界解析校验魔数、版本、尺寸与 CRC32）
     std::vector<uint8_t> serialize_zib1() const;
-    static IslandBody3D deserialize_zib1(const uint8_t* data, size_t size);
+    // Optional consumer validation runs on the checked, decompressed records before parsing.
+    static IslandBody3D deserialize_zib1(const uint8_t* data, size_t size,
+        const std::function<void(const std::vector<uint8_t>&)>& validate_payload = {});
 
     // 任意平面/三维坐标微秒级连续采样
     ContinuousSurfaceSample sample_surface(double x, double z) const;
+    ContinuousSurfaceSample sample_hydraulic_surface(double x, double z) const;
     GeologyPoint3D sample_geology_3d(double x, double y, double z) const;
 
     // 毫秒级多历日水情求解与主河深水段统计（支持可选动态人工水工节点覆写）
@@ -549,7 +587,8 @@ public:
 
     // 共享顶点连续水位求值（含横断面分水干脊阻隔校验，返回 {stage_m, signed_depth_m}）
     std::pair<double, double> evaluate_continuous_water(double x, double z, const ContinuousSurfaceSample& surf,
-                                                        const WaterMomentState& water, int32_t* wet_lake = nullptr) const;
+                                                        const WaterMomentState& water, int32_t* wet_lake = nullptr,
+                                                        double query_bed_y = std::numeric_limits<double>::quiet_NaN()) const;
 
     // 方案 A 非规则贴线三角网生成（支持 256m×256m 瞬移单块或任意观察窗口）
     ChunkSurfaceMesh build_chunk_mesh(int chunk_x, int chunk_z, const WaterMomentState* water = nullptr,
@@ -576,9 +615,13 @@ public:
                                                 double rain_today_mm = 0.0) const;
 
 private:
-    ContinuousSurfaceSample sample_surface_impl(double x, double z, bool surface_details) const;
+    enum class SurfaceDetail { bed, hydraulic, full };
+    ContinuousSurfaceSample sample_surface_impl(double x, double z, SurfaceDetail detail) const;
     double lake_path_ridge(const ContinuousLake& lake, const SpatialBucket& bucket, double x, double z,
-                           double* terrain_crest = nullptr) const;
+                          double* terrain_crest = nullptr,
+                          double endpoint_bed = std::numeric_limits<double>::quiet_NaN(),
+                          double water_stage = std::numeric_limits<double>::infinity(),
+                          bool prefer_nearest = false) const;
 };
 
 }  // namespace skyisle::island

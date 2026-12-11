@@ -325,6 +325,8 @@ void bind_island_body(nb::module_& m) {
         .def_ro("lake_volume_m3", &WaterMomentState::lake_volume_m3)
         .def_ro("lake_area_m2", &WaterMomentState::lake_area_m2)
         .def_ro("lake_outflow_m3s", &WaterMomentState::lake_outflow_m3s)
+        .def_ro("reach_flow_m3s", &WaterMomentState::reach_flow_m3s)
+        .def_ro("reach_max_depth_m", &WaterMomentState::reach_max_depth_m)
         .def_ro("topsoil_saturation", &WaterMomentState::topsoil_saturation)
         .def_ro("cavity_flow_m3s", &WaterMomentState::cavity_flow_m3s);
 
@@ -452,10 +454,10 @@ void bind_island_body(nb::module_& m) {
             d["lake_id"] = s.lake_id;
             return d;
         }, "x"_a, "z"_a)
-        .def("evaluate_water_at", [](const IslandBody3D& self, double x, double z, const WaterMomentState& water) {
+        .def("evaluate_water_at", [](const IslandBody3D& self, double x, double z, const WaterMomentState& water, double query_bed_y) {
             const auto s = self.sample_surface(x, z);
             int32_t lake = -1;
-            const auto [stg, sdep] = self.evaluate_continuous_water(x, z, s, water, &lake);
+            const auto [stg, sdep] = self.evaluate_continuous_water(x, z, s, water, &lake, query_bed_y);
             nb::dict d;
             d["ground_y"] = s.ground_y;
             d["stage_m"] = stg;
@@ -463,7 +465,7 @@ void bind_island_body(nb::module_& m) {
             d["depth_m"] = std::max(0.0, sdep);
             d["lake_id"] = lake;
             return d;
-        }, "x"_a, "z"_a, "water"_a)
+        }, "x"_a, "z"_a, "water"_a, "query_bed_y"_a = std::numeric_limits<double>::quiet_NaN())
         .def("build_whole_island_base", [](const IslandBody3D& self, int threads, double tile_size_m) {
             WholeIslandBase3D out;
             {
@@ -644,12 +646,17 @@ void bind_island_body(nb::module_& m) {
                 rd["length_m"] = r.length_m;
                 rd["into_lake"] = r.into_lake;
                 rd["from_lake"] = r.from_lake;
-                std::vector<double> pts;
+                rd["down_reach"] = r.down_reach;
+                rd["down_station"] = r.down_station;
+                std::vector<double> pts, ground;
                 pts.reserve(r.stations.size() * 6);
+                ground.reserve(r.stations.size());
                 for (const auto& s : r.stations) {
                     pts.insert(pts.end(), {s.x, s.z, s.z_thalweg, s.w_bf_m, s.d_max_m, s.q_mean_m3s});
+                    ground.push_back(s.z_orig);
                 }
                 rd["stations"] = to_np(std::move(pts), {r.stations.size(), 6});
+                rd["station_ground_m"] = to_np(std::move(ground), {r.stations.size()});
                 rlist.append(rd);
             }
             d["reaches"] = rlist;
@@ -662,6 +669,9 @@ void bind_island_body(nb::module_& m) {
                 ld["bounds"] = std::array<double, 4>{lk.west, lk.north, lk.east, lk.south};
                 ld["floor_m"] = lk.floor_m;
                 ld["spill_m"] = lk.spill_m;
+                ld["out_reach"] = lk.out_reach;
+                ld["outlet_crest_s_m"] = lk.outlet_crest_s_m;
+                ld["level_curve_m"] = lk.level_curve_m;
                 ld["max_area_m2"] = lk.max_area_m2;
                 ld["max_volume_m3"] = lk.max_volume_m3;
                 std::vector<double> sh;

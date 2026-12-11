@@ -1414,13 +1414,25 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
         return a.score > b.score;
     });
     std::array<int, LF_CLASS_COUNT> lf_picked{};
+    auto near_lake_mouth = [&](double x, double z) {
+        for (const auto& reach : reaches) {
+            if (reach.into_lake < 0 || reach.stations.empty()) continue;
+            const auto& tip = reach.stations.back();
+            if (std::hypot(x - tip.x, z - tip.z) < 80.0) return true;
+        }
+        for (const auto& lk : lakes) {
+            if (lk.out_reach >= 0 && std::hypot(x - lk.outlet_x, z - lk.outlet_z) < 80.0) return true;
+        }
+        return false;
+    };
     for (const auto& r : reaches) {
         if (!r.is_main_stem || r.stations.empty()) continue;
-        size_t best_i = 0;
-        for (size_t i = 1; i < r.stations.size(); ++i) {
-            if (r.stations[i].d_max_m > r.stations[best_i].d_max_m) best_i = i;
+        const RiverStation* best = nullptr;
+        for (const auto& st : r.stations) {
+            if ((!best || st.d_max_m > best->d_max_m) && !near_lake_mouth(st.x, st.z)) best = &st;
         }
-        const auto& st = r.stations[best_i];
+        if (!best) continue;
+        const auto& st = *best;
         base.hotspots.push_back({LF_CHANNEL_BED, st.x, st.z_thalweg, st.z, 260.0, st.d_max_m});
         if (++lf_picked[LF_CHANNEL_BED] >= 4) break;
     }
@@ -1432,6 +1444,7 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
     }
     for (const auto& hc : hot_cands) {
         if (lf_picked[hc.lf] >= 4) continue;
+        if (hc.lf == LF_CHANNEL_BED && near_lake_mouth(hc.x, hc.z)) continue;
         bool too_close = false;
         for (const auto& ex : base.hotspots) {
             if (ex.landform == hc.lf && std::hypot(ex.x - hc.x, ex.z - hc.z) < 1300.0) {
