@@ -380,6 +380,90 @@ inline void project_to_segment(double px, double pz, double ax, double az, doubl
     t_out = t;
 }
 
+// 用实际弦长参数的自然三次样条解相邻站共用的导数。方程逐行消元，x、z 共用同一矩阵。
+void spline_tangents(std::vector<RiverStation>& st) {
+    const size_t n = st.size();
+    if (n < 2) return;
+    std::vector<double> upper(n);
+    for (size_t i = 0; i < n; ++i) {
+        const auto& a = st[i ? i - 1 : 0];
+        auto& p = st[i];
+        const auto& b = st[std::min(i + 1, n - 1)];
+        const double left = std::max(1.e-6, p.s_m - a.s_m);
+        const double right = std::max(1.e-6, b.s_m - p.s_m);
+        const double l = i == 0 ? 0.0 : i + 1 == n ? 1.0 : right / (left + right);
+        const double u = 1.0 - l;
+        const double inv = 1.0 / (2.0 - (i ? l * upper[i - 1] : 0.0));
+        upper[i] = u * inv;
+        p.tx = (3.0 * (l * (p.x - a.x) / left + u * (b.x - p.x) / right) - l * a.tx) * inv;
+        p.tz = (3.0 * (l * (p.z - a.z) / left + u * (b.z - p.z) / right) - l * a.tz) * inv;
+    }
+    for (size_t i = n - 1; i > 0; --i) {
+        st[i - 1].tx -= upper[i - 1] * st[i].tx;
+        st[i - 1].tz -= upper[i - 1] * st[i].tz;
+    }
+}
+
+// 局部转角不能超过弧长 / 最小半径。投影只动超限弯，保留端点、出口鞍点和汇流位置。
+// 两侧弧长不等时按弦长分配校正，避免把短弦折回长弦上。
+void relax_river_bends(std::vector<RiverStation>& points, int crest) {
+    const int n = int(points.size());
+    for (int pass = 0; pass < 256; ++pass) {
+        bool changed = false;
+        for (int i = 1; i + 1 < n; ++i) {
+            auto& a = points[i - 1];
+            auto& p = points[i];
+            auto& b = points[i + 1];
+            const double ax = p.x - a.x, az = p.z - a.z, bx = b.x - p.x, bz = b.z - p.z;
+            const double la = std::max(1.e-5, std::hypot(ax, az)), lb = std::max(1.e-5, std::hypot(bx, bz));
+            const double radius = 2.2 * std::max({a.w_bf_m, p.w_bf_m, b.w_bf_m});
+            const double angle = std::abs(std::atan2(ax*bz - az*bx, ax*bx + az*bz));
+            // 给弦间的曲率峰值及厘米量化留出余量。
+            const double limit = std::min(1.0, .65 * (la + lb) / (2.0 * radius));
+            const bool bunched = std::max(la, lb) > 1.4 * std::min(la, lb);
+            if (!bunched && angle <= limit + 1.e-5) continue;
+            changed = true;
+            // 同时均衡弦长，避免锐角被压成相距数厘米的两个站。
+            const double k = bunched ? 0.5 : std::min(0.5, 1.0 - 0.9 * limit / angle);
+            const double dx = 0.5 * k * (bx - ax);
+            const double dz = 0.5 * k * (bz - az);
+            if (i == crest) {
+                // 溢口钉在实床鞍点上。将约束反力散到两侧引线，避免把折角推到紧邻站。
+                const int span = std::max(4, int(std::ceil(4.0 * radius / (la + lb))));
+                const int left = std::min(i, span), right = std::min(n - i - 1, span);
+                for (int j = -left; j <= right; ++j) {
+                    if (!j) continue;
+                    const double w = 1.0 - smoothstep5(std::abs(j) / double(j < 0 ? left : right));
+                    points[i+j].x -= w * dx;
+                    points[i+j].z -= w * dz;
+                }
+            } else {
+                p.x += dx; p.z += dz;
+            }
+        }
+        if (!changed) break;
+    }
+    points.front().s_m = 0.;
+    for (size_t i = 1; i < points.size(); ++i) {
+        const auto& a = points[i - 1];
+        auto& b = points[i];
+        b.s_m = a.s_m + std::hypot(b.x - a.x, b.z - a.z);
+    }
+    spline_tangents(points);
+}
+
+double bankfull_width(double q_bf, double confinement) {
+    return std::max(4.5, 4.2 * std::pow(q_bf, 0.48) * confinement);
+}
+
+int receiving_bay(const IslandBody3D& body, const ContinuousReach& reach) {
+    if (reach.into_lake >= 0) return reach.into_lake;
+    if (reach.down_reach < 0 || reach.down_station < 0) return -1;
+    const auto& dst = body.reaches[reach.down_reach];
+    return dst.into_lake >= 0 && dst.stations[reach.down_station].z_orig <= body.lakes[dst.into_lake].level_curve_m.back()
+        ? dst.into_lake : -1;
+}
+
 size_t lake_crest_station(const ContinuousReach& reach, const ContinuousLake& lake) {
     size_t crest = 0;
     double nearest = std::numeric_limits<double>::infinity();
@@ -419,7 +503,49 @@ void propagate_lake_mean_flow(IslandBody3D& body, const std::vector<double>& lak
     }
 }
 
-// 复合双层非对称连续河槽+漫滩横断面（窄深常流内槽 + 平岸洪泛边滩台 + 凹岸陡切/凸岸点沙坝）
+// 对三次平滑坡度积分，坡脚与坡顶的一、二阶导数均为零。中段为等坡，
+// 松土没有分段幂函数的硬折肩，基岩凹岸允许更集中的坡面。
+double bank_shape(double u, double ramp) {
+    const auto foot = [ramp](double t) {
+        const double v = t / ramp;
+        return ramp * v * v * v * (1.0 - 0.5 * v) / (1.0 - ramp);
+    };
+    if (u < ramp) return foot(u);
+    if (u > 1.0 - ramp) return 1.0 - foot(1.0 - u);
+    return (u - 0.5 * ramp) / (1.0 - ramp);
+}
+
+double bankfull_mean_depth(double width, double slope, double q) {
+    // 有限宽断面的湿周修正。给定造床流量和坡降，在冲积河宽深比范围内求平均深度。
+    double lo = width / 14.0, hi = width / 6.0;
+    for (int i = 0; i < 16; ++i) {
+        const double depth = 0.5 * (lo + hi);
+        if (channel_conveyance(width, depth, slope) * std::sqrt(slope) < q) lo = depth;
+        else hi = depth;
+    }
+    return 0.5 * (lo + hi);
+}
+
+// 断面与归档同源，坡降和平岸输水能力均可从 v1 既有几何字段重建。
+void recover_channel_hydraulics(ContinuousReach& r) {
+    auto& st = r.stations;
+    spline_tangents(st);
+    for (size_t i = 0; i < st.size(); ++i) {
+        const auto& a = st[i > 0 ? i - 1 : i];
+        const auto& b = st[std::min(i + 1, st.size() - 1)];
+        auto& p = st[i];
+        const double ds = std::max(1.0, b.s_m - a.s_m);
+        p.slope = std::clamp(((a.z_thalweg + a.d_max_m) - (b.z_thalweg + b.d_max_m)) / ds, 0.00085, 0.11);
+        p.d_bf_m = std::min(p.d_bf_m, p.d_max_m);
+        p.q_bf_m3s = r.is_ephemeral ? p.q_mean_m3s * kBankfullMult : bankfull_capacity(p);
+        if (i && i + 1 < st.size()) {
+            const double ax = p.x - a.x, az = p.z - a.z, bx = b.x - p.x, bz = b.z - p.z;
+            p.curvature = 2.0 * (ax*bz - az*bx) /
+                std::max(1.e-9, std::hypot(ax, az) * std::hypot(bx, bz) * std::hypot(b.x - a.x, b.z - a.z));
+        }
+    }
+}
+
 void evaluate_channel_cross_profile(const RiverStation& st, double n_m,
                                     double hard_left, double hard_right, double endcap_side,
                                     double& bed_y_out, double& rock_bed_y_out,
@@ -443,46 +569,37 @@ void evaluate_channel_cross_profile(const RiverStation& st, double n_m,
     // 弯道偏心：asymmetry > 0 表示深泓偏向左岸（n > 0），< 0 偏向右岸（n < 0）
     const double asymmetry = st.asymmetry * endcap_side;
     const double n_thal = asymmetry * 0.56 * half_w;
-    const double side_blend = 0.5 + 0.5 * endcap_side * (2.0 * smoothstep3(0.5 + n_m / (0.7 * half_w)) - 1.0);
+    const double side_blend = 0.5 + 0.5 * endcap_side * (2.0 * smoothstep5(0.5 + n_m / (0.7 * half_w)) - 1.0);
     const double hard = hard_right + side_blend * (hard_left - hard_right);
 
     if (abs_n <= half_w) {
-        // 复合双层河槽内部：u ∈ [0, inner_frac] 为常流窄深主槽（平水期束水保深），u ∈ (inner_frac, 1] 为砾石边滩/洪泛台
-        double u = 0.0;
-        if (n_m >= n_thal) u = (n_m - n_thal) / std::max(0.40, half_w - n_thal);
-        else u = (n_thal - n_m) / std::max(0.40, half_w + n_thal);
-        u = std::clamp(u, 0.0, 1.0);
-        const double point_bar = (1.0 - hard) * smoothstep3(-n_m * asymmetry / 0.18);
-        const double inner_frac = 0.66 - 0.12 * point_bar;
-        double shape = 0.0;
-        if (u <= inner_frac) {
-            const double ui = u / inner_frac;
-            const double p_in = 2.25 + 0.70 * hard - 0.45 * point_bar;
-            shape = 0.74 * std::pow(ui, p_in);
-        } else {
-            const double ub = (u - inner_frac) / std::max(0.05, 1.0 - inner_frac);
-            const double p_bench = 1.15 + 0.50 * hard;
-            shape = 0.74 + 0.26 * std::pow(ub, p_bench);
-        }
+        const double side_width = half_w + (n_m < n_thal ? n_thal : -n_thal);
+        const double u = std::clamp(std::abs(n_m - n_thal) / std::max(0.01, side_width), 0.0, 1.0);
+        const double point_bar = (1.0 - hard) * smoothstep5(-n_m * asymmetry / 0.18);
+        const double shape = bank_shape(u, 0.20 + 0.16 * hard);
         bed_y_out = st.z_thalweg + st.d_max_m * shape;
-        const double sed_thick = std::max(0.0, st.z_thalweg - st.z_rock_bed) * (1.0 - 0.45 * shape) +
-                                 0.05 + 0.38 * point_bar * st.d_bf_m * shape;
+        const double cover = std::max(0.0, st.z_thalweg - st.z_rock_bed);
+        const double sed_thick = cover + (0.42 - 0.37 * hard - cover) * shape +
+                                 0.38 * point_bar * st.d_bf_m * shape * (1.0 - shape);
         rock_bed_y_out = bed_y_out - sed_thick;
         weight_out = 1.0;
         alluvium_add_out = sed_thick;
         zone_out = 1;
-        if (chan_valley_w_out) *chan_valley_w_out = 1.0 + (1.0 - u);
+        if (chan_valley_w_out) *chan_valley_w_out = 2.0 - shape;
     } else {
         const double offset = abs_n - half_w;
         const double f = offset / (outer_blend - half_w);
         const double bank_grade = 0.09 + 0.29 * hard;
-        bed_y_out = bankfull_y + bank_grade * offset * (0.65 + 0.35 * f);
+        const double ramp = std::max(1.0, half_w);
+        const double u = std::min(1.0, offset / ramp);
+        // 对平滑坡度积分，缓坡末端不会因相乘产生坡度过冲。
+        bed_y_out = bankfull_y + bank_grade * (ramp * u*u*u * (1.0 - 0.5*u) + std::max(0.0, offset - ramp));
         weight_out = 1.0 - smoothstep5(f);
-        alluvium_add_out = (0.42 - 0.37 * hard) * (1.0 - f);
+        alluvium_add_out = (0.42 - 0.37 * hard) * weight_out;
         rock_bed_y_out = bed_y_out - alluvium_add_out;
         zone_out = abs_n < 0.5 * st.w_fp_m ? 2 : 0;
         if (chan_valley_w_out) {
-            *chan_valley_w_out = 1.0 - smoothstep3(offset / std::max(2.0, 0.35 * half_w));
+            *chan_valley_w_out = 1.0 - smoothstep5(offset / std::max(2.0, 0.35 * half_w));
         }
     }
 }
@@ -1639,10 +1756,9 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         LakeFloorGrid grid{lake.west - 360.0, lake.north - 360.0,
                            int(std::ceil((lake.east - lake.west + 720.0) / grid_step)) + 1,
                            int(std::ceil((lake.south - lake.north + 720.0) / grid_step)) + 1,
-                           {}, {}, grid_step};
+                           {}, grid_step};
         const int grid_size = grid.cols * grid.rows;
         grid.ground.resize(grid_size);
-        grid.toward_deep.assign(grid_size, -1);
         std::vector<LakeDrainage> coarse_drainage(htotal, LakeDrainage::exterior);
         for (int k : rb.cells) coarse_drainage[k] = LakeDrainage::depression;
         for (int k : topo_order) {
@@ -1684,19 +1800,9 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         lake.basin.exterior.reserve(drainage.size());
         for (const auto side : drainage) lake.basin.exterior.push_back(side == LakeDrainage::exterior || side == LakeDrainage::ocean);
         for (int k : rb.cells) cell_lake_id[k] = lake.id;
-        std::vector<uint8_t> wet(grid_size, 0);
-        using Route = std::pair<double, int>;
-        auto neighbors = [&](int k, auto&& visit) {
-            const int c = k % grid.cols, r = k / grid.cols;
-            if (c > 0) visit(k - 1);
-            if (c + 1 < grid.cols) visit(k + 1);
-            if (r > 0) visit(k - grid.cols);
-            if (r + 1 < grid.rows) visit(k + grid.cols);
-        };
         lake.west = lake.north = std::numeric_limits<double>::infinity();
         lake.east = lake.south = -std::numeric_limits<double>::infinity();
         for (const int k : frontier) {
-            wet[k] = 1;
             const auto q = grid.point(k);
             lake.west = std::min(lake.west, q[0]);
             lake.east = std::max(lake.east, q[0]);
@@ -1719,30 +1825,6 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             });
             if (!covered) lake.core_pts.push_back(q);
             if (lake.core_pts.size() == 2400) break;
-        }
-
-        // 正向接入湖床时寻找最近的可达深水，避免用直线穿过湖岸半岛。
-        const double target = std::min(lake.spill_m - 1.5, lake.floor_m + 0.22 * (lake.spill_m - lake.floor_m));
-        std::priority_queue<Route, std::vector<Route>, std::greater<Route>> routes;
-        std::vector<double> cost(grid_size, std::numeric_limits<double>::infinity());
-        for (int k : frontier) {
-            if (grid.ground[k] > std::max(target, grid.ground[frontier.front()] + 0.16)) break;
-            routes.push({0.0, k});
-            cost[k] = 0.0;
-            grid.toward_deep[k] = k;
-        }
-        while (!routes.empty()) {
-            const auto [d, k] = routes.top();
-            routes.pop();
-            if (d != cost[k]) continue;
-            neighbors(k, [&](int j) {
-                if (!wet[j]) return;
-                const double next = d + grid_step + 55.0 * std::max(0.0, grid.ground[k] - grid.ground[j]);
-                if (next >= cost[j]) return;
-                cost[j] = next;
-                grid.toward_deep[j] = k;
-                routes.push({next, j});
-            });
         }
 
         // 先积分盆底到溢口的八档，再加一档暴雨超高。第七档即满溢库容。
@@ -1799,6 +1881,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             if (cell_lake_id[k] >= 0 && cell_lake_id[k] != int(lid)) break;
             if (!is_chan[k]) continue;
             if (outlet_lake_id[k] < 0) outlet_lake_id[k] = int32_t(lid);
+            pool_shore_y[lid] = lake.spill_m;
             break;
         }
     }
@@ -1871,6 +1954,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
 
     // 粗格跟踪完成后，细样条河线仍可能在谷底相遇。把已建细站按固定空间块登记。
     constexpr double join_cell = 128.0;
+    constexpr double valley_distance = 110.0;
     const int join_cols = int(std::ceil(body.cols * body.spacing_m / join_cell));
     const int join_rows = int(std::ceil(body.rows * body.spacing_m / join_cell));
     struct JoinStation { int reach, station; };
@@ -1890,6 +1974,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         const size_t first = rc.from_lake >= 0 ? lake_crest_station(rc, body.lakes[rc.from_lake]) + 1 : 0;
         for (size_t si = first + first % 2; si < rc.stations.size(); si += 2) {
             const auto& st = rc.stations[si];
+            // 共用湖湾的末端可在消落带内汇合。水下漫滩不能向陆上扩张集水走廊。
+            const bool bay = rc.into_lake >= 0 && st.z_orig <= body.lakes[rc.into_lake].level_curve_m.back();
             const double cap_r = std::clamp(1.1 * st.w_fp_m + 95.0, 105.0, 220.0);
             const double cap_r2 = cap_r * cap_r;
             const int r_lo = std::clamp(int(std::floor((st.z - cap_r - north_m) / base_row_h)), 0, hrows - 1);
@@ -1901,6 +1987,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
                     const size_t hk = size_t(rr) * hcols + cc;
                     if (!hland[hk]) continue;
                     const double d2 = (hx[hk] - st.x) * (hx[hk] - st.x) + (hz[hk] - st.z) * (hz[hk] - st.z);
+                    if (bay && hh[hk] > body.lakes[rc.into_lake].level_curve_m.back() &&
+                        d2 > valley_distance * valley_distance) continue;
                     if (d2 > cap_r2 || d2 >= valley_owner_dist2[hk] ||
                         !downhill_join(hx[hk], hz[hk], hh[hk], st)) continue;
                     valley_owner_reach[hk] = rid;
@@ -2016,12 +2104,13 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
                 st.d50_mm = std::clamp(tau / (0.047 * 1650.0 * 9.81) * 1000.0, 2.0, 140.0);
                 continue;
             }
-            // 收束型岛屿常流河道平岸宽 + Jarrett (1984) 山地河床坡度水力糙率定律，消除 <0.5m 浅薄假水片
-            st.w_bf_m = std::max(2.6, 2.42 * std::pow(st.q_bf_m3s, 0.44) * conf_k);
+            // 常流宽度取造床流量的水力几何。只有岩层硬且坡降较大才按峡谷收窄。
+            const double confinement = 1.0 - (1.0 - conf_k) * smoothstep5(st.slope / 0.032);
+            st.w_bf_m = bankfull_width(st.q_bf_m3s, confinement);
             st.w_fp_m = st.w_bf_m + std::min(44.0, 9.0 * std::pow(std::max(0.15, st.area_km2), 0.34) * conf_k /
                                                     (1.0 + std::pow(st.slope / 0.016, 2.0)));
 
-            st.d_bf_m = std::max(1.16, 1.18 * std::pow((n_bf * st.q_bf_m3s) / (0.345 * st.w_bf_m * std::sqrt(st.slope)), 0.60));
+            st.d_bf_m = bankfull_mean_depth(st.w_bf_m, st.slope, st.q_bf_m3s);
 
             const double bend_dim = std::abs(st.curvature) * st.w_bf_m;
             const double bend_scour = std::tanh(4.2 * bend_dim);
@@ -2033,9 +2122,9 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             }
             const double bar_relief = (1.0 - 0.65 * bend_scour) * 0.32 * (bank_erodibility(st.x, st.z, st.w_bf_m) - 1.0);
             const double hard_scour = hard_rock ? 0.32 : 0.10;
-            const double shape_mult = std::clamp(1.22 + 0.86 * bend_scour + conf_scour + hard_scour * bend_scour + bar_relief,
-                                                 0.98, 2.46);
-            raw_dmax[i] = std::clamp(st.d_bf_m * shape_mult, 1.16, 5.45);
+            // bank_shape(u) + bank_shape(1-u) == 1，直槽有效断面的均深为中心深度的一半。
+            const double shape_mult = 2.0 + (0.86 + hard_scour) * bend_scour + conf_scour + bar_relief;
+            raw_dmax[i] = st.d_bf_m * shape_mult;
 
             const double sign_k = (st.curvature >= 0.0) ? -1.0 : 1.0;
             st.asymmetry = sign_k * 0.46 * bend_scour;
@@ -2056,6 +2145,11 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         for (int i = 0; i < eff_sta; ++i) {
             auto& st = reach.stations[i];
             st.d_max_m = raw_dmax[i];
+            if (!reach.is_ephemeral && !(st.asymmetry > 0. ? st.hard_left : st.hard_right)) {
+                // 松土岸最大坡度为 d_max / ((1-ramp) * 短侧宽度)。
+                const double width = 0.5 * st.w_bf_m * (1.0 - 0.56 * std::abs(st.asymmetry));
+                st.d_max_m = std::min(st.d_max_m, width * 0.8 * std::tan(22.0 * kPi / 180.0));
+            }
             st.z_thalweg = bankfull_profile[i] - st.d_max_m;
             const double u = (st.x - body.x0_m) / body.spacing_m;
             const double v = (st.z - body.z0_m) / body.spacing_m;
@@ -2066,8 +2160,10 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             st.z_rock_bed = std::max(skel_s, st.z_thalweg - bed_alluv);
         }
 
-        if (reach.into_lake >= 0) {
-            settle_lake_inlet(reach, pool_shore_y[reach.into_lake], outlet_station);
+        const int bay_lake = receiving_bay(body, reach);
+        if (bay_lake >= 0) {
+            const auto& lake = body.lakes[bay_lake];
+            settle_lake_inlet(reach, pool_shore_y[bay_lake], lake, outlet_station);
         }
 
         if (outlet_station >= 0) {
@@ -2119,6 +2215,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             visit_joins(donor.x, donor.z, 220.0, [&](JoinStation candidate) {
                 if (candidate.reach != receiver || candidate.station < first || candidate.station > last) return;
                 const auto& other = body.reaches[receiver].stations[candidate.station];
+                if (reach.into_lake >= 0 && body.reaches[receiver].into_lake == reach.into_lake &&
+                    other.z_orig <= body.lakes[reach.into_lake].level_curve_m.back()) return;
                 const double dx = other.x - donor.x, dz = other.z - donor.z;
                 const double d2 = dx * dx + dz * dz;
                 if (d2 >= nearest || d2 > 220.0 * 220.0 ||
@@ -2142,12 +2240,12 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         for (int i = 6; i + 6 < int(reach.stations.size()) && capture_station < 0; ++i) {
             const auto& st = reach.stations[i];
             if (st.s_m < protected_head) continue;
-            visit_joins(st.x, st.z, 110.0, [&](JoinStation candidate) {
+            visit_joins(st.x, st.z, valley_distance, [&](JoinStation candidate) {
                 const auto& dst = body.reaches[candidate.reach];
                 if (dst.is_ephemeral || candidate.station < 6 || candidate.station + 6 >= int(dst.stations.size())) return;
                 const auto& other = dst.stations[candidate.station];
                 const double dx = other.x - st.x, dz = other.z - st.z;
-                if (dx * dx + dz * dz >= 110.0 * 110.0 || std::abs(st.z_orig - other.z_orig) > 7.5) return;
+                if (dx * dx + dz * dz >= valley_distance * valley_distance || std::abs(st.z_orig - other.z_orig) > 7.5) return;
                 auto& overlap = overlaps[candidate.reach];
                 if (overlap.last < i - 2 || overlap.first < 0) {
                     overlap.first = i;
@@ -2196,7 +2294,6 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         std::reverse(chain.begin(), chain.end()); // 上游源头 -> 下游出口
 
         const int detected_from_lake = chain.empty() ? -1 : outlet_lake_id[chain.front()];
-
         // 把已计进原受水线的水账移到提前汇合的位置。相同下游河段上的增减自动抵消。
         if (!body.reaches.empty() && chain.size() >= 2) {
             const size_t first = detected_from_lake >= 0 ? 3 : 0;
@@ -2351,106 +2448,73 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             connect(dst.x, dst.z, parea.back(), pqm.back());
         } else if (into_lake_id >= 0) {
             const auto& grid = lake_grids[into_lake_id];
+            const auto& lake = body.lakes[into_lake_id];
             const double shore = pool_shore_y[into_lake_id];
-            const double mouth_target = std::max(body.lakes[into_lake_id].floor_m + 0.08, shore - 0.95);
-            constexpr double delta_length = 38.0;
             const double area = parea.back(), q = pqm.back();
             const double x = px.back(), z = pz.back(), y = porig.back();
-            int nearest = -1;
-            double best = std::numeric_limits<double>::infinity();
-            for (size_t k = 0; k < grid.toward_deep.size(); ++k) {
-                if (grid.toward_deep[k] < 0) continue;
-                const auto [gx, gz] = grid.point(int(k));
-                const double d = std::hypot(x - gx, z - gz);
-                if (d >= best) continue;
-                const double cost = d + 30.0 * std::max(0.0, eval_macro_ground((x + gx) * 0.5, (z + gz) * 0.5) - y);
-                if (cost < best) { best = cost; nearest = int(k); }
+            // 栅格只用于确定同盆可达的低点。闭流湖的干滩沿陆上低地接入，不追踪格边。
+            if (y > shore) {
+                int nearest = -1;
+                double best = std::numeric_limits<double>::infinity();
+                for (size_t k = 0; k < grid.ground.size(); ++k) {
+                    if (grid.flood_crest[k] > shore || lake.basin.exterior[k]) continue;
+                    const auto [gx, gz] = grid.point(int(k));
+                    const double d = std::hypot(x - gx, z - gz);
+                    if (d >= best) continue;
+                    double crest = y;
+                    for (double f : {0.25, 0.50, 0.75})
+                        crest = std::max(crest, eval_macro_ground(x + f * (gx - x), z + f * (gz - z)));
+                    const double cost = d + 30.0 * (crest - y);
+                    if (cost < best) { best = cost; nearest = int(k); }
+                }
+                if (nearest < 0) return -1;
+                const auto target = grid.point(nearest);
+                connect(target[0], target[1], area, q);
             }
-            // 退水滩仍按陆上谷线追踪。越过常年岸线后只保留三角洲前缘。
-            size_t checked = px.size() - 1;
-            while (checked > sill_point + 1 && porig[checked] <= shore) --checked;
-            double wet_run = porig[checked] <= shore ? 0.0 : -1.0;
-            size_t entry_segment = checked;
-            double entry_x = px[checked], entry_z = pz[checked];
-            auto find_lower_front = [&](double tip_x, double tip_z, double tip_y) {
-                // 粗格流向可能沿浅滩等高线行进。若原前缘太高，沿可连续降坡的实床另寻出口。
-                double best_y = tip_y, best_dist = delta_length;
-                std::array<double, 2> best_tip{tip_x, tip_z};
-                constexpr int directions = 32;
-                constexpr double probe_step = 2.0;
-                for (int i = 0; i < directions; ++i) {
-                    const double angle = 2.0 * kPi * i / directions;
-                    const double ux = std::cos(angle), uz = std::sin(angle);
-                    double prior_y = eval_macro_ground(entry_x, entry_z);
-                    for (double d = probe_step; d <= delta_length; d += probe_step) {
-                        const double x = entry_x + ux * d, z = entry_z + uz * d;
-                        const double y = eval_macro_ground(x, z);
-                        if (y > shore + 0.04 || y > prior_y + 0.03) break;
-                        if (y <= mouth_target && prior_y > mouth_target) {
-                            const double crossing = d - probe_step * (mouth_target - y) / (prior_y - y);
-                            if (best_y > mouth_target || crossing < best_dist) {
-                                best_y = mouth_target;
-                                best_dist = crossing;
-                                best_tip = {entry_x + ux * crossing, entry_z + uz * crossing};
-                            }
-                            break;
-                        }
-                        if (y < best_y && best_y > mouth_target) {
-                            best_y = y;
-                            best_tip = {x, z};
-                        }
-                        prior_y = y;
+            size_t first = px.size() - 1;
+            while (first > sill_point && porig[first - 1] <= shore) --first;
+            double ex = px[first], ez = pz[first];
+            if (first > 0 && porig[first - 1] > shore) {
+                double lo = 0., hi = 1.;
+                for (int j = 0; j < 24; ++j) {
+                    const double f = 0.5 * (lo + hi);
+                    const double ux = px[first - 1] + f * (px[first] - px[first - 1]);
+                    const double uz = pz[first - 1] + f * (pz[first] - pz[first - 1]);
+                    if (eval_macro_ground(ux, uz) > shore) lo = f; else hi = f;
+                }
+                ex = px[first - 1] + hi * (px[first] - px[first - 1]);
+                ez = pz[first - 1] + hi * (pz[first] - pz[first - 1]);
+            }
+            px.resize(first); pz.resize(first); porig.resize(first); parea.resize(first); pqm.resize(first);
+            append(ex, ez, area, q);
+            // 切向接入，盆内朝实床降坡方向走到三角洲前缘。若无更低点则停在局部湖底。
+            RiverStation a, b;
+            a.x = ex; a.z = ez;
+            const size_t up = px.size() > 1 ? px.size() - 2 : 0;
+            const double span = std::hypot(ex - px[up], ez - pz[up]);
+            double best_y = eval_macro_ground(ex, ez);
+            for (int j = 0; j < 32; ++j) {
+                const double angle = 2.0 * kPi * j / 32.0;
+                const double ux = std::cos(angle), uz = std::sin(angle);
+                double prev = eval_macro_ground(ex, ez);
+                for (double d = 2.; d <= 20.; d += 2.) {
+                    const double floor = eval_macro_ground(ex + d * ux, ez + d * uz);
+                    if (floor > prev || floor > shore) break;
+                    prev = floor;
+                    if (floor < best_y) {
+                        best_y = floor;
+                        b.x = ex + d * ux; b.z = ez + d * uz;
+                        b.tx = ux; b.tz = uz; b.s_m = d;
                     }
                 }
-                if (best_y >= tip_y) return false;
-                px.resize(entry_segment + 1); pz.resize(entry_segment + 1); parea.resize(entry_segment + 1);
-                pqm.resize(entry_segment + 1); porig.resize(entry_segment + 1);
-                append(entry_x, entry_z, area, q);
-                append(best_tip[0], best_tip[1], area, q);
-                return true;
-            };
-            auto delta_front = [&]() {
-                for (; checked + 1 < px.size(); ++checked) {
-                    const double dx = px[checked + 1] - px[checked], dz = pz[checked + 1] - pz[checked];
-                    const double span = std::hypot(dx, dz);
-                    const int steps = std::max(1, int(std::ceil(span / 4.0)));
-                    double last_y = porig[checked];
-                    for (int j = 1; j <= steps; ++j) {
-                        const double f = double(j) / steps;
-                        const double step = span / steps;
-                        const double y_here = eval_macro_ground(px[checked] + f * dx, pz[checked] + f * dz);
-                        if (wet_run >= 0.0) wet_run += step;
-                        else if (y_here <= shore) {
-                            wet_run = step * std::clamp((shore - y_here) / std::max(1e-9, last_y - y_here), 0.0, 1.0);
-                            entry_segment = checked;
-                            entry_x = px[checked] + (f - wet_run / span) * dx;
-                            entry_z = pz[checked] + (f - wet_run / span) * dz;
-                        }
-                        const double target_back = last_y > mouth_target && y_here <= mouth_target
-                            ? step * (mouth_target - y_here) / (last_y - y_here) : 0.0;
-                        last_y = y_here;
-                        if (wet_run < 0.0 || (wet_run < delta_length && y_here > mouth_target)) continue;
-                        const double tip = f - std::max(target_back, std::max(0.0, wet_run - delta_length)) / span;
-                        const double tip_x = px[checked] + tip * dx, tip_z = pz[checked] + tip * dz;
-                        const double tip_y = eval_macro_ground(tip_x, tip_z);
-                        if (tip_y > mouth_target + 0.02 && find_lower_front(tip_x, tip_z, tip_y)) return true;
-                        px.resize(checked + 1); pz.resize(checked + 1); parea.resize(checked + 1);
-                        pqm.resize(checked + 1); porig.resize(checked + 1);
-                        append(tip_x, tip_z, area, q);
-                        return true;
-                    }
-                }
-                return false;
-            };
-            if (!delta_front()) {
-                for (int k = nearest; k >= 0; k = grid.toward_deep[k]) {
-                    const auto [gx, gz] = grid.point(k);
-                    connect(gx, gz, area, q);
-                    if (delta_front()) break;
-                    if (grid.toward_deep[k] == k) {
-                        if (wet_run >= 0.0 && porig.back() > mouth_target) find_lower_front(px.back(), pz.back(), porig.back());
-                        break;
-                    }
+            }
+            a.tx = span > 0.05 ? (ex - px[up]) / span : b.tx;
+            a.tz = span > 0.05 ? (ez - pz[up]) / span : b.tz;
+            if (a.tx*b.tx + a.tz*b.tz < 0.0) { a.tx = b.tx; a.tz = b.tz; }
+            if (b.s_m > 0.) {
+                for (int j = 1; j <= 4; ++j) {
+                    const auto tip = river_curve(a, b, j * .25);
+                    append(tip.x, tip.z, area, q);
                 }
             }
         }
@@ -2472,7 +2536,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         // （0 handcode、彻底无 sin(s) 人工贴波！弯道完全由真实谷线起伏 + 二维岩土抗冲异质性 + 谷壁地形约束自发生长）
         std::vector<double> raw_arc(px.size(), 0.0);
         for (size_t i = 1; i < px.size(); ++i) raw_arc[i] = raw_arc[i - 1] + std::hypot(px[i] - px[i - 1], pz[i] - pz[i - 1]);
-        if (raw_arc.back() < ((is_connector || is_major_coastal_trunk) ? 28.0 : 95.0)) return -1;
+        if (raw_arc.back() < (reach.into_lake >= 0 ? 1.0 : (is_connector || is_major_coastal_trunk) ? 28.0 : 95.0)) return -1;
 
         const int nw = std::max(5, int(std::ceil(raw_arc.back() / 16.0)) + 1);
         std::vector<double> wx(nw), wz(nw), warea(nw), wqm(nw), wz0(nw);
@@ -2503,7 +2567,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             const double dl = std::max(1e-6, std::hypot(dx, dz));
             ref_nx[i] = -dz / dl;
             ref_nz[i] = dx / dl;
-            west_w[i] = std::max(2.6, 2.42 * std::pow(wqm[i] * kBankfullMult, 0.44));
+            west_w[i] = reach.is_ephemeral ? std::max(1.8, 1.88 * std::pow(wqm[i] * kBankfullMult, 0.42))
+                                             : bankfull_width(wqm[i] * kBankfullMult, 1.0);
             const double max_belt = std::clamp(5.8 * west_w[i], 23.0, 75.0);
             double l_free = 0.0, r_free = 0.0;
             for (double d = 5.0; d <= max_belt; d += 5.0) {
@@ -2610,7 +2675,9 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
                     for (int j = i + 4; j + 1 < nw; ++j) {
                         if (!movable(i) || !movable(j)) continue;
                         const double dx = wx[j] - wx[i], dz = wz[j] - wz[i];
+                        // 沿程过近的相邻点不属于对向河弯，不可相互推离。
                         const double min_sep = 4.5 * std::max(west_w[i], west_w[j]);
+                        if ((j - i) * raw_arc.back() / (nw - 1) <= min_sep) continue;
                         const double d = std::hypot(dx, dz);
                         if (d < min_sep && d > 1e-3) {
                             const double push = 0.48 * (min_sep - d) / d;
@@ -2624,23 +2691,18 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             }
         }
 
-        px = std::move(wx);
-        pz = std::move(wz);
-        parea = std::move(warea);
-        pqm = std::move(wqm);
-        const size_t np = px.size();
-
-        std::vector<double> arc(np, 0.0);
-        for (size_t i = 1; i < np; ++i) arc[i] = arc[i - 1] + std::hypot(px[i] - px[i - 1], pz[i] - pz[i - 1]);
-        const double total_len = arc.back();
-        if (total_len < ((is_connector || is_major_coastal_trunk) ? 24.0 : 75.0)) return -1;
+        std::vector<RiverStation> axis(nw);
+        int work_crest = -1;
+        for (int i = 0; i < nw; ++i) {
+            auto& p = axis[i];
+            p.x = wx[i]; p.z = wz[i];
+            p.w_bf_m = west_w[i];
+            if (reach.from_lake >= 0 && p.x == px[sill_point] && p.z == pz[sill_point]) work_crest = i;
+        }
+        relax_river_bends(axis, work_crest);
+        const double total_len = axis.back().s_m;
+        if (total_len < (reach.into_lake >= 0 ? 1.0 : (is_connector || is_major_coastal_trunk) ? 24.0 : 75.0)) return -1;
         reach.length_m = total_len;
-
-        auto catmull_rom = [](double p0, double p1, double p2, double p3, double t) -> double {
-            const double t2 = t * t, t3 = t2 * t;
-            return 0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
-                          (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-        };
 
         const double ds = 8.0;
         const int n_sta = std::max(5, int(std::ceil(total_len / ds)) + 1);
@@ -2648,20 +2710,15 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         size_t seg = 0;
         for (int i = 0; i < n_sta; ++i) {
             const double s = std::min(total_len, total_len * double(i) / double(n_sta - 1));
-            while (seg + 2 < np && arc[seg + 1] < s) ++seg;
-            const double span = std::max(1e-6, arc[seg + 1] - arc[seg]);
-            const double f = std::clamp((s - arc[seg]) / span, 0.0, 1.0);
-            const size_t i0 = (seg > 0) ? (seg - 1) : 0;
-            const size_t i1 = seg;
-            const size_t i2 = std::min(np - 1, seg + 1);
-            const size_t i3 = std::min(np - 1, seg + 2);
+            while (seg + 2 < axis.size() && axis[seg + 1].s_m < s) ++seg;
+            const double span = std::max(1e-6, axis[seg + 1].s_m - axis[seg].s_m);
+            const double f = std::clamp((s - axis[seg].s_m) / span, 0.0, 1.0);
             auto& st = reach.stations[i];
+            const auto point = river_curve(axis[seg], axis[seg + 1], f);
             st.s_m = s;
-            const bool pool_edge = std::min(wz0[i1], wz0[i2]) <= inlet_shore + 1.1;
-            st.x = pool_edge ? px[i1] + f * (px[i2] - px[i1]) : catmull_rom(px[i0], px[i1], px[i2], px[i3], f);
-            st.z = pool_edge ? pz[i1] + f * (pz[i2] - pz[i1]) : catmull_rom(pz[i0], pz[i1], pz[i2], pz[i3], f);
-            st.area_km2 = parea[seg] + f * (parea[seg + 1] - parea[seg]);
-            st.q_mean_m3s = std::max(0.01, pqm[seg] + f * (pqm[seg + 1] - pqm[seg]));
+            st.x = point.x; st.z = point.z;
+            st.area_km2 = warea[seg] + f * (warea[seg + 1] - warea[seg]);
+            st.q_mean_m3s = std::max(0.01, wqm[seg] + f * (wqm[seg + 1] - wqm[seg]));
             st.z_orig = eval_macro_ground(st.x, st.z);
         }
 
@@ -2818,6 +2875,48 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         if (r.from_lake >= 0) body.lakes[r.from_lake].out_reach = r.id;
     }
     propagate_lake_mean_flow(body, lake_flow_delta, lake_area_delta);
+    // 加入实际支流、喇叭口与汇口引线后复核曲率。受水河先建，支流端点跟随同一汇站。
+    for (auto& r : body.reaches) {
+        if (r.down_reach >= 0 && r.down_station >= 0) {
+            const auto& dst = body.reaches[r.down_reach].stations[r.down_station];
+            r.stations.back().x = dst.x;
+            r.stations.back().z = dst.z;
+        }
+        const int crest = r.from_lake < 0 ? -1 : int(lake_crest_station(r, body.lakes[r.from_lake]));
+        relax_river_bends(r.stations, crest);
+        if (r.into_lake >= 0) {
+            // 弯道放松会移动交岸点。按最终弧长裁掉超出入湖上限的一截，保留汇站索引。
+            auto& st = r.stations;
+            const double shore = pool_shore_y[r.into_lake];
+            size_t first = st.size() - 1;
+            while (first && eval_macro_ground(st[first-1].x, st[first-1].z) <= shore) --first;
+            if (first) {
+                const auto& a = st[first-1];
+                const auto& b = st[first];
+                double lo = 0., hi = 1.;
+                for (int j = 0; j < 20; ++j) {
+                    const auto p = river_curve(a, b, 0.5 * (lo + hi));
+                    if (eval_macro_ground(p.x, p.z) > shore) lo = 0.5 * (lo + hi);
+                    else hi = 0.5 * (lo + hi);
+                }
+                const double end = a.s_m + hi * (b.s_m - a.s_m) + 20.0;
+                if (end < st.back().s_m) {
+                    const double start = a.s_m;
+                    const double scale = (end - start) / (st.back().s_m - start);
+                    const std::vector<RiverStation> tail(st.begin() + first - 1, st.end());
+                    size_t k = 0;
+                    for (size_t j = first; j < st.size(); ++j) {
+                        const double s = start + (st[j].s_m - start) * scale;
+                        while (tail[k+1].s_m < s) ++k;
+                        const auto p = river_curve(tail[k], tail[k+1], (s - tail[k].s_m) / (tail[k+1].s_m - tail[k].s_m));
+                        st[j].x = p.x; st[j].z = p.z; st[j].s_m = s;
+                    }
+                }
+            }
+        }
+        for (auto& st : r.stations) st.z_orig = eval_macro_ground(st.x, st.z);
+        r.length_m = r.stations.back().s_m;
+    }
     for (auto it = body.reaches.rbegin(); it != body.reaches.rend(); ++it) {
         const auto& r = *it;
         if (r.down_reach < 0 || r.down_station < 0) continue;
@@ -2864,6 +2963,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             st.asymmetry *= 1.0 - w;
         }
     }
+
+    for (auto& r : body.reaches) recover_channel_hydraulics(r);
 
     // 计算 Strahler 河序
     for (int pass = 0; pass < 6; ++pass) {
@@ -3506,6 +3607,17 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
                 : 1.0;
             evaluate_channel_cross_profile(interp, bp.n, hard_left, hard_right, endcap_side,
                                            ch_bed, ch_rock, w_ch, ch_alluv, ch_zone, &cv_w);
+            const int bay = receiving_bay(*this, reach);
+            if (bay >= 0) {
+                // 浅滩横向随母床起伏，不能用中轴的绝对高程去削平倾斜的湖底。
+                const auto& lake = lakes[bay];
+                const double flood = lake.level_curve_m.back();
+                const double bank_y = a.z_orig + f * (b.z_orig - a.z_orig);
+                const double valley = smoothstep5((bank_y - flood) / (lake.natural_flood_ceiling_m() - flood));
+                const double relief = (1.0 - valley) * (uncut_ground - bank_y);
+                ch_bed += relief;
+                ch_rock += relief;
+            }
             w_ch *= end_fade;
             cv_w *= end_fade;
             if (w_ch > 0.0) {
@@ -4019,7 +4131,7 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                 const double q_ratio = q / q_bf;
                 const double pool_excess = std::max(0.0, st.d_max_m - st.d_bf_m);
                 const double d_norm = (q_ratio <= 1.0)
-                                          ? (st.d_bf_m * std::pow(q_ratio, 0.432) + 0.72 * pool_excess)
+                                          ? (st.d_bf_m * std::pow(q_ratio, 0.432) + pool_excess)
                                           : (st.d_max_m + 0.52 * st.d_bf_m * (std::pow(q_ratio, 0.60) - 1.0));
                 const double stage_norm = st.z_thalweg + d_norm;
                 const double sill_b = std::max(1.25, 0.42 * st.w_bf_m);
@@ -4042,8 +4154,10 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                                                      std::max(critical, st.d_bf_m));
                 const double m1 = down_stage + ds * std::min(st.slope, sf);
                 const double normal = std::max(st.z_thalweg, down_stage + confined * (stage_local - down_stage));
-                const double recovery = smoothstep5((stage_local - down_stage) / std::max(0.05, critical));
-                stage = m1 + recovery * (normal - m1);
+                // 临界水深超过可束水槽深时，浅滩没有足够侧壁支持窄槽正常流水头。
+                const double channel = smoothstep5(st.d_bf_m / std::max(0.05, critical) - 1.0);
+                const double recovery = channel * smoothstep5((stage_local - down_stage) / std::max(0.05, critical));
+                stage = std::max(st.z_thalweg, m1 + recovery * (normal - m1));
             } else if (rc.into_lake < 0 && receiving_stage > -1e8 && (q > 1e-4 || !rc.is_ephemeral)) {
                 const double mix = smoothstep3(tail / 20.0);
                 stage = receiving_stage + mix * (stage - receiving_stage);
@@ -4315,7 +4429,7 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         // 越槛流水只有接上已解析河槽才可作为地表水渲染。
         const double sd = eff_stage - ground;
         if (sd > best_signed_depth) {
-            connected_lake = sd > 0.0 && eff_stage == stg ? lid : -1;
+            connected_lake = eff_stage == stg ? lid : -1;
             best_signed_depth = sd;
             best_stage = eff_stage;
             if (wet_lake) *wet_lake = (sd > 0.0 && ridge <= crest + 1e-9 && eff_stage == stg) ? lid : -1;
@@ -4383,15 +4497,15 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         // 与地表登记的漫滩同宽，水深在越出可辨识的河谷前连续退到零。
         const double fade_width = std::clamp(max_r - 0.75 * hw_bf, 0.5, 8.0);
         const double edge = smoothstep5((max_r - std::abs(c.n)) / fade_width);
-        if (!dammed && connected_lake >= 0 && reach.into_lake == connected_lake) {
-            // 湖湾的基准面是湖面。仅在岸线交接带衰减动水余头，深水侧严格共面。
+        if (!dammed && connected_lake >= 0 && receiving_bay(*this, reach) == connected_lake) {
+            // 连通静水域以湖面为零余头边界。陆侧横向、纵向同时收敛，
+            // 湿侧不再把一条窄槽的水面插在湖面与实床之间。
             const double level = water.lake_stage_m[connected_lake];
             const double bank_y = sa.z_orig + c.t * (sb.z_orig - sa.z_orig);
             const double d_bf = sa.d_bf_m + c.t * (sb.d_bf_m - sa.d_bf_m);
-            const double confined = smoothstep5((bank_y - level - 0.05) / std::max(0.05, d_bf));
-            const double excess = std::max(0.0, stg - level);
-            const double submergence = smoothstep5((level - ground) / std::max(0.05, d_bf));
-            const double surface = level + edge * confined * (1.0 - submergence) * excess;
+            const double confined = smoothstep5((std::min(bank_y - 0.05, ground) - level) / std::max(0.05, d_bf));
+            if (ground <= level || ground >= stg) return;
+            const double surface = ground + edge * confined * (stg - ground);
             if (surface > best_stage) {
                 best_stage = surface;
                 best_signed_depth = surface - ground;
@@ -4701,7 +4815,6 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
             pwf += read_zz(); st.w_fp_m = double(pwf) / 50.0;
             pasym += read_zz(); st.asymmetry = double(pasym) / 1000.0;
             pd50 += read_zz(); st.d50_mm = double(pd50) / 10.0;
-            st.q_bf_m3s = st.q_mean_m3s * kBankfullMult;
             if (pos >= n) throw std::invalid_argument("ZIB1: truncated station flags");
             const uint8_t flags = p[pos++];
             st.lith = uint8_t(flags & 0x0Fu);
@@ -4709,25 +4822,7 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
             st.hard_right = (flags & 0x20u) != 0;
             st.s_m = (j == 0) ? 0.0 : (r.stations[j - 1].s_m + std::hypot(st.x - r.stations[j - 1].x, st.z - r.stations[j - 1].z));
         }
-        for (size_t j = 0; j < ns; ++j) {
-            const size_t j0 = (j > 0) ? (j - 1) : 0;
-            const size_t j1 = (j + 1 < ns) ? (j + 1) : (ns - 1);
-            const double dx = r.stations[j1].x - r.stations[j0].x;
-            const double dz = r.stations[j1].z - r.stations[j0].z;
-            const double dl = std::max(1e-6, std::hypot(dx, dz));
-            r.stations[j].tx = dx / dl;
-            r.stations[j].tz = dz / dl;
-            const double ds_sp = std::max(1.0, r.stations[j1].s_m - r.stations[j0].s_m);
-            const double b0 = r.stations[j0].z_thalweg + r.stations[j0].d_max_m;
-            const double b1 = r.stations[j1].z_thalweg + r.stations[j1].d_max_m;
-            r.stations[j].slope = std::clamp((b0 - b1) / ds_sp, 0.0010, 0.12);
-            if (j > 0 && j + 1 < ns) {
-                const double ax = r.stations[j].x - r.stations[j - 1].x, az = r.stations[j].z - r.stations[j - 1].z;
-                const double bx = r.stations[j + 1].x - r.stations[j].x, bz = r.stations[j + 1].z - r.stations[j].z;
-                const double la = std::max(1e-3, std::hypot(ax, az)), lb = std::max(1e-3, std::hypot(bx, bz));
-                r.stations[j].curvature = 2.0 * ((ax * bz - az * bx) / (la * lb)) / (la + lb);
-            }
-        }
+        recover_channel_hydraulics(r);
     }
 
     const size_t nl = size_t(read_varint(p, n, pos));

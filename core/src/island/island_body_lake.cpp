@@ -438,41 +438,54 @@ double IslandBody3D::lake_path_ridge(const ContinuousLake& lk, const SpatialBuck
     return lowest;
 }
 
-// 水下三角洲前缘淤积归床。局部母床起伏不得让槽重新加深。
-void settle_lake_inlet(ContinuousReach& reach, double shore, int outlet_station) {
-    const double shore_band = shore + 0.25;
-    int first = int(reach.stations.size()) - 1;
-    while (first > outlet_station + 1 && reach.stations[first - 1].z_orig <= shore_band) --first;
-    const auto& entry = reach.stations[first];
-    double start_s = entry.s_m;
-    const auto& upstream = reach.stations[std::max(0, first - 1)];
-    if (first > 0 && entry.z_orig < shore_band && upstream.z_orig > shore_band) {
-        start_s = upstream.s_m + (entry.s_m - upstream.s_m) * (upstream.z_orig - shore_band) /
-                                (upstream.z_orig - entry.z_orig);
-    }
-    const double mouth_bed = reach.stations.back().z_orig;
-    double incision = std::max(0.0, upstream.z_orig - std::max(upstream.z_thalweg, mouth_bed));
-    for (size_t i = size_t(std::max(0, outlet_station + 1)); i < reach.stations.size(); ++i) {
-        auto& st = reach.stations[i];
-        const double tail = reach.length_m - st.s_m;
-        const double t = std::clamp(tail / std::max(1e-6, reach.length_m - start_s), 0.0, 1.0);
-        const double taper = t * t * (3.0 - 2.0 * t);
-        // 局部侵蚀基准面向陆侧渐隐，入湖前的槽底不得跌破河口实床。
-        const double u = std::clamp((220.0 - tail) / 60.0, 0.0, 1.0);
-        const double base_weight = u * u * (3.0 - 2.0 * u);
-        const double bed = st.z_thalweg + base_weight * std::max(0.0, mouth_bed - st.z_thalweg);
-        const double cut = std::max(0.0, i < size_t(first) ? st.z_orig - bed
-            : std::min(incision, taper * (st.z_orig - bed)));
-        if (base_weight == 0.0 && i < size_t(first)) continue;
-        const double thalweg = i + 1 == reach.stations.size() ? mouth_bed : std::max(st.z_orig - cut, bed);
-        st.z_rock_bed += thalweg - st.z_thalweg;
-        st.z_thalweg = thalweg;
+// 在高水岸线上游约八个平岸宽度内，由受限河槽过渡到溺谷。低水岸线之外
+// 允许保留消落带的细槽，但不能因局部底床起伏重新加深。
+void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLake& lake, int outlet_station) {
+    const double flood = lake.level_curve_m.back();
+    const double high_shore = std::min(flood, lake.spill_m + 0.70);
+    const double ceiling = lake.natural_flood_ceiling_m();
+    auto& stations = reach.stations;
+    const int begin = std::max(0, outlet_station + 1);
+    if (begin >= int(stations.size())) return;
+    const auto crossing = [&](double level) {
+        int i = int(stations.size()) - 1;
+        while (i > begin && stations[i - 1].z_orig <= level) --i;
+        const auto& b = stations[i];
+        if (i == begin || b.z_orig >= level) return b.s_m;
+        const auto& a = stations[i - 1];
+        return a.s_m + (b.s_m - a.s_m) * (a.z_orig - level) / (a.z_orig - b.z_orig);
+    };
+    const double high_s = crossing(high_shore);
+    const double flood_s = crossing(ceiling);
+    const double pool_s = crossing(shore);
+    const double delta = std::clamp(8.0 * stations.back().w_bf_m, 80.0, 180.0);
+    double last_cut = std::numeric_limits<double>::infinity();
+    for (int i = begin; i < int(stations.size()); ++i) {
+        auto& st = stations[i];
+        const double dry = lake_storage::smoothstep((high_s - st.s_m) / delta);
+        const double front = lake_storage::smoothstep((pool_s + 15.0 - st.s_m) / 15.0);
+        const double incision = std::max(0.0, st.z_orig - st.z_thalweg);
+        // 河槽不能低于入湖基准面。岸线低于溢口的闭流湖留出干滩低水通路。
+        const double available = std::max(0.0, st.z_orig - shore);
+        // 反复淹没的消落带只保留浅滩；高于库容曲线顶端才逐渐恢复河槽侵蚀。
+        const double exposure = lake_storage::smoothstep((st.z_orig - high_shore) / (ceiling - high_shore));
+        const double erosion = st.s_m < flood_s ? 1.0 :
+            lake_storage::smoothstep((st.z_orig - flood) / (ceiling - flood));
+        const double shoal = std::min(incision, 0.15 * front * exposure);
+        const double cut = i + 1 == int(stations.size()) ? 0.0 :
+            std::min({available, last_cut, shoal + std::min(dry, erosion) * (incision - shoal)});
+        if (dry < 1.0 || erosion < 1.0) last_cut = cut;
+        const double bed = st.z_orig - cut;
+        st.z_rock_bed += bed - st.z_thalweg;
+        st.z_thalweg = bed;
         st.d_max_m = std::min(st.d_max_m, cut);
         st.d_bf_m = std::min(st.d_bf_m, st.d_max_m);
-        if (i >= size_t(first)) {
-            st.asymmetry *= taper;
-            incision = cut;
-        }
+        const double flare = 1.0 + (1.2 + (1.0 - dry)) * (1.0 - dry);
+        st.w_bf_m *= flare;
+        st.w_fp_m *= flare;
+        st.asymmetry *= dry;
+        if (dry < 0.5) st.hard_left = st.hard_right = false;
+        st.q_bf_m3s = bankfull_capacity(st);
     }
 }
 

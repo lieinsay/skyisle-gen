@@ -1506,7 +1506,7 @@ int main() try {
     }
     {
         using namespace island;
-        LakeFloorGrid grid{0.0, 0.0, 9, 5, {}, {}};
+        LakeFloorGrid grid{0.0, 0.0, 9, 5, {}};
         const auto ground = [](double x, double z) {
             constexpr std::array<double, 9> valley{104., 100., 100., 103., 102., 100., 98., 97., 96.};
             const double u = x / ContinuousLake::basin_step_m;
@@ -1763,13 +1763,20 @@ int main() try {
             st.d_max_m = st.d_bf_m = raw_cut[i];
             inlet.stations.push_back(st);
         }
-        settle_lake_inlet(inlet, 105.0, -1);
+        ContinuousLake delta_lake;
+        delta_lake.spill_m = 105.0;
+        delta_lake.level_curve_m[7] = 105.0;
+        delta_lake.level_curve_m.back() = 106.5;
+        settle_lake_inlet(inlet, 105.0, delta_lake, -1);
         CHECK(inlet.stations[1].z_thalweg >= bed[6]);
         double prev_cut = raw_cut[1];
         for (size_t i = 2; i < inlet.stations.size(); ++i) {
             const auto& st = inlet.stations[i];
             const double here = st.z_orig - st.z_thalweg;
-            CHECK(here >= 0.0 && here <= prev_cut + 1e-9 && st.z_thalweg >= bed[6] && st.z_thalweg < 105.0);
+            CHECK(here >= 0.0 && here <= prev_cut + 1e-9 && st.z_thalweg >= bed[6]);
+            CHECK(st.d_bf_m <= st.d_max_m && st.d_max_m <= 0.15);
+            CHECK(st.q_bf_m3s == bankfull_capacity(st) && st.w_bf_m >= 2.2 * 4.0);
+            if (st.z_orig <= 105.0) CHECK(st.z_thalweg < 105.0);
             prev_cut = here;
         }
         CHECK(inlet.stations.back().z_thalweg == bed[6]);
