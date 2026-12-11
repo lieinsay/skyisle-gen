@@ -1734,6 +1734,23 @@ int main() try {
         const auto lee_flood = bend.sample_surface(160.0, 344.0);
         CHECK(bend.evaluate_continuous_water(160.0, 344.0, lee_flood, flood).second > .5);
 
+        // 两条弦在站点相交。对弯道内侧的偏置点，从错误一侧的弦出发也能跨段收敛。
+        std::vector<RiverStation> curve(3);
+        for (int j = -1; j <= 1; ++j) {
+            auto& p = curve[j + 1];
+            p.s_m = (j + 1) * std::hypot(8., 1.);
+            p.x = 8. * j; p.z = j * j;
+            p.tx = 1. / std::hypot(1., .25); p.tz = .25 * j * p.tx;
+            if (!j) p.tx = 1.;
+        }
+        for (double x : {-0.001, 0.001}) {
+            int sid = x > 0. ? 0 : 1;
+            double t = 1. - sid, n = 0., d2 = 0.;
+            auto p = project_river_curve(curve, x, 3., sid, t, n, d2);
+            CHECK(sid == (x > 0. ? 1 : 0));
+            CHECK(std::abs((p.x - x)*p.dx + (p.z - 3.)*p.dz) < 1.e-8);
+            CHECK(std::abs(n - 3.) < 1.e-7 && std::abs(p.dz/p.dx) < .0001);
+        }
         // 干滩在岸线上游，静水三角洲的原始候选深度故意沿程起伏。
         ContinuousReach inlet;
         const double bed[] = {112.0, 106.0, 105.2, 104.4, 104.5, 104.0, 103.2};

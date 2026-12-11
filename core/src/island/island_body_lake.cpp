@@ -481,11 +481,12 @@ bool restrict_dam_projection(const IslandBody3D& body, const WaterMomentState& w
     const auto& stations = body.reaches[rid].stations;
     const auto& a = stations[sid];
     const auto& b = stations[sid + 1];
-    const double tx = a.tx + t * (b.tx - a.tx), tz = a.tz + t * (b.tz - a.tz);
+    const auto axis = river_curve(a, b, t);
+    const double tx = axis.dx, tz = axis.dz;
     const double asym = (a.asymmetry + t * (b.asymmetry - a.asymmetry)) *
         0.28 * (a.w_bf_m + t * (b.w_bf_m - a.w_bf_m)) / std::max(1e-6, std::hypot(tx, tz));
-    const double thal_x = a.x + t * (b.x - a.x) - tz * asym;
-    const double thal_z = a.z + t * (b.z - a.z) + tx * asym;
+    const double thal_x = axis.x - tz * asym;
+    const double thal_z = axis.z + tx * asym;
     for (int side : {sid, sid + 1}) {
         const int dam = water.reach_dam_influence[rid][side];
         if (dam < 0) continue;

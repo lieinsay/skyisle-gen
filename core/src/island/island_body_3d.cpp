@@ -3443,7 +3443,9 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             const auto& st = reaches[rid].stations;
             double t = 0.0, n = 0.0, d2 = 0.0;
             project_to_segment(x, z, st[sid].x, st[sid].z, st[sid + 1].x, st[sid + 1].z, t, n, d2);
-            const double radius = 0.5 * std::max(st[sid].w_fp_m, st[sid + 1].w_fp_m) + 10.0;
+            // 弦用于粗筛，给曲线离弦距离留出一段弧长的余量。
+            const double radius = 0.5 * std::max(st[sid].w_fp_m, st[sid + 1].w_fp_m) + 10.0 +
+                                  (st[sid + 1].s_m - st[sid].s_m);
             if (d2 >= radius * radius) continue;
             int slot = -1;
             for (int k = 0; k < n_bests; ++k) {
@@ -3464,14 +3466,15 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
         const double uncut_ground = ground_y;
         const double uncut_rock = rock_y;
         for (int k = 0; k < n_bests; ++k) {
-            const auto& bp = bests[k];
+            auto& bp = bests[k];
+            const auto axis = project_river_curve(reaches[bp.rid].stations, x, z, bp.sid, bp.t, bp.n, bp.d2);
             const auto& a = reaches[bp.rid].stations[bp.sid];
             const auto& b = reaches[bp.rid].stations[bp.sid + 1];
             const double f = bp.t;
             RiverStation interp = a;
             interp.s_m = a.s_m + f * (b.s_m - a.s_m);
-            interp.x = a.x + f * (b.x - a.x);
-            interp.z = a.z + f * (b.z - a.z);
+            interp.x = axis.x;
+            interp.z = axis.z;
             interp.z_orig = ground_y;
             interp.z_thalweg = a.z_thalweg + f * (b.z_thalweg - a.z_thalweg);
             interp.z_rock_bed = a.z_rock_bed + f * (b.z_rock_bed - a.z_rock_bed);
@@ -3496,7 +3499,7 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             uint8_t ch_zone = 0;
             const double hard_left = (1.0 - f) * a.hard_left + f * b.hard_left;
             const double hard_right = (1.0 - f) * a.hard_right + f * b.hard_right;
-            const double dx = b.x - a.x, dz = b.z - a.z;
+            const double dx = axis.dx, dz = axis.dz;
             const double cross = -dz * (x - interp.x) + dx * (z - interp.z);
             const double endcap_side = bp.d2 > 1e-12
                 ? std::clamp(std::abs(cross) / std::max(1e-9, std::sqrt((dx * dx + dz * dz) * bp.d2)), 0.0, 1.0)
@@ -4227,7 +4230,11 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         const auto& st = reaches[rid].stations;
         double t = 0.0, n = 0.0, d2 = 0.0;
         project_to_segment(x, z, st[sid].x, st[sid].z, st[sid + 1].x, st[sid + 1].z, t, n, d2);
-        if (!water.reach_dam_influence.empty() && !restrict_dam_projection(*this, water, rid, sid, x, z, t)) return false;
+        if (!water.reach_dam_influence.empty()) {
+            int arc = sid;
+            project_river_curve(st, x, z, arc, t, n, d2);
+            if (arc != sid || !restrict_dam_projection(*this, water, rid, sid, x, z, t)) return false;
+        }
         const double extra_r = extra ? (1.0 - t) * (*extra)[sid] + t * (*extra)[sid + 1] : 0.0;
         const double radius = 0.5 * std::max(st[sid].w_fp_m, st[sid + 1].w_fp_m) + 24.0 + extra_r;
         if (d2 > radius * radius || (overbank && extra_r <= 0.0)) return false;
@@ -4316,8 +4323,11 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
     }
 
     // 2. 连续河段沿程水位场求交（严格校验分水梁与邻河隔离，绝不跨谷漫淹隔壁河道！）
-    auto evaluate_reach = [&](const Cand& c) {
+    auto evaluate_reach = [&](Cand c) {
         const auto& reach = reaches[c.rid];
+        const auto axis = water.reach_dam_influence.empty()
+            ? project_river_curve(reach.stations, x, z, c.sid, c.t, c.n, c.d2)
+            : river_curve(reach.stations[c.sid], reach.stations[c.sid + 1], c.t);
         double approach = 1.0;
         const bool dammed = !water.reach_dam_influence.empty() &&
             ((c.t < 1.0 && water.reach_dam_influence[c.rid][c.sid] >= 0) ||
@@ -4339,11 +4349,10 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         const double stg = (1.0 - c.t) * w_stg[c.sid] + c.t * w_stg[c.sid + 1];
         const auto& sa = st_vec[c.sid];
         const auto& sb = st_vec[c.sid + 1];
-        const double cx = sa.x + c.t * (sb.x - sa.x);
-        const double cz = sa.z + c.t * (sb.z - sa.z);
+        const double cx = axis.x, cz = axis.z;
         const double hw_bf = 0.5 * (sa.w_bf_m + c.t * (sb.w_bf_m - sa.w_bf_m));
         const double asym = (sa.asymmetry + c.t * (sb.asymmetry - sa.asymmetry)) * 0.56 * hw_bf;
-        const double tx = sa.tx + c.t * (sb.tx - sa.tx), tz = sa.tz + c.t * (sb.tz - sa.tz);
+        const double tx = axis.dx, tz = axis.dz;
         const double tl = std::max(1e-6, std::hypot(tx, tz));
         const double nx_ch = -tz / tl, nz_ch = tx / tl;
         const double thal_x = cx + nx_ch * asym;
