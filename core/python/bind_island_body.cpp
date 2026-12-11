@@ -454,12 +454,14 @@ void bind_island_body(nb::module_& m) {
         }, "x"_a, "z"_a)
         .def("evaluate_water_at", [](const IslandBody3D& self, double x, double z, const WaterMomentState& water) {
             const auto s = self.sample_surface(x, z);
-            const auto [stg, sdep] = self.evaluate_continuous_water(x, z, s, water);
+            int32_t lake = -1;
+            const auto [stg, sdep] = self.evaluate_continuous_water(x, z, s, water, &lake);
             nb::dict d;
             d["ground_y"] = s.ground_y;
             d["stage_m"] = stg;
             d["signed_depth_m"] = sdep;
             d["depth_m"] = std::max(0.0, sdep);
+            d["lake_id"] = lake;
             return d;
         }, "x"_a, "z"_a, "water"_a)
         .def("build_whole_island_base", [](const IslandBody3D& self, int threads, double tile_size_m) {

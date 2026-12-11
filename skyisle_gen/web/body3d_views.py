@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
 import gzip
 import hashlib
 import json
@@ -24,6 +25,12 @@ from ..island.engine import flat_config, inputs, planet_obj
 from .water_source import Archive, matches_manifest, published_weather
 
 TERRAIN3D_FORMAT = 3
+
+@lru_cache(maxsize=4)
+def _native_fingerprint(path: Path, _size: int, _mtime_ns: int) -> str:
+    with path.open("rb") as extension:
+        return hashlib.file_digest(extension, "sha256").hexdigest()[:16]
+
 
 STRATA_LAYERS_ZH = [
     {"index": 0, "key": "topsoil", "name": "① 表土与河谷冲积覆盖层", "color": "#c59a5d",
@@ -174,7 +181,11 @@ class _RuntimeManager:
         else:
             ctx_i = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
             settings = resolve_island_settings(ctx_i)
-            sig = hashlib.sha256(json.dumps([ctx.seed, node, island, settings.stamp], sort_keys=True).encode()).hexdigest()[:24]
+            native_path = Path(_core.__file__).resolve()
+            native_stat = native_path.stat()
+            native_sig = _native_fingerprint(native_path, native_stat.st_size, native_stat.st_mtime_ns)
+            sig_parts = [ctx.seed, node, island, settings.stamp, native_sig]
+            sig = hashlib.sha256(json.dumps(sig_parts, sort_keys=True).encode()).hexdigest()[:24]
             zib_path = cache_dir / "zib-auto" / f"{ctx.out_dir.name}-{node}-{island}-{sig}.zib"
             key = ("auto", str(zib_path))
 

@@ -2055,19 +2055,19 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                 surf.reach_n_m = vh.reach_n_m;
                 surf.lake_id = vh.lake_id;
 
-                const auto [stg, sdep] = evaluate_continuous_water(x, z, surf, water);
+                int32_t wet_lake = -1;
+                const auto [stg, sdep] = evaluate_continuous_water(x, z, surf, water, &wet_lake);
                 VertexWaterEval ev;
                 ev.stage_m = stg;
                 ev.signed_depth_m = sdep;
 
                 // 判定最近的控制水体（湖盆或河段断面）以赋予精确水域类别与水账单元
-                if (surf.lake_id >= 0 && size_t(surf.lake_id) < lakes.size() && lake_to_body[surf.lake_id] >= 0 &&
-                    std::abs(stg - water.lake_stage_m[surf.lake_id]) < 0.35) {
-                    const int32_t bid = lake_to_body[surf.lake_id];
-                    ev.lake_id = surf.lake_id;
+                if (wet_lake >= 0 && lake_to_body[wet_lake] >= 0) {
+                    const int32_t bid = lake_to_body[wet_lake];
+                    ev.lake_id = wet_lake;
                     ev.body_id = bid;
                     ev.kind = body_is_large[bid] ? 2 : 4;
-                    ev.cell_id = lake_cell_base + uint32_t(surf.lake_id);
+                    ev.cell_id = lake_cell_base + uint32_t(wet_lake);
                 } else if (surf.reach_id >= 0 && size_t(surf.reach_id) < reaches.size()) {
                     const auto& rc = reaches[surf.reach_id];
                     int best_si = 0;
@@ -2079,32 +2079,10 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                     ev.cell_id = reach_cell_base[surf.reach_id] + uint32_t(best_si);
                     const double q = water.reach_flow_m3s[surf.reach_id][best_si];
                     const double ww = water.reach_wet_width_m[surf.reach_id][best_si];
-                    if (rc.into_lake >= 0 && lake_to_body[rc.into_lake] >= 0 &&
-                        std::abs(stg - water.lake_stage_m[rc.into_lake]) < 0.06 &&
-                        y < lakes[rc.into_lake].spill_m - 0.02) {
-                        const int32_t bid = lake_to_body[rc.into_lake];
-                        ev.lake_id = rc.into_lake;
-                        ev.body_id = bid;
-                        ev.kind = body_is_large[bid] ? 2 : 4;
-                        ev.cell_id = lake_cell_base + uint32_t(rc.into_lake);
-                    } else if (q > 1e-4 && std::abs(surf.reach_n_m) <= 0.58 * std::max(ww, rc.stations[best_si].w_bf_m) + 3.5) {
+                    if (q > 1e-4 && std::abs(surf.reach_n_m) <= 0.58 * std::max(ww, rc.stations[best_si].w_bf_m) + 3.5) {
                         ev.kind = rc.is_ephemeral ? 3 : 1; // 1=常流河道流水，3=大雨临时起流的上游暴雨山溪
                     } else {
                         ev.kind = 0; // 暴雨漫过河岸的低平河漫滩积水或静潭归其他地表水
-                    }
-                } else if (sdep > 0.0 && !buckets.empty()) {
-                    // 边界邻域被邻近湖盆淹没的岸滩顶点
-                    const int bc = std::clamp(int(std::floor((x - x0_m) / CHUNK_SIZE_M)), 0, bucket_cols - 1);
-                    const int br = std::clamp(int(std::floor((z - z0_m) / CHUNK_SIZE_M)), 0, bucket_rows - 1);
-                    for (int32_t lid : buckets[size_t(br) * bucket_cols + bc].lake_ids) {
-                        if (lake_to_body[lid] >= 0 && std::abs(stg - water.lake_stage_m[lid]) < 0.15) {
-                            const int32_t bid = lake_to_body[lid];
-                            ev.lake_id = lid;
-                            ev.body_id = bid;
-                            ev.kind = body_is_large[bid] ? 2 : 4;
-                            ev.cell_id = lake_cell_base + uint32_t(lid);
-                            break;
-                        }
                     }
                 }
                 // 严守雨天积水三层契约：实体三维水面网格仅表达真实汇流与洼地蓄水，绝不在山坡平铺 1cm 假水皮！

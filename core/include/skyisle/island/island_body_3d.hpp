@@ -136,10 +136,17 @@ struct ContinuousLake {
     double max_area_m2 = 0.0;                     // 溢口水位下的湖面面积（m²）
     double max_volume_m3 = 0.0;                   // 溢口水位下的最大蓄水库容（m³）
     int out_reach = -1;                           // 溢口下游承接河段编号
+    double outlet_crest_s_m = 0.0;                // 控制槛弧长，读取或构建空间索引时重建
     std::array<double, 9> level_curve_m{};        // 分段水位表（floor → spill + 1.5m）
     std::array<double, 9> area_curve_m2{};        // 对应水面面积
     std::array<double, 9> vol_curve_m3{};         // 对应库容体积
     std::vector<std::array<double, 2>> core_pts;  // 盆内深水骨架种子点（支持任意非凸弯曲/分叉湖盆连通水深求交）
+    std::vector<std::array<double, 2>> core_access_m;  // 实床鞍高与含泄流损失的水头，运行时重建
+    struct AccessField {
+        double west = 0, north = 0, step = 0;
+        int rows = 0, cols = 0;
+        std::vector<float> head;
+    } access;
     std::vector<std::array<double, 2>> shoreline; // 主闭合岸线环（供摘要与总览兼容）
     std::vector<std::vector<std::array<double, 2>>> shore_loops; // 溢口等高线非凸光滑岸线环集合（含湖湾与湖心岛岸线）
 };
@@ -508,6 +515,7 @@ public:
     struct SpatialBucket {
         std::vector<int32_t> reach_segs;  // (reach_id << 16) | station_idx
         std::vector<int32_t> lake_ids;
+        std::vector<uint64_t> lake_cores;  // 高 32 位湖号，低 32 位种子下标
         std::vector<int32_t> cavity_ids;
         std::vector<int32_t> break_segs;  // (breakline_id << 16) | pt_idx
     };
@@ -541,7 +549,7 @@ public:
 
     // 共享顶点连续水位求值（含横断面分水干脊阻隔校验，返回 {stage_m, signed_depth_m}）
     std::pair<double, double> evaluate_continuous_water(double x, double z, const ContinuousSurfaceSample& surf,
-                                                        const WaterMomentState& water) const;
+                                                        const WaterMomentState& water, int32_t* wet_lake = nullptr) const;
 
     // 方案 A 非规则贴线三角网生成（支持 256m×256m 瞬移单块或任意观察窗口）
     ChunkSurfaceMesh build_chunk_mesh(int chunk_x, int chunk_z, const WaterMomentState* water = nullptr,
@@ -566,6 +574,11 @@ public:
     // 在整岛三维底座上求值指定时刻的三维水面、湿边裁剪、水账控制体与岩溶暗河通路（直供 water.html VIEW_FORMAT = 8）
     WholeWaterFrame3D evaluate_water_view_frame(const WholeIslandBase3D& base, const WaterMomentState& water,
                                                 double rain_today_mm = 0.0) const;
+
+private:
+    ContinuousSurfaceSample sample_surface_impl(double x, double z, bool surface_details) const;
+    double lake_path_ridge(const ContinuousLake& lake, const SpatialBucket& bucket, double x, double z,
+                           double* terrain_crest = nullptr) const;
 };
 
 }  // namespace skyisle::island
