@@ -3521,6 +3521,7 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             }
         }
 
+        out.river_cut_m = uncut_ground - ground_y;
         // 检查地表落水洞/返泉天然缓漏斗凹陷（圆顺过渡，避免单顶点深刺）
         for (int32_t cid : bkt.cavity_ids) {
             const auto& cv = cavities[cid];

@@ -82,6 +82,7 @@ struct ContinuousSurfaceSample {
     int reach_id = -1;
     double reach_s_m = 0.0;
     double reach_n_m = 0.0;
+    double river_cut_m = 0.0;            // 仅计连续河槽相对同点母地形的下切，不含洞口
     int lake_id = -1;
 };
 

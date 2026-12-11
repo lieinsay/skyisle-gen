@@ -326,6 +326,7 @@ void bind_island_body(nb::module_& m) {
         .def_ro("lake_area_m2", &WaterMomentState::lake_area_m2)
         .def_ro("lake_outflow_m3s", &WaterMomentState::lake_outflow_m3s)
         .def_ro("reach_flow_m3s", &WaterMomentState::reach_flow_m3s)
+        .def_ro("reach_stage_m", &WaterMomentState::reach_stage_m)
         .def_ro("reach_max_depth_m", &WaterMomentState::reach_max_depth_m)
         .def_ro("topsoil_saturation", &WaterMomentState::topsoil_saturation)
         .def_ro("cavity_flow_m3s", &WaterMomentState::cavity_flow_m3s);
@@ -466,6 +467,31 @@ void bind_island_body(nb::module_& m) {
             d["lake_id"] = lake;
             return d;
         }, "x"_a, "z"_a, "water"_a, "query_bed_y"_a = std::numeric_limits<double>::quiet_NaN())
+        // 同一实床、同一水情，独立量取河槽下切和合成前的湖面，不能按合成后的水体标签筛掉水墙。
+        .def("survey_water", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water) {
+            if (points.shape(1) != 2) throw std::invalid_argument("expected x,z pairs");
+            const size_t count = points.shape(0);
+            std::vector<double> rows(count * 7);
+            {
+                nb::gil_scoped_release release;
+                for (size_t i = 0; i < count; ++i) {
+                    const double x = points(i, 0), z = points(i, 1);
+                    if (!std::isfinite(x) || !std::isfinite(z)) throw std::invalid_argument("nonfinite survey point");
+                    auto s = self.sample_hydraulic_surface(x, z);
+                    int32_t lake = -1;
+                    const auto w = self.evaluate_continuous_water(x, z, s, water, &lake);
+                    double* row = rows.data() + i * 7;
+                    row[0] = s.ground_y; row[1] = s.river_cut_m; row[2] = s.reach_id;
+                    row[3] = w.first; row[4] = w.second;
+                    if (s.reach_id >= 0) {
+                        s.reach_id = -1;
+                        self.evaluate_continuous_water(x, z, s, water, &lake);
+                    }
+                    row[5] = lake; row[6] = s.reach_s_m;
+                }
+            }
+            return to_np(std::move(rows), {count, 7});
+        }, "points"_a, "water"_a)
         .def("build_whole_island_base", [](const IslandBody3D& self, int threads, double tile_size_m) {
             WholeIslandBase3D out;
             {
@@ -657,6 +683,11 @@ void bind_island_body(nb::module_& m) {
                 }
                 rd["stations"] = to_np(std::move(pts), {r.stations.size(), 6});
                 rd["station_ground_m"] = to_np(std::move(ground), {r.stations.size()});
+                std::vector<double> sections;
+                sections.reserve(r.stations.size() * 6);
+                for (const auto& s : r.stations)
+                    sections.insert(sections.end(), {s.s_m, s.d_bf_m, s.w_fp_m, s.q_bf_m3s, s.curvature, s.asymmetry});
+                rd["sections"] = to_np(std::move(sections), {r.stations.size(), 6});
                 rlist.append(rd);
             }
             d["reaches"] = rlist;
