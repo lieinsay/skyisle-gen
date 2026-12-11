@@ -1569,6 +1569,24 @@ int main() try {
         const auto closed = body.solve_water_moment(weather, 0, 0.0);
         CHECK(std::abs(closed.lake_stage_m[0] - lake.level_curve_m[3]) < 0.01);
         CHECK(closed.lake_outflow_m3s[0] == 0.0);
+        ContinuousReach mouth;
+        mouth.into_lake = 0;
+        for (double bank : {113., 109., 107., 108., 107.9, 107.5}) {
+            RiverStation st;
+            st.x = st.s_m = 8.0 * mouth.stations.size();
+            st.z_orig = bank;
+            st.z_sill = st.z_thalweg = bank - 0.20;
+            st.q_mean_m3s = 4.0;
+            st.d_bf_m = st.d_max_m = 0.20;
+            mouth.stations.push_back(st);
+        }
+        mouth.length_m = mouth.stations.back().s_m;
+        body.reaches.push_back(mouth);
+        const auto bay = body.solve_water_moment(weather, 0, 0.0);
+        const auto& line = bay.reach_stage_m.front();
+        CHECK(std::is_sorted(line.rbegin(), line.rend()));
+        CHECK(line[0] > bay.lake_stage_m[0]);
+        for (size_t i = 3; i < line.size(); ++i) CHECK(line[i] == bay.lake_stage_m[0]);
     }
     {
         using namespace island;

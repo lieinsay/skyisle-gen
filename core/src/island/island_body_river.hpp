@@ -1,9 +1,26 @@
 #pragma once
 
 #include "skyisle/island/island_body_3d.hpp"
+#include <cmath>
 #include <functional>
 
 namespace skyisle::island {
+
+// 年均来水决定成槽尺度。断面改变后的输水能力另由曼宁公式给出，不改写来水。
+constexpr double kBankfullMult = 3.25;
+inline double channel_roughness(double slope) {
+    return std::clamp(0.34 * std::pow(std::max(0.0008, slope), 0.36), 0.040, 0.138);
+}
+
+inline double channel_conveyance(double width, double depth, double slope) {
+    const double area = width * depth;
+    const double radius = area / std::max(1.e-6, width + 2.0 * depth);
+    return area * std::pow(radius, 2.0 / 3.0) / channel_roughness(slope);
+}
+
+inline double bankfull_capacity(const RiverStation& st) {
+    return channel_conveyance(st.w_bf_m, st.d_bf_m, st.slope) * std::sqrt(st.slope);
+}
 
 struct LakeFloorGrid {
     double west, north;

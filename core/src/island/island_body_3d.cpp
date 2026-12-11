@@ -1911,7 +1911,6 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         }
     };
 
-    constexpr double kBankfullMult = 3.25; // 岩溶/基流调节型岛屿常流河平岸洪水倍率（常态流量占平岸流量 ~30%，水深充沛不漫滩）
     auto recompute_station_hydraulics = [&](ContinuousReach& reach, const std::vector<double>* junction_ceil = nullptr) {
         const int eff_sta = int(reach.stations.size());
         if (eff_sta < 2) return;
@@ -2000,7 +1999,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
 
             const bool hard_rock = (st.lith == LI_LIME || st.lith == LI_GABBRO);
             const double conf_k = hard_rock ? 0.80 : 1.00;
-            const double n_bf = std::clamp(0.34 * std::pow(std::max(0.0008, st.slope), 0.36), 0.040, 0.138);
+            const double n_bf = channel_roughness(st.slope);
             if (reach.is_ephemeral) {
                 // 上游暴雨临时山溪：浅宽自然草砾山沟，无常年冲刷深潭与托水槛，雨停即干
                 st.w_bf_m = std::max(1.8, 1.88 * std::pow(st.q_bf_m3s, 0.42) * conf_k);
@@ -3997,12 +3996,16 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
         }
 
         const double receiving_stage = down_stage;
-        double submerged_bankfull = -std::numeric_limits<double>::infinity();
+        bool bay = rc.into_lake >= 0;
         for (int i = int(ns) - 1; i >= 0; --i) {
             const auto& st = rc.stations[i];
             const double q = state.reach_flow_m3s[r][i];
+            // 只从河口连续向上辨认湖湾。越过第一道天然河岸后，局部低洼不能重置边界。
+            bay = bay && dam < 0 && (size_t(i + 1) == ns || st.z_orig <= receiving_stage + 0.05);
             double stage_local;
-            if (q <= 1e-4) {
+            if (bay) {
+                stage_local = receiving_stage;
+            } else if (q <= 1e-4) {
                 const double dry_stage = rc.is_ephemeral
                                              ? (st.z_thalweg - 0.45)
                                              : ((st.z_sill > st.z_thalweg + 0.15) ? (st.z_sill - 0.02) : (st.z_thalweg - 0.05));
@@ -4023,20 +4026,26 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
             }
             double stage = (rc.is_ephemeral && q <= 1e-4) ? stage_local : std::max(stage_local, down_stage);
             const double tail = rc.stations.back().s_m - st.s_m;
-            if (receiving_stage > -1e8 && (q > 1e-4 || !rc.is_ephemeral)) {
-                // 湖床与汇流站共同标定下游边界，局部正常流在汇入口前渐变。
-                const double join_length = rc.into_lake >= 0 ? 26.0 : 20.0;
-                const double mix = smoothstep3(tail / join_length);
+            if (rc.into_lake >= 0 && !bay && q > 1e-4 && dam < 0) {
+                // M1 缓流段自下游水头积分。浅滩上以正常流坡降限制显式步长，
+                // 过临界深度尺度后由局部正常流接管，不将近零水深的摩阻外推。
+                const double ds = rc.stations[i + 1].s_m - st.s_m;
+                const double h = std::max(0.05, down_stage - st.z_thalweg);
+                const double width = std::max(0.1, st.w_bf_m);
+                const double k = channel_conveyance(width, h, st.slope);
+                const double sf = (q / k) * (q / k);
+                const double critical = std::cbrt(q * q / (9.81 * width * width));
+                const double confined = smoothstep5((st.z_orig - receiving_stage - 0.05) /
+                                                     std::max(critical, st.d_bf_m));
+                const double m1 = down_stage + ds * std::min(st.slope, sf);
+                const double normal = std::max(st.z_thalweg, down_stage + confined * (stage_local - down_stage));
+                const double recovery = smoothstep5((stage_local - down_stage) / std::max(0.05, critical));
+                stage = m1 + recovery * (normal - m1);
+            } else if (rc.into_lake < 0 && receiving_stage > -1e8 && (q > 1e-4 || !rc.is_ephemeral)) {
+                const double mix = smoothstep3(tail / 20.0);
                 stage = receiving_stage + mix * (stage - receiving_stage);
             }
-            if (rc.into_lake >= 0) {
-                // 连续被湖水漫过的平岸槽仍在同一回水内，按实床槛逐渐脱离湖面控制。
-                submerged_bankfull = std::max(submerged_bankfull, st.z_thalweg + st.d_max_m);
-                const double connection = 1.0 - smoothstep3((submerged_bankfull - receiving_stage) /
-                                                           std::max(0.8, 0.3 * st.d_max_m));
-                stage += connection * std::max(0.0, receiving_stage - stage);
-            }
-            if (source) {
+            if (source && !bay) {
                 if (source_flow > 1e-5 && source_stage > source->spill_m) {
                     // 宽顶堰的临界水深为堰上总水头的 2/3，余下 1/3 转为流速水头。
                     const double mix = smoothstep3((st.s_m - outlet_s) / 24.0);
@@ -4053,6 +4062,10 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                     const double dry = std::min(source_stage, st.z_thalweg - 0.03);
                     stage = dry + mix * (stage - dry);
                 }
+            }
+            if (rc.into_lake >= 0) {
+                if (source && dam < 0) stage = std::min(source_stage, stage);
+                stage = bay ? receiving_stage : std::max(down_stage, stage);
             }
             if (dam >= 0 && !(down_stage > stage_local && stage >= stage_local && (!rc.is_ephemeral || q > 1e-4))) dam = -1;
             const auto* control = station_crest_override.empty() ? nullptr : &station_crest_override[r][i];
@@ -4074,7 +4087,7 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
             const double step_s = (i > 0) ? std::max(1.0, st.s_m - rc.stations[i - 1].s_m) : 15.0;
             const double backwater_len = std::max(45.0, 1.8 * st.d_max_m / std::max(0.0015, st.slope));
             const double decay = std::clamp(-std::expm1(-step_s / backwater_len), 0.04, 0.45);
-            down_stage = stage - std::max(0.0, stage - stage_local) * decay;
+            down_stage = rc.into_lake >= 0 ? stage : stage - std::max(0.0, stage - stage_local) * decay;
 
             const double d_max = std::max(0.0, state.reach_stage_m[r][i] - st.z_thalweg);
             state.reach_max_depth_m[r][i] = d_max;
@@ -4116,8 +4129,8 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                 }
                 const double area_wet = std::max(0.05, 0.64 * w_wet * d_max);
                 state.reach_wet_width_m[r][i] = w_wet;
-                state.reach_velocity_ms[r][i] = q / area_wet;
-                state.total_surface_water_m3 += area_wet * step_s;
+                state.reach_velocity_ms[r][i] = bay ? 0.0 : q / area_wet;
+                if (!bay) state.total_surface_water_m3 += area_wet * step_s;
             }
         }
         if (rc.down_reach < 0 && rc.into_lake < 0 && !state.reach_flow_m3s[r].empty()) {
@@ -4259,6 +4272,7 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
 
     double best_stage = -1e9;
     double best_signed_depth = -1e9;
+    int connected_lake = -1;
 
     // 湖水的带符号深度同时受实床和通往同一湖盆的分水梁约束。
     for (int32_t lid : bucket.lake_ids) {
@@ -4294,6 +4308,7 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         // 越槛流水只有接上已解析河槽才可作为地表水渲染。
         const double sd = eff_stage - ground;
         if (sd > best_signed_depth) {
+            connected_lake = sd > 0.0 && eff_stage == stg ? lid : -1;
             best_signed_depth = sd;
             best_stage = eff_stage;
             if (wet_lake) *wet_lake = (sd > 0.0 && ridge <= crest + 1e-9 && eff_stage == stg) ? lid : -1;
@@ -4359,6 +4374,22 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         // 与地表登记的漫滩同宽，水深在越出可辨识的河谷前连续退到零。
         const double fade_width = std::clamp(max_r - 0.75 * hw_bf, 0.5, 8.0);
         const double edge = smoothstep5((max_r - std::abs(c.n)) / fade_width);
+        if (!dammed && connected_lake >= 0 && reach.into_lake == connected_lake) {
+            // 湖湾的基准面是湖面。仅在岸线交接带衰减动水余头，深水侧严格共面。
+            const double level = water.lake_stage_m[connected_lake];
+            const double bank_y = sa.z_orig + c.t * (sb.z_orig - sa.z_orig);
+            const double d_bf = sa.d_bf_m + c.t * (sb.d_bf_m - sa.d_bf_m);
+            const double confined = smoothstep5((bank_y - level - 0.05) / std::max(0.05, d_bf));
+            const double excess = std::max(0.0, stg - level);
+            const double submergence = smoothstep5((level - ground) / std::max(0.05, d_bf));
+            const double surface = level + edge * confined * (1.0 - submergence) * excess;
+            if (surface > best_stage) {
+                best_stage = surface;
+                best_signed_depth = surface - ground;
+                if (wet_lake) *wet_lake = -1;
+            }
+            return;
+        }
         double sd = stg - ground;
         // 只让高出水位的干脊降低有效水面，连续过渡到零水深。
         const double bank = smoothstep3((std::abs(c.n) - 0.20 * hw_bf) / std::max(1.0, 0.8 * hw_bf));
@@ -4661,7 +4692,7 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
             pwf += read_zz(); st.w_fp_m = double(pwf) / 50.0;
             pasym += read_zz(); st.asymmetry = double(pasym) / 1000.0;
             pd50 += read_zz(); st.d50_mm = double(pd50) / 10.0;
-            st.q_bf_m3s = st.q_mean_m3s * 4.6;
+            st.q_bf_m3s = st.q_mean_m3s * kBankfullMult;
             if (pos >= n) throw std::invalid_argument("ZIB1: truncated station flags");
             const uint8_t flags = p[pos++];
             st.lith = uint8_t(flags & 0x0Fu);
