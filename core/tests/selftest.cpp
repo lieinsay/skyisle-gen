@@ -1831,7 +1831,10 @@ int main() try {
         delta_lake.spill_m = 105.0;
         delta_lake.level_curve_m[7] = 105.0;
         delta_lake.level_curve_m.back() = 106.5;
-        settle_lake_inlet(inlet, 105.0, delta_lake, -1);
+        auto confined = inlet;
+        settle_lake_inlet(inlet, 105.0, delta_lake, -1, [](double,double){return 103.2;});
+        settle_lake_inlet(confined, 105.0, delta_lake, -1, [](double,double){return 120.;});
+        CHECK(inlet.stations.back().w_bf_m >= 2.*confined.stations.back().w_bf_m);
         CHECK(inlet.stations[2].z_thalweg < delta_lake.spill_m);
         for (size_t i = 1; i < inlet.stations.size(); ++i) {
             const auto& st = inlet.stations[i];

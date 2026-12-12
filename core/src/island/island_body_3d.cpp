@@ -2242,7 +2242,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         const int bay_lake = receiving_bay(body, reach);
         if (bay_lake >= 0 && junction_ceil) {
             const auto& lake = body.lakes[bay_lake];
-            settle_lake_inlet(reach, pool_shore_y[bay_lake], lake, outlet_station);
+            settle_lake_inlet(reach, pool_shore_y[bay_lake], lake, outlet_station, eval_macro_ground);
         }
 
         if (outlet_station >= 0 && junction_ceil) {
@@ -2272,7 +2272,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
                 st.asymmetry *= f;
                 const double width = std::max(st.w_bf_m, throat);
                 st.w_bf_m = f * st.w_bf_m + (1.-f) * (throat + funnel * width);
-                st.w_fp_m = std::max(st.w_bf_m, st.w_fp_m);
+                // 漫滩与内槽同在鞍部收束。若还沿用上游宽谷的漫滩，湖水会在槛外突然横向截断。
+                st.w_fp_m = st.w_bf_m + (funnel+f) * std::max(0., st.w_fp_m-st.w_bf_m);
                 st.d_max_m = std::min(st.d_max_m, std::max(0., st.z_orig - bed));
                 st.d_bf_m = std::min(st.d_bf_m, .5 * st.d_max_m);
             }
@@ -4667,7 +4668,9 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         if (sd > best_signed_depth) {
             best_signed_depth = sd;
             best_stage = eff_stage;
-            if (wet_lake) *wet_lake = -1;
+            // 按连通湖盆和 2 mm 床高量化精度判定水体归属。保留完整的水动力余头。
+            if (wet_lake) *wet_lake = storage >= 0 && receiving_bay(*this,reach) == storage &&
+                ground < water.lake_stage_m[storage] && eff_stage <= water.lake_stage_m[storage]+.002 ? storage : -1;
         }
     };
     for (int k = 0; k < nc; ++k) evaluate_reach(cands[k]);

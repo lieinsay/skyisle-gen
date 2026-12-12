@@ -455,7 +455,8 @@ double IslandBody3D::lake_path_ridge(const ContinuousLake& lk, const SpatialBuck
 
 // 以原断面的单位宽流量估计展宽后的冲刷深度。低水岸线控制展宽位置，
 // 水下纵剖由槽床及同盆母床的交点决定，不能在高水岸线截掉河槽。
-void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLake& lake, int outlet_station) {
+void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLake& lake, int outlet_station,
+                       const std::function<double(double,double)>& ground) {
     auto& st = reach.stations;
     const int begin = std::max(0, outlet_station + 1);
     if (begin >= int(st.size())) return;
@@ -468,7 +469,23 @@ void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLak
     const double slope = std::max(.00085, mouth.slope);
     // 在缓谷中允许更长的展宽段。扩散到两侧的距离还受当地漫滩及谷壁约束。
     const double length = std::clamp(mouth.d_bf_m / slope, 6. * width, 12. * width);
-    const double flare = std::clamp(mouth.w_fp_m / width, 1., 3.5);
+    // 陡河段的纵坡会压缩上游平岸漫滩，不能用它代替河口实际横坡。
+    // 沿两侧法线找到首个超过造床水深的谷壁，限制可扩散范围。
+    auto aperture = [&](const RiverStation& p, double full) {
+        double available = full;
+        for (double side : {-1.,1.}) {
+            const double step = std::min(1., .125*width);
+            for (double n=.5*width+step; n<.5*available+step; n+=step) {
+                const double y = ground(p.x-side*n*p.tz, p.z+side*n*p.tx);
+                if (y > p.z_orig + p.d_bf_m) {
+                    available = std::min(available, 2.*(n-step));
+                    break;
+                }
+            }
+        }
+        return available;
+    };
+    const double flare = aperture(mouth, std::clamp(mouth.w_fp_m, 2.*width, 3.5*width)) / width;
     const double depth = std::min(std::max(0., shore - lake.floor_m),
         std::min(mouth.d_max_m, 2. * mouth.d_bf_m) / std::pow(flare, .6));
     const double grade = std::min(slope, depth / length);
@@ -493,7 +510,10 @@ void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLak
         p.z_rock_bed += bed - p.z_thalweg;
         p.z_thalweg = bed;
         const double cut = std::max(0., p.z_orig - bed);
-        p.w_bf_m += open * std::max(0., std::min(p.w_fp_m, width * flare) - p.w_bf_m);
+        if (open > 0.) {
+            p.w_bf_m += open * std::max(0., aperture(p,width*flare)-p.w_bf_m);
+            p.w_fp_m = std::max(p.w_bf_m,p.w_fp_m);
+        }
         p.d_max_m = std::min(p.d_max_m, cut);
         p.d_bf_m = std::min(p.d_bf_m, .5 * p.d_max_m);
         p.asymmetry *= 1. - open;
