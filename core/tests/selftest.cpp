@@ -1943,6 +1943,29 @@ int main() try {
             const auto raw=branch.serialize_zib1();
             auto read=IslandBody3D::deserialize_zib1(raw.data(),raw.size());
             CHECK(read.subsurface_network && read.cavities[0].branches.size()==1);
+            auto pages=read.serialize_zib1(true);
+            const auto fetch=[&](size_t start,size_t len) {
+                CHECK(start<=pages.size() && len<=pages.size()-start);
+                return std::vector<uint8_t>(pages.data()+start,pages.data()+start+len);
+            };
+            auto lazy=IslandBody3D::open_zib1(pages.size(),fetch);
+            CHECK(lazy.page_stats().grid_reads==0 && lazy.page_stats().read_bytes<pages.size());
+            const auto& pit=c.nodes.front();
+            CHECK(lazy.sample_surface(pit.x,pit.z).ground_y==read.sample_surface(pit.x,pit.z).ground_y);
+            const size_t used=lazy.page_stats().read_bytes;
+            CHECK(lazy.page_stats().grid_reads>0);
+            (void)lazy.sample_surface(pit.x,pit.z);
+            CHECK(lazy.page_stats().read_bytes==used);
+            CHECK(IslandBody3D::deserialize_zib1(pages.data(),pages.size()).serialize_zib1()==read.serialize_zib1());
+            pages.back()^=1;
+            auto damaged=IslandBody3D::open_zib1(pages.size(),fetch);
+            bool rejected=false;
+            try {
+                if (!damaged.lakes.empty()) (void)damaged.spatial_lake(damaged.lakes.size()-1);
+                else (void)damaged.sample_surface(damaged.x0_m+(damaged.cols-1)*damaged.spacing_m,
+                                                  damaged.z0_m+(damaged.rows-1)*damaged.spacing_m);
+            } catch (const std::invalid_argument&) { rejected=true; }
+            CHECK(rejected);
             const auto flowing=read.solve_water_moment(wf,2,27000.);
             read.reaches.front().into_cavity=read.reaches.front().from_cavity=-1;
             const auto control=read.solve_water_moment(wf,2,27000.);

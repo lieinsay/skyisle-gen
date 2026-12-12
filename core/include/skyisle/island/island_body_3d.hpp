@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -530,6 +531,11 @@ struct WholeWaterFrame3D {
 
 class IslandWaterCalendar;
 
+struct IslandBodyPages;
+struct ZibPageStats {
+    size_t index_bytes=0, read_bytes=0, grid_count=0, lake_count=0, grid_reads=0, lake_reads=0;
+};
+
 class IslandBody3D {
 public:
     static constexpr double CHUNK_SIZE_M = 256.0;
@@ -606,7 +612,13 @@ public:
     void rebuild_spatial_index(bool keep_lake_cache = false);
 
     // 紧凑无损二进制包 ZIB1 序列化与反序列化（边界解析校验魔数、版本、尺寸与 CRC32）
-    std::vector<uint8_t> serialize_zib1() const;
+    std::vector<uint8_t> serialize_zib1(bool paged=false) const;
+    // 游戏传入可并发的只读范围读取器。v5 只先读索引，原四版保持整包读法。
+    using ArchiveRead = std::function<std::vector<uint8_t>(size_t offset, size_t bytes)>;
+    using ArchiveCheck = std::function<void(const std::vector<uint8_t>&,uint32_t version)>;
+    static IslandBody3D open_zib1(size_t length, ArchiveRead read, const ArchiveCheck& check={});
+    ZibPageStats page_stats() const;
+    const ContinuousLake& spatial_lake(size_t id) const;
     // Optional consumer validation runs on the checked, decompressed records before parsing.
     static IslandBody3D deserialize_zib1(const uint8_t* data, size_t size,
         const std::function<void(const std::vector<uint8_t>&)>& validate_payload = {});
@@ -655,6 +667,9 @@ public:
                                                 double rain_today_mm = 0.0) const;
 
 private:
+    std::shared_ptr<IslandBodyPages> pages;
+    static IslandBody3D decode_records(const std::vector<uint8_t>& payload,uint32_t version,
+                                       std::shared_ptr<IslandBodyPages> storage);
     friend class IslandWaterCalendar;
     WaterMomentState solve_calendar_day(const LocalWaterForcing& weather, int day, double seconds,
         const std::vector<HydraulicNodeOverride>* overrides, IslandWaterCalendar* calendar) const;

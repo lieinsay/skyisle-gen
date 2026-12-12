@@ -1,6 +1,7 @@
 #include "skyisle/island/island_body_3d.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -970,6 +971,8 @@ T pod_read(const uint8_t* data, size_t size, size_t& pos) {
 }
 
 }  // namespace
+
+#include "island_body_pages.inc"
 
 IslandBody3D IslandBody3D::build_from_planet(const NodeInputs& inp, const PlanetView& pv, const Config& cfg,
                                              int target_island, int threads) {
@@ -3441,6 +3444,8 @@ void IslandBody3D::rebuild_spatial_index(bool keep_lake_cache) {
         }
     }
 
+    // 游戏按索引已有的拓扑寻湖，不为网页岸线扫描全岛实床。
+    if (pages) return;
     // 用完成河槽和洞口塑形后的实床重建连通场。空间桶已登记这些局部地貌。
     const auto bed_y = [&](double x, double z) {
         return sample_surface_impl(x, z, SurfaceDetail::bed).ground_y;
@@ -3628,18 +3633,25 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
 
     const double u = (x - x0_m) / spacing_m;
     const double v = (z - z0_m) / spacing_m;
+    if (pages) pages->ensure(u, v, surface_details ? std::max(2.4, 92. / spacing_m) + 1e-7 : 0.);
+    const auto& local_ctrl_rock_m = pages ? pages->fields[0] : ctrl_rock_m;
+    const auto& local_ctrl_soil_m = pages ? pages->fields[1] : ctrl_soil_m;
+    const auto& local_ctrl_alluvium_m = pages ? pages->fields[2] : ctrl_alluvium_m;
+    const auto& local_ctrl_strat_top_m = pages ? pages->fields[3] : ctrl_strat_top_m;
+    const auto& local_ctrl_skel_top_m = pages ? pages->fields[4] : ctrl_skel_top_m;
+    const auto& local_ctrl_wt_m = pages ? pages->fields[5] : ctrl_wt_m;
     const SplinePatch patch(rows, cols, u, v);
     out.coast_dist_m = patch.eval(ctrl_coast_m, spacing_m);
     out.land = (out.coast_dist_m > 0.0);
 
     double rgx = 0.0, rgz = 0.0, sgx = 0.0, sgz = 0.0;
-    double rock_base = patch.eval(ctrl_rock_m, spacing_m, &rgx, &rgz);
-    const double soil_base = std::max(0.0, patch.eval(ctrl_soil_m, spacing_m, &sgx, &sgz));
+    double rock_base = patch.eval(local_ctrl_rock_m, spacing_m, &rgx, &rgz);
+    const double soil_base = std::max(0.0, patch.eval(local_ctrl_soil_m, spacing_m, &sgx, &sgz));
     const double alluv_base = surface_details
-        ? std::clamp(patch.eval(ctrl_alluvium_m, spacing_m), 0.0, soil_base) : 0.0;
-    out.strat_top_y = patch.eval(ctrl_strat_top_m, spacing_m);
-    out.skel_top_y = patch.eval(ctrl_skel_top_m, spacing_m);
-    if (surface_details) out.water_table_y = patch.eval(ctrl_wt_m, spacing_m);
+        ? std::clamp(patch.eval(local_ctrl_alluvium_m, spacing_m), 0.0, soil_base) : 0.0;
+    out.strat_top_y = patch.eval(local_ctrl_strat_top_m, spacing_m);
+    out.skel_top_y = patch.eval(local_ctrl_skel_top_m, spacing_m);
+    if (surface_details) out.water_table_y = patch.eval(local_ctrl_wt_m, spacing_m);
 
     // 地表、法线和湖岸射线反复查询同一岛，构造波束参数只依赖岛体身份和轴向。
     struct HarmonicCache {
@@ -3660,10 +3672,10 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
     out.macro_slope_deg = std::atan(macro_grad) * 180.0 / kPi;
     if (surface_details && out.land) {
         const double rk_ring = 0.25 * (
-            eval_bspline(ctrl_rock_m, rows, cols, u + 2.4, v, spacing_m) +
-            eval_bspline(ctrl_rock_m, rows, cols, u - 2.4, v, spacing_m) +
-            eval_bspline(ctrl_rock_m, rows, cols, u, v + 2.4, spacing_m) +
-            eval_bspline(ctrl_rock_m, rows, cols, u, v - 2.4, spacing_m));
+            eval_bspline(local_ctrl_rock_m, rows, cols, u + 2.4, v, spacing_m) +
+            eval_bspline(local_ctrl_rock_m, rows, cols, u - 2.4, v, spacing_m) +
+            eval_bspline(local_ctrl_rock_m, rows, cols, u, v + 2.4, spacing_m) +
+            eval_bspline(local_ctrl_rock_m, rows, cols, u, v - 2.4, spacing_m));
         out.ridge_convex_m = rock_base - rk_ring;
     }
     const double steep_w = smoothstep3((std::hypot(rgx, rgz) - 0.22) / 0.14);
@@ -3684,20 +3696,20 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             return Field(h,dx,dz);
         };
         const Field soil(soil_base,sgx,sgz),coast=field(ctrl_coast_m);
-        const auto rh=patch.hessian(ctrl_rock_m,spacing_m),sh=patch.hessian(ctrl_soil_m,spacing_m);
+        const auto rh=patch.hessian(local_ctrl_rock_m,spacing_m),sh=patch.hessian(local_ctrl_soil_m,spacing_m);
         grade_x={rgx+sgx,rh[0]+sh[0],rh[1]+sh[1]};
         grade_z={rgz+sgz,rh[1]+sh[1],rh[2]+sh[2]};
         if (bare_w>0.) {
             const auto slope=banks::length({rgx,rh[0],rh[1]},{rgz,rh[1],rh[2]});
             const double e=std::exp(-soil_base/.18);
             const Field bare=Field(e,-sgx*e/.18,-sgz*e/.18)*banks::smooth((slope-.22)/.14)*banks::smooth(coast/140.);
-            const auto top=field(ctrl_strat_top_m);
+            const auto top=field(local_ctrl_strat_top_m);
             const double gain=dw+bed_step/bare_w;
             uncarved.x+=gain*bare.x+dd*(top.x-rgx)/std::max(1.e-6,strat.scale);
             uncarved.z+=gain*bare.z+dd*(top.z-rgz)/std::max(1.e-6,strat.scale);
         }
         if (soil_base>.12 && macro_grad<.39) {
-            relief=banks::terrace(world_x,world_z,soil,field(ctrl_alluvium_m),uncarved-field(ctrl_wt_m),
+            relief=banks::terrace(world_x,world_z,soil,field(local_ctrl_alluvium_m),uncarved-field(local_ctrl_wt_m),
                 banks::length(grade_x,grade_z),coast,plate_axis_rad,harm.phase[0]);
             // 常水位以下的湖床、咽喉和水下深泓由湖盆冲淤控制。漫滩微地形只在
             // 消落上缘逐渐出现，按距湖框的外扩距离连续退出影响，避免切断湖心通路。
@@ -3735,8 +3747,8 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             const double uu = (x + ux_dir * up_d - x0_m) / spacing_m;
             const double uv = (z + uz_dir * up_d - z0_m) / spacing_m;
             double urgx = 0.0, urgz = 0.0;
-            (void)eval_bspline(ctrl_rock_m, rows, cols, uu, uv, spacing_m, &urgx, &urgz);
-            const double usl = std::max(0.0, eval_bspline(ctrl_soil_m, rows, cols, uu, uv, spacing_m));
+            (void)eval_bspline(local_ctrl_rock_m, rows, cols, uu, uv, spacing_m, &urgx, &urgz);
+            const double usl = std::max(0.0, eval_bspline(local_ctrl_soil_m, rows, cols, uu, uv, spacing_m));
             const double ugrad = std::hypot(urgx, urgz);
             const double cliff_src = smoothstep3((ugrad - 0.28) / 0.14) * (1.0 - smoothstep3((usl - 0.06) / 0.14));
             upslope_cliff_feed = std::max(upslope_cliff_feed, cliff_src);
@@ -3922,7 +3934,7 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
         if (detail != SurfaceDetail::bed) {
             double nearest_ridge = std::numeric_limits<double>::infinity();
             for (int32_t lid : bkt.lake_ids) {
-                const auto& lk = lakes[lid];
+                const auto& lk = spatial_lake(lid);
                 const double high = std::min(lk.level_curve_m.back(), lk.spill_m + 0.45);
                 if (uncut_ground > high + 0.20 || x < lk.west || x > lk.east || z < lk.north || z > lk.south) continue;
                 if (!lk.basin.exterior.empty() && lake_storage::outside_lake_basin(lk, x, z)) continue;
@@ -4770,7 +4782,7 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
     // 湖水的带符号深度同时受实床和通往同一湖盆的分水梁约束。
     for (int32_t lid : bucket.lake_ids) {
         if (size_t(lid) >= water.lake_stage_m.size() || water.lake_volume_m3[lid] <= 1.0) continue;
-        const auto& lk = lakes[lid];
+        const auto& lk = spatial_lake(lid);
         const double stg = water.lake_stage_m[lid];
         if (ground > stg + 1.0) continue;
         const double field = lake_storage::sample_lake_access(lk, x, z);
@@ -4911,7 +4923,9 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
     return {best_stage, best_signed_depth};
 }
 
-std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
+std::vector<uint8_t> IslandBody3D::serialize_zib1(bool paged) const {
+    if (pages || (paged && !subsurface_network)) throw std::invalid_argument("ZIB1 分页写出需要完整 v4 实体");
+    std::vector<std::vector<uint8_t>> blocks;
     std::vector<uint8_t> payload;
     payload.reserve(size_t(rows) * size_t(cols) * 8);
 
@@ -4941,12 +4955,15 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
 
     // 二维 Lorenzo 预测差分编码 8 张连续样条控制场
     encode_field_lorenzo(payload, ctrl_coast_m, rows, cols, 20.0);       // 5 cm 岸距精度
-    encode_field_lorenzo(payload, ctrl_rock_m, rows, cols, 500.0);       // 2 mm 高程精度
-    encode_field_lorenzo(payload, ctrl_soil_m, rows, cols, 1000.0);      // 1 mm 覆土精度
-    encode_field_lorenzo(payload, ctrl_alluvium_m, rows, cols, 1000.0);  // 1 mm 冲积精度
-    encode_field_lorenzo(payload, ctrl_strat_top_m, rows, cols, 100.0);  // 1 cm 层界精度
-    encode_field_lorenzo(payload, ctrl_skel_top_m, rows, cols, 100.0);   // 1 cm 骨架精度
-    encode_field_lorenzo(payload, ctrl_wt_m, rows, cols, 100.0);         // 1 cm 潜水面精度
+    if (paged) IslandBodyPages::pack_fields(*this, blocks);
+    else {
+        encode_field_lorenzo(payload, ctrl_rock_m, rows, cols, 500.0);       // 2 mm 高程精度
+        encode_field_lorenzo(payload, ctrl_soil_m, rows, cols, 1000.0);      // 1 mm 覆土精度
+        encode_field_lorenzo(payload, ctrl_alluvium_m, rows, cols, 1000.0);  // 1 mm 冲积精度
+        encode_field_lorenzo(payload, ctrl_strat_top_m, rows, cols, 100.0);  // 1 cm 层界精度
+        encode_field_lorenzo(payload, ctrl_skel_top_m, rows, cols, 100.0);   // 1 cm 骨架精度
+        encode_field_lorenzo(payload, ctrl_wt_m, rows, cols, 100.0);         // 1 cm 潜水面精度
+    }
     encode_field_lorenzo(payload, ctrl_runoff_mm, rows, cols, 10.0);     // 0.1 mm 径流精度
 
     auto write_zz = [&](int64_t diff) {
@@ -5079,37 +5096,51 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
         for (const auto& lake : lakes) {
             const auto& basin = lake.basin;
             write_grid(basin, basin.exterior.size());
+            std::vector<uint8_t> detail;
+            auto& records = paged ? detail : payload;
             for (size_t first = 0; first < basin.exterior.size(); first += 8) {
                 uint8_t packed = 0;
                 for (size_t bit = 0; bit < 8 && first + bit < basin.exterior.size(); ++bit) {
                     if (basin.exterior[first + bit]) packed |= uint8_t(1u << bit);
                 }
-                payload.push_back(packed);
+                records.push_back(packed);
             }
             const auto& access = lake.access;
             write_grid(access, access.head.size());
             if (access.head.size() != access.spill_loss.size() ||
                 (!access.head.empty() && lake.core_access_m.size() != lake.core_pts.size()))
                 throw std::invalid_argument("ZIB1 湖盆连通场记录不完整");
-            encode_field_lorenzo(payload, access.head, access.rows, access.cols, ContinuousLake::access_archive_scale);
-            encode_field_lorenzo(payload, access.spill_loss, access.rows, access.cols, ContinuousLake::access_archive_scale);
+            encode_field_lorenzo(records, access.head, access.rows, access.cols, ContinuousLake::access_archive_scale);
+            encode_field_lorenzo(records, access.spill_loss, access.rows, access.cols, ContinuousLake::access_archive_scale);
             if (!access.head.empty()) {
-                for (const auto& core : lake.core_access_m) pod_write(payload, core);
+                for (const auto& core : lake.core_access_m) pod_write(records, core);
+            }
+            if (paged) {
+                if (access.head.empty()) throw std::invalid_argument("ZIB1 缺少可分页的湖盆连通场");
+                blocks.push_back(lzss_pack_blocks(detail));
             }
         }
     }
 
+    if (paged) {
+        for (const auto& block : blocks) {
+            pod_write(payload, uint32_t(block.size()));
+            pod_write(payload, compute_crc32(block.data(), block.size()));
+        }
+        pod_write(payload, uint32_t(blocks.size()));
+    }
     const auto compressed = lzss_pack_blocks(payload);
     std::vector<uint8_t> archive;
     archive.reserve(compressed.size() + 16);
     archive.push_back('Z'); archive.push_back('I'); archive.push_back('B'); archive.push_back('1');
-    const uint32_t version = subsurface_network ? 4 : (alluvial_banks ? 3 : 2);
+    const uint32_t version = paged ? 5 : subsurface_network ? 4 : (alluvial_banks ? 3 : 2);
     pod_write(archive, version);
     const uint32_t comp_len = uint32_t(compressed.size());
     pod_write(archive, comp_len);
     const uint32_t crc = compute_crc32(compressed.data(), compressed.size());
     pod_write(archive, crc);
     archive.insert(archive.end(), compressed.begin(), compressed.end());
+    for (const auto& block : blocks) archive.insert(archive.end(), block.begin(), block.end());
     return archive;
 }
 
@@ -5119,6 +5150,27 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
     if (std::memcmp(data, "ZIB1", 4) != 0) throw std::invalid_argument("ZIB1: invalid magic header");
     size_t hpos = 4;
     const uint32_t version = pod_read<uint32_t>(data, size, hpos);
+    if (version == 5) {
+        // 编辑器和离线工具的内存读包保持完整对象语义，调用结束后不依赖输入字节。
+        auto b = open_zib1(size, [data](size_t off, size_t n) {
+            return std::vector<uint8_t>(data + off, data + off + n);
+        }, [&](const auto& index, uint32_t) { if (validate_payload) validate_payload(index); });
+        auto& pg = *b.pages;
+        for (size_t i = 0; i < pg.grid_count; ++i) pg.grid(int(i / pg.across), int(i % pg.across));
+        b.ctrl_rock_m = std::move(pg.fields[0]);
+        b.ctrl_soil_m = std::move(pg.fields[1]);
+        b.ctrl_alluvium_m = std::move(pg.fields[2]);
+        b.ctrl_strat_top_m = std::move(pg.fields[3]);
+        b.ctrl_skel_top_m = std::move(pg.fields[4]);
+        b.ctrl_wt_m = std::move(pg.fields[5]);
+        for (size_t i = 0; i < b.lakes.size(); ++i) {
+            b.spatial_lake(i);
+            b.lakes[i] = std::move(*pg.lakes[i]);
+        }
+        b.pages.reset();
+        b.rebuild_spatial_index(true);
+        return b;
+    }
     if (version < 1 || version > 4) throw std::invalid_argument("ZIB1: unsupported format version");
     const uint32_t comp_len = pod_read<uint32_t>(data, size, hpos);
     const uint32_t expected_crc = pod_read<uint32_t>(data, size, hpos);
@@ -5129,11 +5181,17 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
 
     const auto payload = lzss_decompress(data + 16, comp_len, version >= 2);
     if (validate_payload) validate_payload(payload);
+    return decode_records(payload, version, {});
+}
+
+IslandBody3D IslandBody3D::decode_records(const std::vector<uint8_t>& payload, uint32_t version,
+                                         std::shared_ptr<IslandBodyPages> storage) {
     const uint8_t* p = payload.data();
     const size_t n = payload.size();
     size_t pos = 0;
 
     IslandBody3D body;
+    body.pages = std::move(storage);
     body.alluvial_banks = version >= 3;
     body.subsurface_network = version >= 4;
     body.seed = pod_read<uint64_t>(p, n, pos);
@@ -5160,12 +5218,14 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
     body.strat = pod_read<StratRec>(p, n, pos);
 
     body.ctrl_coast_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 20.0);
-    body.ctrl_rock_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 500.0);
-    body.ctrl_soil_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 1000.0);
-    body.ctrl_alluvium_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 1000.0);
-    body.ctrl_strat_top_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 100.0);
-    body.ctrl_skel_top_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 100.0);
-    body.ctrl_wt_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 100.0);
+    if (!body.pages) {
+        body.ctrl_rock_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 500.0);
+        body.ctrl_soil_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 1000.0);
+        body.ctrl_alluvium_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 1000.0);
+        body.ctrl_strat_top_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 100.0);
+        body.ctrl_skel_top_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 100.0);
+        body.ctrl_wt_m = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 100.0);
+    }
     body.ctrl_runoff_mm = decode_field_lorenzo(p, n, pos, body.rows, body.cols, 10.0);
 
     auto read_zz = [&]() -> int64_t {
@@ -5334,6 +5394,10 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
         for (auto& lake : body.lakes) {
             auto& basin = lake.basin;
             const size_t count = read_grid(basin);
+            if (body.pages) {
+                if (!packed_cache || !read_grid(lake.access)) throw std::invalid_argument("ZIB1 湖盆索引不完整");
+                continue;
+            }
             const size_t bytes = packed_cache ? (count + 7) / 8 : count;
             if (bytes > n - pos) throw std::invalid_argument("ZIB1 湖盆拓扑网格截断");
             if (packed_cache) {
@@ -5360,6 +5424,10 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
         }
     }
     if (pos != n) throw std::invalid_argument("ZIB1 子记录流有多余字节");
+    if (body.pages) {
+        if (!body.lakes.empty() && !has_lake_cache) throw std::invalid_argument("ZIB1 湖盆目录丢失");
+        body.pages->prepare(body);
+    }
     body.rebuild_spatial_index(has_lake_cache);
     return body;
 }

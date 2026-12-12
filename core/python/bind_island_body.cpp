@@ -375,14 +375,14 @@ void bind_island_body(nb::module_& m) {
             nb::gil_scoped_release rel;
             return IslandBody3D::build_from_planet(ni, pv, c, target_island, threads);
         }, "inp"_a, "planet"_a, "cfg"_a, "target_island"_a = 1, "threads"_a = 8)
-        .def("serialize_zib1", [](const IslandBody3D& self) {
+        .def("serialize_zib1", [](const IslandBody3D& self, bool paged) {
             std::vector<uint8_t> bytes;
             {
                 nb::gil_scoped_release rel;
-                bytes = self.serialize_zib1();
+                bytes = self.serialize_zib1(paged);
             }
             return nb::bytes(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        })
+        }, "paged"_a=false)
         .def_static("deserialize_zib1", [](nb::bytes b) {
             const auto* ptr = reinterpret_cast<const uint8_t*>(b.c_str());
             const size_t len = b.size();
