@@ -606,7 +606,8 @@ public:
     // 共享顶点连续水位求值（含横断面分水干脊阻隔校验，返回 {stage_m, signed_depth_m}）
     std::pair<double, double> evaluate_continuous_water(double x, double z, const ContinuousSurfaceSample& surf,
                                                         const WaterMomentState& water, int32_t* wet_lake = nullptr,
-                                                        double query_bed_y = std::numeric_limits<double>::quiet_NaN()) const;
+                                                        double query_bed_y = std::numeric_limits<double>::quiet_NaN(),
+                                                        bool material_only = false) const;
 
     // 方案 A 非规则贴线三角网生成（支持 256m×256m 瞬移单块或任意观察窗口）
     ChunkSurfaceMesh build_chunk_mesh(int chunk_x, int chunk_z, const WaterMomentState* water = nullptr,

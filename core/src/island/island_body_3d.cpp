@@ -4604,7 +4604,7 @@ std::vector<DeepReachMetric> IslandBody3D::measure_deep_reaches(const WaterMomen
 std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, double z,
                                                                   const ContinuousSurfaceSample& surf,
                                                                   const WaterMomentState& water, int32_t* wet_lake,
-                                                                  double query_bed_y) const {
+                                                                  double query_bed_y, bool material_only) const {
     if (wet_lake) *wet_lake = -1;
     if (!surf.land || buckets.empty()) return {surf.ground_y - 25.0, -25.0};
     const double ground = std::isfinite(query_bed_y) ? std::min(surf.ground_y, query_bed_y) : surf.ground_y;
@@ -4714,7 +4714,16 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         const bool prefer_nearest = !excavated && ground <= stg && field <= std::min(stg - 0.28, lk.spill_m - 0.18);
         double crest = 0.0;
         const double endpoint_bed = excavated ? ground : std::numeric_limits<double>::quiet_NaN();
-        const double ridge = lake_path_ridge(lk, bucket, x, z, &crest, endpoint_bed, stg, prefer_nearest);
+        // 地面明暗无需逐点再追三条湖心实床路径。沿用同一可达水头、越槛损失和
+        // 河湖合流解，只把材质查询的鞍部精度限制在预计算场。挖掘和实水仍逐点追踪。
+        double ridge=field;
+        if (material_only && !excavated && !lk.access.head.empty()) {
+            const double loss=lake_storage::sample_lake_spill_loss(lk,x,z);
+            crest=std::max(ground,field-loss);
+            ridge=crest+loss;
+        } else {
+            ridge=lake_path_ridge(lk,bucket,x,z,&crest,endpoint_bed,stg,prefer_nearest);
+        }
         if (!std::isfinite(ridge)) continue;
         // 人工切口只改变终点。天然连通场仍通过每条实床路径的种子水头约束中途高脊。
         double eff_stage = lake_storage::lake_surface_stage(stg, ground, ridge, crest);
