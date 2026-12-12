@@ -333,10 +333,11 @@ function createGPU() {
     'layout(location=0) in vec3 position; layout(location=1) in float sourceDepth; layout(location=2) in uint cellClass; layout(location=3) in float belowSpill;',
     'layout(location=4) in uint catchmentTag; uniform highp uint activeBasin; uniform highp usampler2D basinStates; uniform int otherAreas;',
     'layout(location=5) in vec3 waterNormal; out vec3 waterN;',
+    'layout(location=6) in vec3 terrainNormal; out vec3 vTerrainN;',
     'uniform highp usampler2D marked; uniform int layer, rowSize;',
     'uniform vec3 eye, rightAxis, upAxis, backAxis; uniform vec2 lens, clip;',
     'out vec3 pos; centroid out vec3 membership; centroid out float depth, lakeDepth; flat out uint emphasis, kind, regionTag, tier;',
-    'void main(){pos=position; waterN=waterNormal; depth=sourceDepth; lakeDepth=belowSpill; kind=cellClass%16u; emphasis=0u;',
+    'void main(){pos=position; waterN=waterNormal; vTerrainN=terrainNormal; depth=sourceDepth; lakeDepth=belowSpill; kind=cellClass%16u; emphasis=0u;',
     'uint region=catchmentTag/8u; int rid=int(region); uint state=texelFetch(basinStates,ivec2(rid%rowSize,rid/rowSize),0).r;',
     'regionTag=catchmentTag; tier=state; membership=vec3(0.);',
     'membership[layer==1 ? gl_VertexID%3 : 0]=(otherAreas==1 ? state==0u : region==activeBasin) ? 1. : -1.;',
@@ -346,8 +347,8 @@ function createGPU() {
   const fragment = [
     '#version 300 es', 'precision highp float; precision highp int;',
     'in vec3 pos; centroid in vec3 membership; centroid in float depth, lakeDepth; flat in uint emphasis, kind, regionTag, tier; out vec4 color; uniform int classMask, colorBasins, otherAreas, showMinor; uniform highp uint activeBasin;',
-    'in vec3 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
-    'void main(){float change=fwidth(depth);vec3 n=normalize(cross(dFdx(pos),dFdy(pos)));vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || dot(delta,cutDirection)>focusRadius*.07))discard;',
+    'in vec3 vTerrainN; in vec3 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
+    'void main(){float change=fwidth(depth);vec3 face=cross(dFdx(pos),dFdy(pos));vec3 n=dot(vTerrainN,vTerrainN)>0.?normalize(vTerrainN):normalize(face);vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || dot(delta,cutDirection)>focusRadius*.07))discard;',
     'bool filtered=activeBasin!=0u || otherAreas==1; if(layer==2){if(filtered && membership.x<0.)discard; color=vec4(.84,.82,.56,.58);return;}',
     'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
     'vec3 w=abs(membership);int corner=w.x>=w.y && w.x>=w.z ? 0 : w.y>=w.z ? 1 : 2; if(filtered && membership[corner]<0.)discard;',
@@ -359,7 +360,7 @@ function createGPU() {
     'if((k==1u || k==2u || k==4u) && change>0.)a=mix(a,1.,.65*(1.-smoothstep(0.,change,depth)));',
     'if(solidClasses==1)a=k==3u?.36:k==0u?.50:.94;',
     'else if(bankView==1){c=mix(vec3(.32,.59,.59),vec3(.12,.35,.46),absorbed);c=mix(c,vec3(.61,.76,.84),reflectance);a=mix(reflectance,1.,absorbed);}',
-    'if(hasSelection==1){if(emphasis==0u)a*=.45;else c=mix(c,vec3(1.),.25);} color=vec4(c,a);return;}',
+    'a*=smoothstep(0.,.02,depth);if(hasSelection==1){if(emphasis==0u)a*=.45;else c=mix(c,vec3(1.),.25);} color=vec4(c,a);return;}',
     'if(n.y<0.) n=-n;',
     'float h=clamp((pos.y-elevation.x)/max(elevation.y-elevation.x,1.),0.,1.);',
     'vec3 albedo=mix(vec3(.43,.53,.46),vec3(.85,.84,.69),h); float shade=.52+.67*max(0.,dot(n,normalize(vec3(-.48,.77,-.42))));',
@@ -417,14 +418,16 @@ function createGPU() {
   }
   function land(bytes) {
     const n = scene.points;
-    if (bytes.byteLength !== 16 * n + 12 * scene.triangles + 8 * (scene.coast_edges + scene.channel_edges))
+    const packedNormals = scene.terrain_normals === 'snorm8x3';
+    if (bytes.byteLength !== (packedNormals ? 19 : 16) * n + 12 * scene.triangles + 8 * (scene.coast_edges + scene.channel_edges))
       throw Error('地形索引长度不符');
     positions = new Float32Array(bytes, 0, 3 * n);
     triangles = new Uint32Array(bytes, positions.byteLength, 3 * scene.triangles);
     const edges = new Uint32Array(bytes, triangles.byteOffset + triangles.byteLength, 2 * scene.coast_edges);
     const channelEdges = new Uint32Array(bytes, edges.byteOffset + edges.byteLength, 2 * scene.channel_edges);
     owners = new Uint32Array(bytes, channelEdges.byteOffset + channelEdges.byteLength, n);
-    const terrain = buildCatchmentTerrain(positions, owners, triangles, scene.chunks, scene.catchments);
+    const sourceNormals = packedNormals ? new Int8Array(bytes, owners.byteOffset + owners.byteLength, 3*n) : null;
+    const terrain = buildCatchmentTerrain(positions, owners, triangles, scene.chunks, scene.catchments, sourceNormals);
     landRanges = terrain.ranges;
     catchmentBounds = terrain.bounds;
     labelPoints = Array.from(terrain.labelVertices, v =>
@@ -436,6 +439,11 @@ function createGPU() {
     const tagBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, tagBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, terrain.tags, gl.STATIC_DRAW);
+    const normalBuffer = packedNormals ? gl.createBuffer() : null;
+    if (normalBuffer) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, terrain.normals, gl.STATIC_DRAW);
+    }
     // 共用床面坐标，各自绑定三角形或线段的索引。D3D11 下在同一 VAO 上切换会把河网画成扇面。
     for (const [va, indices] of [[landVA, terrain.indices], [networkVA, channelEdges]]) {
       gl.bindVertexArray(va);
@@ -445,6 +453,11 @@ function createGPU() {
       gl.bindBuffer(gl.ARRAY_BUFFER, tagBuffer);
       gl.enableVertexAttribArray(4);
       gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, 0, 0);
+      if (normalBuffer) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer);
+        gl.enableVertexAttribArray(6);
+        gl.vertexAttribPointer(6, 3, gl.BYTE, true, 0, 0);
+      }
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
     }
@@ -598,8 +611,11 @@ function createGPU() {
       gl.uniform1i(uniform.classMask, shownClasses());
       gl.uniform1i(uniform.solidClasses, Number($('solid-classes').checked));
       gl.bindVertexArray(wetVA);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(-1.0, -1.0);
       for (const t of chunks)
         if (t.water[1]) gl.drawArrays(gl.TRIANGLES, ...t.water);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     }
     gl.depthMask(true);
     gl.bindVertexArray(null);

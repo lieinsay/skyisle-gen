@@ -2,7 +2,7 @@
 
 // 三角面的三个源顶点各拥有水平面积的三分之一。只在跨分水岭的面上，
 // 用边中点和重心沿原床面切出三个角区，让着色、点击和源面积使用同一条边界。
-function buildCatchmentTerrain(xyz, owners, triangles, chunks, regions) {
+function buildCatchmentTerrain(xyz, owners, triangles, chunks, regions, sourceNormals = null) {
   const count=regions.length;
   const neighbors = Array.from({length: count + 1}, () => new Set());
   const bounds = Array.from({length: count + 1}, () => [
@@ -31,6 +31,8 @@ function buildCatchmentTerrain(xyz, owners, triangles, chunks, regions) {
   const n = owners.length;
   const points = divided ? new Float32Array(xyz.length + 27 * divided) : xyz;
   if (divided) points.set(xyz);
+  const normals = sourceNormals && divided ? new Int8Array(points.length) : sourceNormals;
+  if (sourceNormals && divided) normals.set(sourceNormals);
   const tags = new Uint32Array(n + 9 * divided);
   function register(vertex, id) {
     if (!id || id > count) throw Error('床面顶点缺少有效流域编号');
@@ -61,6 +63,13 @@ function buildCatchmentTerrain(xyz, owners, triangles, chunks, regions) {
           points[next*3+k] = (x+y)/2;
           points[(next+1)*3+k] = (xyz[a*3+k]+xyz[b*3+k]+xyz[c*3+k])/3;
           points[(next+2)*3+k] = (x+z)/2;
+          // 分区新顶点按原三角形的重心权重插值，片元统一归一化。
+          if (normals) {
+            const nu = normals[u*3+k], nv = normals[v*3+k], nw = normals[w*3+k];
+            normals[next*3+k] = Math.round((nu+nv)/2);
+            normals[(next+1)*3+k] = Math.round((nu+nv+nw)/3);
+            normals[(next+2)*3+k] = Math.round((nu+nw)/2);
+          }
         }
         for (let j = 0; j < 3; j++) register(next+j, owners[u]);
         indices.set([u,next,next+1,u,next+1,next+2], written);
@@ -78,5 +87,5 @@ function buildCatchmentTerrain(xyz, owners, triangles, chunks, regions) {
     const squared=dx*dx+dz*dz;
     if (squared<distance[id]) {distance[id]=squared; labelVertices[id]=i;}
   }
-  return {points, tags, indices, ranges, bounds, labelVertices};
+  return {points, normals, tags, indices, ranges, bounds, labelVertices};
 }

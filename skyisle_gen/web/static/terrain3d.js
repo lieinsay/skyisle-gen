@@ -533,7 +533,8 @@ function createGPU() {
     vSoil = aSoilWt.x * (1.0 - uSoilPeel);
     vHardHint = float((aMeta >> 12u) & 1u);
     // 侧壁三个高度环共享顶点，不能用三角形最后一个顶点的岩性覆盖整张面。
-    vWallRock = uPass==1 ? vec4(uMatColors[int(min(aMeta,11u))],float(aMeta==9u)) : vec4(0.);
+    uint lith = uPass == 1 ? aMeta : (aMeta >> 8u) & 15u;
+    vWallRock = vec4(uMatColors[int(min(lith,11u))],float(lith==9u));
     vBlend = aBlend;
     vMeta = aMeta;
     vec3 d = p - uEye;
@@ -575,7 +576,7 @@ function createGPU() {
   out vec4 fragColor;
 
   uniform int uPass, uTheme, uClassMask, uCavMask, uSolidClasses, uShowContours, uCutActive, uSelectedCav, uExplodedTop;
-  uniform float uOpacity, uSoilPeel, uOriginY, uContourStep;
+  uniform float uOpacity, uSoilPeel, uOriginY, uContourStep, uDistance;
   uniform vec2 uElevRange, uCutOrigin, uCutNormal;
   uniform vec3 uLandformColors[9];
   uniform vec2 uWindow;
@@ -706,7 +707,8 @@ function createGPU() {
         albedo = c;
       }
     } else if (uTheme == 1) {
-      vec3 rockCol = uMatColors[int(min(rockMat, 11u))];
+      // 只有显式选择纯色分类时才使用离散岩性，其余视图插值岩性颜色。
+      vec3 rockCol = uSolidClasses == 1 ? uMatColors[int(min(rockMat, 11u))] : vWallRock.rgb;
       if (uSoilPeel > 0.5) {
         albedo = rockCol;
       } else if (uSolidClasses == 1) {
@@ -719,9 +721,9 @@ function createGPU() {
       }
     } else if (uTheme == 2) {
       float s = clamp(vSoil / 4.2, 0.0, 1.0);
-      albedo = vSoil < 0.06 ? vec3(0.52, 0.55, 0.62) :
-               (s < 0.35 ? mix(vec3(0.55, 0.74, 0.56), vec3(0.86, 0.78, 0.44), s / 0.35) :
-                           mix(vec3(0.86, 0.78, 0.44), vec3(0.72, 0.42, 0.20), (s - 0.35) / 0.65));
+      vec3 soil = s < 0.35 ? mix(vec3(0.55, 0.74, 0.56), vec3(0.86, 0.78, 0.44), s / 0.35) :
+                             mix(vec3(0.86, 0.78, 0.44), vec3(0.72, 0.42, 0.20), (s - 0.35) / 0.65);
+      albedo = mix(vec3(0.52, 0.55, 0.62), soil, smoothstep(0.035, 0.085, vSoil));
     } else if (uTheme == 3) {
       albedo = mix(vec3(0.42,0.72,0.49), vec3(0.86,0.69,0.38), smoothstep(5.0,20.0,slopeDeg));
       albedo = mix(albedo, vec3(0.76,0.42,0.36), smoothstep(20.0,35.0,slopeDeg));
@@ -750,7 +752,9 @@ function createGPU() {
       float v = (vOrigY + uOriginY) / uContourStep;
       float w = fwidth(v);
       float dist = abs(fract(v + 0.5) - 0.5);
-      iso = (1.0 - smoothstep(0.0, max(w * 1.15, 0.004), dist)) * (1.0 - smoothstep(0.24, 0.68, w));
+      float scale = smoothstep(70., 300., uDistance);
+      float width = max(w * mix(1.5, 1.15, scale), mix(.0004, .004, scale));
+      iso = (1. - smoothstep(0., width, dist)) * (1. - smoothstep(.24, .68, w)) * mix(.42, 1., scale);
     }
     fragColor = vec4(albedo * shade * (1.0 - 0.24 * iso), uOpacity * windowAlpha);
   }`;
@@ -905,7 +909,7 @@ function createGPU() {
     'uEye', 'uRight', 'uUp', 'uBack', 'uLens', 'uClip', 'uSoilPeel', 'uLayerShiftY',
     'uPass', 'uTheme', 'uClassMask', 'uCavMask', 'uSolidClasses', 'uShowContours',
     'uCutActive', 'uSelectedCav', 'uExplodedTop',
-    'uOpacity', 'uOriginY', 'uContourStep', 'uElevRange', 'uCutOrigin', 'uCutNormal',
+    'uOpacity', 'uOriginY', 'uContourStep', 'uDistance', 'uElevRange', 'uCutOrigin', 'uCutNormal',
     'uLandformColors', 'uMatColors', 'uWindow', 'uMouth',
   ].map(k => [k, gl.getUniformLocation(progSolid, k)]));
 
@@ -1328,6 +1332,7 @@ function createGPU() {
       gl.uniform1f(uSolid.uOpacity, opacity);
       gl.uniform1f(uSolid.uOriginY, scene.origin[1]);
       gl.uniform1f(uSolid.uContourStep, contourStep);
+      gl.uniform1f(uSolid.uDistance, camera.distance);
       gl.uniform2f(uSolid.uElevRange,
           scene.surface_bounds[0][1] - scene.origin[1],
           scene.surface_bounds[1][1] - scene.origin[1]);

@@ -149,6 +149,13 @@ void bind_island_body(nb::module_& m) {
             if (b_own) { std::memcpy(p, self.vertex_catchment.data(), b_own); p += b_own; }
             return nb::bytes(reinterpret_cast<const char*>(buf.data()), buf.size());
         })
+        .def("export_water_normals", [](const WholeIslandBase3D& self) {
+            // 与地形台同一批实床解析法线。WebGL 归一化有符号字节，顶点索引不变。
+            std::vector<int8_t> normals(self.normals_f32.size());
+            std::transform(self.normals_f32.begin(), self.normals_f32.end(), normals.begin(),
+                [](float f) { return int8_t(std::lround(127.f * std::clamp(f, -1.f, 1.f))); });
+            return nb::bytes(reinterpret_cast<const char*>(normals.data()), normals.size());
+        })
         .def("export_terrain3d_surface_bytes", [](const WholeIslandBase3D& self) {
             // 地形与地下 3D 透视地表二进制包（FORMAT = 2，含 C++ 连续成因过渡场 vertex_blend_f32）：
             //   rel_xyz_f32 [3*N*4] + soil_wt_f32 [2*N*4] + normals_f32 [3*N*4] + vertex_meta [N*4] +

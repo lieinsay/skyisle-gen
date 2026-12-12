@@ -302,6 +302,11 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
     else:
         with gzip.open(terrain, "wb", compresslevel=1) as gz:
             gz.write(bytes(base.export_water_terrain_bytes()))
+            # 旧版水系台的前缀与索引保持不变。ZIB1 床面在流域编号后附每点三个有符号字节。
+            normals = base.export_water_normals()
+            if len(normals) != 3 * meta["points"]:
+                raise ValueError("地形解析法线数量与床面不符")
+            gz.write(normals)
 
     chunks = []
     catchments = [dict(c) for c in meta["catchments"]]
@@ -321,6 +326,7 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
             **selection,
             source="整岛三维连续底子（ZIB1 贴线网格床面）",
             body3d=True,
+            terrain_normals="snorm8x3",
             missing=["moment_stage", "moment_volume", "moment_flow", "moment_m3", "moment_return_m3s"],
             origin=meta["origin"],
             bounds=meta["surface_bounds"],
@@ -385,6 +391,7 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
         **selection,
         source=f"{prov_label}（ZIB1 {zib_mb:.2f} MB）",
         body3d=True,
+        terrain_normals="snorm8x3",
         bed_view=bed_view,
         missing=[],
         origin=meta["origin"],
