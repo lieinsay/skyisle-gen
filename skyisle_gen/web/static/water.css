@@ -16,6 +16,24 @@
 }
 
 #terrain-review { margin-left: auto; }
+#profile-tools > div, .profile-head, #profile-key {display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+#profile-tools button {padding:4px 9px;font-size:13px}
+#profile-tools button[aria-pressed=true] {color:var(--aqua);border-color:var(--aqua)}
+#profile-tools label {display:block;margin-top:8px;color:var(--muted);font-size:13px}
+#profile-panel {position:absolute;left:14px;right:14px;bottom:46px;z-index:2;background:#122226f5;
+  padding:10px 14px;border:1px solid #537376;border-radius:8px;box-shadow:0 6px 26px #0005}
+#profile-key {font-size:12px;gap:12px;margin-left:auto}
+#profile-panel strong {font-size:13px}
+#profile-close {padding:0 8px;font-size:18px;margin-left:6px}
+#profile-chart {display:block;width:100%;height:clamp(130px,22vh,230px);cursor:crosshair;touch-action:none}
+#profile-reading {min-height:20px;color:var(--muted);font-variant-numeric:tabular-nums;font-size:12px}
+#model.measuring {cursor:crosshair}
+@media(max-width:900px){
+  #profile-panel {left:6px;right:6px;bottom:6px;padding:5px 8px}
+  #profile-chart {height:115px}
+  #profile-key {order:3;gap:7px;margin:0}
+  #profile-close {margin-left:auto}
+}
 #review-days {display:flex;flex-wrap:wrap;gap:.45rem;margin-bottom:.5rem}
 #review-days a {color:var(--aqua);border:1px solid var(--border);border-radius:.4rem;padding:.25rem .55rem;text-decoration:none}
 #review-days a[aria-current] {border-color:var(--aqua)}

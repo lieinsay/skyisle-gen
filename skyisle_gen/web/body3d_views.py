@@ -654,6 +654,86 @@ class Terrain3DViews:
         body, base, meta, _ms, zinfo, _zp = RUNTIME.get_or_load(ctx, self.catalog, node, island, self.cache)
         return ctx, body, base, meta, zinfo, node
 
+    def water_profile(self, q: dict) -> dict:
+        """同一组世界坐标取原始结构基岩、实床与多个历日的连续水面。"""
+        ctx, body, _base, _meta, info, node = self._resolve_body(q)
+        year, day, seconds = int(q.get("year", 0)), int(q.get("day", 85)), float(q.get("seconds", 27000))
+        mode = q["profile"]
+        if not np.isfinite(seconds) or mode not in ("along", "across", "line"):
+            raise ValueError("请指定剖面方式和有效时刻")
+        start = np.array([float(q["x"]), float(q["z"])])
+        if not np.isfinite(start).all():
+            raise ValueError("测点无效")
+        rid = None
+        labels = []
+
+        def linear(a, b):
+            length = np.linalg.norm(b-a)
+            if not np.isfinite(length) or length > 1.e6:
+                raise ValueError("测线超出岛体范围")
+            return np.linspace(a, b, 1 + max(1, min(4096, int(np.ceil(length/.5)))))
+
+        def lake_line(lid, end):
+            path = body.lake_profile_path(lid, *end)
+            return np.vstack([linear(np.array(a), np.array(b))[1:] for a, b in zip(path, path[1:])])
+
+        if mode == "line":
+            xy = linear(start, np.array([float(q["x1"]), float(q["z1"])]))
+        else:
+            data = body.summary()
+            reaches = data["reaches"]
+            if not reaches:
+                raise ValueError("当前岛没有已登记的河段")
+            sample = body.sample_surface(*start)
+            rid = sample["reach_id"]
+            if rid < 0:
+                rid = min(range(len(reaches)), key=lambda i:
+                          np.min(np.sum((reaches[i]["stations"][:, :2]-start)**2, axis=1)))
+            r = reaches[rid]
+            stations = r["stations"]
+            idx = np.argmin(np.sum((stations[:, :2]-start)**2, axis=1))
+            arc = r["sections"][:, 0]
+            s = sample["reach_s_m"] if sample["reach_id"] == rid else arc[idx]
+            axis = body.river_axis(rid, np.array([s], dtype=float))[0]
+            if mode == "across":
+                offset = axis[2:] * max(25., 1.25 * r["sections"][idx, 2])
+                xy = linear(axis[:2]-offset, axis[:2]+offset)
+                labels.append((len(xy)//2, "深泓"))
+            else:
+                # 默认观察当前河段的前后 250 m。临近入湖口或出湖口时延至湖心。
+                left, right = max(0., s-250), min(arc[-1], s+250)
+                if q.get("whole") == "1":
+                    left, right = 0., arc[-1]
+                chain = np.linspace(left, right, 1 + min(8192, int(np.ceil((right-left)/.5))))
+                xy = body.river_axis(rid, chain)[:, :2].copy()
+                shift = 0
+                lid = r["from_lake"]
+                if lid >= 0 and left == 0.:
+                    lake = data["lakes"][lid]
+                    lead = lake_line(lid, xy[0])[::-1]
+                    shift = len(lead)
+                    xy = np.vstack((lead, xy))
+                    labels.append((0, f"湖 {lid} 中心"))
+                    labels.append((shift+int(np.argmin(abs(chain-lake["outlet_crest_s_m"]))), "溢口"))
+                labels.append((shift+int(np.argmin(abs(chain-s))), "选点"))
+                lid = r["into_lake"]
+                if lid >= 0 and right == arc[-1]:
+                    tail = lake_line(lid, xy[-1])
+                    xy = np.vstack((xy, tail))
+                    labels.append((len(xy)-1, f"湖 {lid} 中心"))
+        dist = np.r_[0., np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+        if dist[-1] < .1:
+            raise ValueError("两端点过近，请重新拉线")
+        stages = {}
+        for d in dict.fromkeys((72, 85, 94, day)):
+            state, _, source = water_at_date(ctx, info, body, node, year, d, seconds)
+            values = body.water_profile(xy, state)
+            stages[d] = [round(float(h), 4) if depth > 0. else None for h, depth in values[:, 2:]]
+        return dict(reach=rid, profile=mode, day=day, year=year, seconds=seconds, source=source,
+                    dist=np.round(dist, 3).tolist(), points=np.round(xy, 3).tolist(),
+                    rock=np.round(values[:, 0], 4).tolist(), bed=np.round(values[:, 1], 4).tolist(),
+                    stages=stages, labels=labels)
+
     def section(self, q: dict) -> dict:
         ctx, body, _base, _meta, zinfo, node = self._resolve_body(q)
         x0, z0, x1, z1 = (float(q[k]) for k in ("x0", "z0", "x1", "z1"))

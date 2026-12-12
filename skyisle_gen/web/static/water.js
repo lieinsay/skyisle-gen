@@ -130,6 +130,7 @@ function sceneURL() {
 }
 function fit() {
   reviewIndex = -1;
+  waterProfile.focus(null);
   for (const button of $('review-stations').children) button.setAttribute('aria-pressed', 'false');
   $('bank-tools').hidden = true;
   $('review-reading').textContent = '';
@@ -346,7 +347,7 @@ function createGPU() {
     '#version 300 es', 'precision highp float; precision highp int;',
     'in vec3 pos; centroid in vec3 membership; centroid in float depth, lakeDepth; flat in uint emphasis, kind, regionTag, tier; out vec4 color; uniform int classMask, colorBasins, otherAreas, showMinor; uniform highp uint activeBasin;',
     'in vec3 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
-    'void main(){float change=fwidth(depth);vec3 n=normalize(cross(dFdx(pos),dFdy(pos)));vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || (layer==0 && dot(delta,cutDirection)>focusRadius*.07)))discard;',
+    'void main(){float change=fwidth(depth);vec3 n=normalize(cross(dFdx(pos),dFdy(pos)));vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || dot(delta,cutDirection)>focusRadius*.07))discard;',
     'bool filtered=activeBasin!=0u || otherAreas==1; if(layer==2){if(filtered && membership.x<0.)discard; color=vec4(.84,.82,.56,.58);return;}',
     'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
     'vec3 w=abs(membership);int corner=w.x>=w.y && w.x>=w.z ? 0 : w.y>=w.z ? 1 : 2; if(filtered && membership[corner]<0.)discard;',
@@ -658,7 +659,7 @@ function createGPU() {
         const w=1-u-v, corner=w>=u && w>=v ? 0 : u>=v ? 1 : 2;
         const catchment = water ? wetTags[i+corner] >>> 3 : owners[triangles[i+corner]];
         const point = add(basis.eye, mul(ray, t));
-        if (!insideFocus(point[0], point[2], !water)) continue;
+        if (!insideFocus(point[0], point[2])) continue;
         if (water) {
           const depth = w*p[a+3]+u*p[b+3]+v*p[c+3];
           if (depth<=0 || (activeCatchment>0 && catchment!==activeCatchment) ||
@@ -809,11 +810,12 @@ function draw() {
   gpu.drawShore();
   drawLines();
   drawCatchmentLabels();
+  waterProfile.overlay();
   if (activeCatchment>0) {
     const region=scene.catchments[activeCatchment-1];
     tag(project(region.outlet), region.number ? regionName(region)+'出口' : '所点区域排水出口', '#ffca77', false, true);
   }
-  if (probe && $('show-surface').checked) tag(project(probe.point), '水面取样', '#b6f6ff', false, true);
+  if (probe && insideFocus(probe.point[0],probe.point[2]) && $('show-surface').checked) tag(project(probe.point), '水面取样', '#b6f6ff', false, true);
   $('cutaway').hidden = !(selected && Math.abs(camera.pitch) <= .50);
   const metres = 95 * camera.distance / basis.focal, base = 10 ** Math.floor(Math.log10(metres));
   const unit = ([5, 2, 1].find(x => x * base <= metres) ?? 1) * base;
@@ -871,6 +873,7 @@ function pick(x, y) {
 }
 async function inspectWater(sample) {
   probe = sample;
+  waterProfile.focus(sample.point);
   redraw();
   $('probe').hidden = false;
   const connected =
@@ -917,6 +920,7 @@ canvas.addEventListener('pointerdown', e => {
   if (!scene || ![0, 1, 2].includes(e.button) || pointers.size >= 2) return;
   e.preventDefault();
   canvas.focus({preventScroll: true});
+  if (waterProfile.down(e)) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, [e.clientX, e.clientY]);
   if (pointers.size === 1) {
@@ -928,6 +932,7 @@ canvas.addEventListener('pointerdown', e => {
   }
 });
 canvas.addEventListener('pointermove', e => {
+  if (waterProfile.move(e)) return;
   const last = pointers.get(e.pointerId);
   if (!last) return;
   const p = [e.clientX, e.clientY];
@@ -952,7 +957,7 @@ canvas.addEventListener('pointermove', e => {
   }
 });
 canvas.addEventListener('pointerup', e => {
-  if (!pointers.has(e.pointerId)) return;
+  if (waterProfile.up(e) || !pointers.has(e.pointerId)) return;
   pointers.delete(e.pointerId);
   if (!moved && !panDrag) {
     const r = canvas.getBoundingClientRect();
@@ -961,6 +966,7 @@ canvas.addEventListener('pointerup', e => {
     sceneURL();
 });
 canvas.addEventListener('pointercancel', e => {
+  waterProfile.cancel();
   pointers.delete(e.pointerId);
   moved = true;
 });
@@ -1055,9 +1061,10 @@ async function request(url) {
 function installScene(next, resetCamera) {
   if (next.format !== 8) throw Error('当前端口仍在运行旧版服务，请打开新版水系调试台。');
   scene = next;
+  waterProfile.install();
   if (scene.body3d) {
     waterClasses[3] = $('class-3-name').textContent = '暴雨山溪';
-    $('wet-note').textContent = '水面三角形至少一角水深达到 8 厘米，岸边沿水深渐减至零。浅雨洼与坡面湿痕由游戏地表材质表现。';
+    $('wet-note').textContent = '连通水域内有一处深达 8 厘米即保留整片水面，岸线取实床与水面的交线。浅雨洼与坡面湿痕由游戏地表材质表现。';
     if (resetCamera) $('show-surface').checked = params.get('bare') !== '1';
     if (scene.survey) showWaterSurvey(scene.survey, true);
     if (reviewIndex >= 0) showStationReading(scene.review_points[reviewIndex]);
@@ -1115,6 +1122,7 @@ function focusStation(index, above = false) {
   selectPipe(null, false);
   if (scene.body3d) selectCatchment(0);
   reviewIndex = index;
+  waterProfile.focus([p.x, p.bed_m, p.z]);
   bankAbove = above && !!p.bank_camera;
   for (const [i, button] of Array.from($('review-stations').children).entries())
     button.setAttribute('aria-pressed', String(i===index));

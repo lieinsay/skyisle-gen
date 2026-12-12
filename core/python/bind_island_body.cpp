@@ -398,6 +398,8 @@ void bind_island_body(nb::module_& m) {
             }
             return nb::make_tuple(std::move(st), ms);
         }, "weather"_a, "day"_a, "seconds"_a = 27000.0)
+        .def("lake_profile_path", &lake_profile_path, "lake"_a, "x"_a, "z"_a,
+             nb::call_guard<nb::gil_scoped_release>())
         .def("river_axis", [](const IslandBody3D& self, int id, ArrD1 arc) {
             const auto& reach = self.reaches.at(id);
             const size_t n = arc.shape(0);

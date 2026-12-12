@@ -178,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send((STATIC / "index.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/island.html":
                 self._send((STATIC / "island.html").read_bytes(), "text/html; charset=utf-8")
-            elif p in ("/water.html", "/water.js", "/water-catchments.js", "/water-calendar.js", "/water.css",
+            elif p in ("/water.html", "/water.js", "/water-catchments.js", "/water-calendar.js", "/water-profile.js", "/water.css",
                        "/terrain3d.html", "/terrain3d.js", "/terrain3d.css"):
                 mime = {".html":"text/html", ".js":"application/javascript", ".css":"text/css"}
                 f = STATIC / p[1:]
@@ -231,6 +231,8 @@ class Handler(BaseHTTPRequestHandler):
             elif p == "/api/island/water/asset":
                 path = self.app.water.asset(q["view"], q["part"])
                 self._water_file(path, "application/octet-stream", compressed=True)
+            elif p == "/api/island/water/profile":
+                self._json(self.app.terrain3d.water_profile(q))
             elif p == "/api/island/water/cell":
                 self._json(self.app.water.cell(q["view"], int(q["cell"]), int(q["body"]) if "body" in q else None))
             elif p == "/town.html":

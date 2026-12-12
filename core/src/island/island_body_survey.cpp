@@ -24,6 +24,40 @@ RiverAxisPoint sample_river_axis(const ContinuousReach& reach, double s) {
     return {x, z, nx, nz, j, t};
 }
 
+std::vector<std::array<double, 2>> lake_profile_path(const IslandBody3D& body, int lake, double x, double z) {
+    using Point = std::array<double,2>;
+    const auto& lk = body.lakes.at(lake);
+    if (!std::isfinite(x) || !std::isfinite(z) || x<lk.west-256 || x>lk.east+256 ||
+        z<lk.north-256 || z>lk.south+256) throw std::invalid_argument("invalid lake profile endpoint");
+    const Point a{x,z}, b{lk.cx,lk.cz};
+    auto length = [](Point p, Point q) { return std::hypot(p[0]-q[0],p[1]-q[1]); };
+    auto depth = [&](Point p) { return lk.spill_m-body.sample_hydraulic_surface(p[0],p[1]).ground_y; };
+    // 按天然岸线以下两端较浅的一端约束通路。回放各种天气时保持同一条线。
+    const double shallow = .5 * std::min(depth(a), depth(b));
+    auto clear = [&](Point p, Point q) {
+        const int n = int(std::ceil(length(p,q)/.5));
+        for (int i=1; i<n; ++i) {
+            const double t = double(i)/n;
+            if (depth({p[0]+t*(q[0]-p[0]),p[1]+t*(q[1]-p[1])}) < shallow) return false;
+        }
+        return true;
+    };
+    if (shallow > 0. && !clear(a,b)) {
+        std::vector<std::pair<double,size_t>> options;
+        for (size_t j=0; j<lk.core_pts.size(); ++j) {
+            const auto p = lk.core_pts[j];
+            if (depth(p)>=shallow) options.emplace_back(length(a,p)+length(p,b),j);
+        }
+        std::sort(options.begin(),options.end());
+        for (const auto& option : options) {
+            const auto p = lk.core_pts[option.second];
+            if (clear(a,p) && clear(p,b)) return {a,p,b};
+        }
+    }
+    // 不能证实存在更深通路时保留直线，交给多日实测显示实际干段。
+    return {a,b};
+}
+
 namespace {
 
 struct Sample {
