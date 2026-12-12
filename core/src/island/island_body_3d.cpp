@@ -25,10 +25,7 @@ namespace skyisle::island {
 
 namespace lake_storage {
 void rebuild_lake_access(ContinuousLake& lake, double fine_step, const std::function<double(double, double)>& ground);
-double sample_lake_access(const ContinuousLake& lake, double x, double z);
-double sample_lake_spill_loss(const ContinuousLake& lake, double x, double z);
 bool outside_lake_basin(const ContinuousLake& lake, double x, double z);
-double lake_surface_stage(double stage, double ground, double head, double crest);
 }  // namespace lake_storage
 
 

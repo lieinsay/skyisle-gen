@@ -178,6 +178,14 @@ struct ContinuousLake {
     std::vector<std::vector<std::array<double, 2>>> shore_loops; // 溢口等高线非凸光滑岸线环集合（含湖湾与湖心岛岸线）
 };
 
+// 供地表材质复用既有的湖盆可达水头和越槛损失。精确水面和交互仍由
+// evaluate_continuous_water 按实际床面与阻水脊求解。
+namespace lake_storage {
+double sample_lake_access(const ContinuousLake& lake, double x, double z);
+double sample_lake_spill_loss(const ContinuousLake& lake, double x, double z);
+double lake_surface_stage(double stage, double ground, double head, double crest);
+}  // namespace lake_storage
+
 // 天然地下三维空间骨架（溶洞/暗河、断层矿脉裂隙、浮石骨架巨洞）
 struct SubsurfaceNode {
     double x = 0.0, y = 0.0, z = 0.0;  // 腔体中心三维世界坐标（m）
