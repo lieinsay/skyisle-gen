@@ -37,6 +37,7 @@ function hexToRgb01(hex) {
 let scene = null, sceneToken = null, gpu = null;
 let width = 1, height = 1, frameReq = 0, basis = null;
 let activeStation = -1, selectedCavity = null, probeMarker = null;
+let portalView=null;
 let hotspotCursor = new Array(9).fill(0);
 let cavityCycleIdx = 0;
 
@@ -98,6 +99,8 @@ const cutState = {
   lineWorld: null,
   timer: 0,
   reqSeq: 0,
+  section: null,
+  frameNext: false,
 };
 
 const camera = {
@@ -126,7 +129,12 @@ function updateBasis() {
     range = Math.max(range, Math.min(...toOutside)+80);
   }
   const lens = range / camera.distance;
-  basis = {right, up, back, range, lens, eye: add(camera.target, mul(back, range)), focal: height*lens/(2*tangent)};
+  // 在相机目标高程附近沿世界 Y 轴作一次缩放。投影、封口、地表、洞体与拾取共享逆变换。
+  const factor = cutState.mode && !cutState.pickingAB ? Number($('vertical').value) : 1;
+  const scaleY=(v,k)=>[v[0],v[1]*k,v[2]];
+  const rayBack=scaleY(back,1/factor), rayUp=scaleY(up,1/factor);
+  basis = {right, up:scaleY(up,factor), back:scaleY(back,factor), rayBack, rayUp,
+           range, lens, eye:add(camera.target,mul(rayBack,range)), focal:height*lens/(2*tangent)};
 }
 
 function project(p) {
@@ -135,6 +143,7 @@ function project(p) {
 }
 
 function visible(chunk) {
+  if (cutState.mode) return true;
   const d = sub(chunk.center, basis.eye), z = -dot(d, basis.back), r = chunk.radius + strataState.explodeGap * 2.2;
   const horiz = tangent * width / height;
   return z + r > 0 &&
@@ -196,10 +205,45 @@ function cavityMask() {
   return m;
 }
 
+function faceWall() {
+  if (!cutState.mode || !cutState.lineWorld || cutState.pickingAB) return;
+  const [x,z,u,v]=cutState.lineWorld;
+  const [nx,nz]=cutState.normalXZ;
+  const section=cutState.section;
+  const lo=section?.y_min ?? scene.full_bounds[0][1];
+  const hi=section?.y_max ?? scene.full_bounds[1][1];
+  const factor=Number($('vertical').value);
+  camera.pitch=0;
+  camera.yaw=Math.atan2(nx,nz);
+  camera.mode='正对剖面';
+  if (selectedCavity) {
+    camera.target=[...selectedCavity.center];
+    const span=Math.max(selectedCavity.max_span_m,selectedCavity.vertical_extent_m||0);
+    camera.distance=Math.max(95,3.2*span*factor);
+  } else {
+    camera.target=[(x+u)*.5,(lo+hi)*.5,(z+v)*.5];
+    camera.distance=.565*Math.max(Math.hypot(u-x,v-z)*height/width,(hi-lo)*factor)/tangent;
+  }
+  redraw();
+}
+
 function updateCutGeometry(fetchWall = true) {
   if (!scene) return;
   const mode = Number($('cut-mode').value);
+  if (mode!==cutState.mode) cutState.frameNext=!!mode;
   cutState.mode = mode;
+  if (fetchWall) {
+    clearTimeout(cutState.timer);
+    ++cutState.reqSeq;
+    cutState.section=null;
+    gpu?.clearCutWall();
+  }
+  if (!mode) {
+    $('vertical').value='1';
+    cutState.pickingAB=false;
+    cutState.lineWorld=null;
+  }
+  $('scale-mode').textContent = mode ? '剖面 · 垂向 '+$('vertical').value+'×' : '真实厚度 1∶1';
   $('cut-controls').hidden = mode === 0;
   $('cut-slider-wrap').hidden = mode === 3;
   $('cut-pick-ab').hidden = mode !== 3;
@@ -237,12 +281,12 @@ function updateCutGeometry(fetchWall = true) {
     cutState.originXZ = [0.5 * (ax + bx) - scene.origin[0], 0.5 * (az + bz) - scene.origin[2]];
     cutState.normalXZ = [nx, nz];
     cutState.lineWorld = [ax, az, bx, bz];
-    $('cut-status').textContent = cutState.pickingAB ? '请在岛上依次单击 A、B 两点…' : `A–B 剖面长 ${fmt(len, 0)} m`;
+    $('cut-status').textContent = (selectedCavity ? '局部高程窗口 · ' : '') + `A–B 剖面长 ${fmt(len, 0)} m`;
   }
 
   redraw();
   if (fetchWall && cutState.lineWorld) {
-    clearTimeout(cutState.timer);
+    if (cutState.frameNext) faceWall();
     cutState.timer = setTimeout(fetchSectionWall, 90);
   }
 }
@@ -259,18 +303,27 @@ async function fetchSectionWall() {
     year: query.get('year'), day: query.get('day'), seconds: query.get('seconds'),
     x0: x0.toFixed(2), z0: z0.toFixed(2),
     x1: x1.toFixed(2), z1: z1.toFixed(2),
-    nx: '512', ny: '260',
+    nx: '1200', ny: '600',
   });
+  // 聚焦洞厅时用同样数量的岩柱与采样点解析近景，避免把数千米岩柱的像素直接放大。
+  if (selectedCavity) {
+    const half=Math.max(60,2*selectedCavity.max_span_m,2*(selectedCavity.vertical_extent_m||0));
+    q.set('y_min',selectedCavity.center[1]-half);
+    q.set('y_max',selectedCavity.center[1]+half);
+  }
   try {
     const res = await fetch('/api/island/terrain3d/section?' + q);
-    if (!res.ok || seq !== cutState.reqSeq || cutState.mode === 0) return;
+    if (seq!==cutState.reqSeq || !cutState.mode) return;
+    if (!res.ok) throw Error(res.statusText);
     const sec = await res.json();
     if (seq !== cutState.reqSeq || cutState.mode === 0) return;
     gpu?.uploadCutWall(sec);
-    draw2DSectionPreview(sec);
+    cutState.section=sec;
+    if (cutState.frameNext) faceWall();
+    cutState.frameNext=false;
     redraw();
   } catch (e) {
-    console.warn('剖面采样失败', e);
+    if (seq===cutState.reqSeq) $('cut-status').textContent='剖面采样失败 · '+e.message;
   }
 }
 
@@ -285,54 +338,133 @@ function decodeRLE(rle, total) {
   return out;
 }
 
-function draw2DSectionPreview(sec) {
-  const cv = $('section-preview');
-  const ctx = cv.getContext('2d');
-  const W = cv.width, H = cv.height;
-  ctx.fillStyle = '#0d181b';
-  ctx.fillRect(0, 0, W, H);
-  const nx = sec.nx, ny = sec.ny;
-  const mats = decodeRLE(sec.mat_rle, nx * ny);
-  const sats = decodeRLE(sec.sat_rle, nx * ny);
-
-  const pal = scene.materials.map(m => hexToRgb01(m.color).map(c => Math.round(c * 255)));
-  const off = document.createElement('canvas');
-  off.width = nx; off.height = ny;
-  const octx = off.getContext('2d');
-  const img = octx.createImageData(nx, ny);
-  const px = img.data;
-  for (let i = 0; i < nx * ny; i++) {
-    const m = mats[i];
-    if (m === 0) { px[i * 4 + 3] = 0; continue; }
-    const rgb = pal[m] || [150, 150, 150];
-    const sat = sats[i] && m !== 10 && m !== 11;
-    px[i * 4 + 0] = sat ? Math.round(rgb[0] * 0.78 + 18) : rgb[0];
-    px[i * 4 + 1] = sat ? Math.round(rgb[1] * 0.86 + 30) : rgb[1];
-    px[i * 4 + 2] = sat ? Math.round(rgb[2] * 0.92 + 42) : rgb[2];
-    px[i * 4 + 3] = 255;
+// 同一张按实测材质栅格和地下实体交线绘制的剖面供 3D 封口和预览共用。
+function sectionSheet(sec, mesh) {
+  const {nx,ny}=sec;
+  const mats=decodeRLE(sec.mat_rle,nx*ny);
+  const sats=decodeRLE(sec.sat_rle,nx*ny);
+  const palette=scene.materials.map(m=>hexToRgb01(m.color).map(v=>Math.round(255*v)));
+  palette[4]=[212,211,176];
+  palette[5]=[104,135,153];
+  palette[6]=[78,97,115];
+  palette[7]=[72,138,108];
+  palette[8]=[245,137,55];
+  palette[9]=[155,137,121];
+  palette[10]=[27,32,48];
+  palette[11]=[40,163,221];
+  const cells=document.createElement('canvas');
+  cells.width=nx; cells.height=ny;
+  const raster=cells.getContext('2d');
+  const img=raster.createImageData(nx,ny);
+  for(let i=0;i<mats.length;i++) {
+    const m=mats[i];
+    if(!m) continue;
+    const color=palette[m];
+    const edge=i>=nx && mats[i-nx] && mats[i-nx]!==m;
+    const lit=edge && m!==8 && m<10 ? .69 : 1.;
+    for(let k=0;k<3;k++) img.data[4*i+k]=lit*color[k]+(sats[i] && m<8 ? [-8,1,9][k] : 0);
+    img.data[4*i+3]=255;
   }
-  octx.putImageData(img, 0, 0);
-  const padL = 36, padR = 8, padT = 12, padB = 18;
-  ctx.drawImage(off, padL, padT, W - padL - padR, H - padT - padB);
-
-  ctx.strokeStyle = '#5ef2e8';
-  ctx.lineWidth = 1.2;
-  ctx.setLineDash([4, 3]);
-  ctx.beginPath();
-  for (let i = 0; i < nx; i++) {
-    const wy = sec.water_table_y[i];
-    const sx = padL + (i / Math.max(1, nx - 1)) * (W - padL - padR);
-    const sy = padT + (1 - (wy - sec.y_min) / Math.max(1, sec.y_max - sec.y_min)) * (H - padT - padB);
-    i === 0 ? ctx.moveTo(sx, sy) : ctx.lineTo(sx, sy);
+  raster.putImageData(img,0,0);
+  const sheet=document.createElement('canvas');
+  const w=sheet.width=2*nx,h=sheet.height=3*ny;
+  const ctx=sheet.getContext('2d');
+  ctx.drawImage(cells,0,0,w,h);
+  const yAt=y=>h*(sec.y_max-y)/(sec.y_max-sec.y_min);
+  function profile(values,color,stroke,dash=[]) {
+    ctx.strokeStyle=color;
+    ctx.lineWidth=stroke;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let active=false;
+    for(let i=0;i<nx;i++) {
+      if (sec.bottom_y[i]>=sec.ground_y[i] || values[i]===null) { active=false; continue; }
+      const x=w*i/(nx-1), y=yAt(values[i]);
+      if(active) ctx.lineTo(x,y); else ctx.moveTo(x,y);
+      active=true;
+    }
+    ctx.stroke();
   }
-  ctx.stroke();
+  profile(sec.rock_y,'#f7e2a0',2);
+  profile(sec.sed_base_y,'#2b3940',2.5);
+  profile(sec.gabbro_base_y,'#202e36',2);
+  profile(sec.skel_top_y,'#353336',2.5);
+  profile(sec.surface_water_y,'#72caff',4);
+  profile(sec.water_table_y,'#153852',6,[15,9]);
+  profile(sec.water_table_y,'#55fff5',3.5,[15,9]);
   ctx.setLineDash([]);
+  // 局部封口直接描地质点查的空腔边界，支洞交汇处只画并集外沿。
+  // 全岛薄脉与洞道可能小于一个采样格，另以三维网格和平面的交线补记。
+  const local=!!selectedCavity;
+  if(local) {
+    const wall=new Path2D(), vein=new Path2D(), pool=new Path2D();
+    const mark=(a,b,x,y,u,v)=>{
+      if (a===b || !(a===8 || b===8 || a>=10 || b>=10)) return;
+      const line=a>=10 && b>=10 ? pool : a>=10 || b>=10 ? wall : vein;
+      line.moveTo(x,y); line.lineTo(u,v);
+    };
+    for(let i=0;i<mats.length;i++) {
+      const x=i%nx,y=Math.floor(i/nx);
+      if(x && mats[i]!==mats[i-1]) mark(mats[i],mats[i-1],2*x,3*y,2*x,3*(y+1));
+      if(y && mats[i]!==mats[i-nx]) mark(mats[i],mats[i-nx],2*x,3*y,2*(x+1),3*y);
+    }
+    ctx.lineCap='round';
+    ctx.lineWidth=2;
+    for(const [line,color] of [[wall,'#ffdf86'],[vein,'#ffbd74'],[pool,'#56d4fd']]) {
+      ctx.strokeStyle=color; ctx.stroke(line);
+    }
+  }
+  // 记录截面内的网格交线数量，便于核对全岛视图上的细小目标。
+  if(mesh) {
+    const {p,t,m}=mesh;
+    const [x0,z0,x1,z1]=sec.line;
+    const dx=(x1-x0)/sec.length_m,dz=(z1-z0)/sec.length_m;
+    const distance=new Float64Array(m.length), axis=new Float64Array(m.length);
+    for(let i=0;i<m.length;i++) {
+      const x=p[i*3]+scene.origin[0]-x0, z=p[i*3+2]+scene.origin[2]-z0;
+      distance[i]=dx*z-dz*x;
+      axis[i]=(dx*x+dz*z)*w/sec.length_m;
+    }
+    const lines=[new Path2D(),new Path2D(),new Path2D(),new Path2D()];
+    const count=[0,0,0,0];
+    for(let i=0;i<t.length;i+=3) {
+      const group=(m[t[i]]>>20)&1 ? 3 : (m[t[i]]>>16)&15;
+      const line=lines[group];
+      let moved=false;
+      for(let j=0;j<3;j++) {
+        const a=t[i+j],b=t[i+(j+1)%3];
+        const da=distance[a],db=distance[b];
+        if((da<0)===(db<0)) continue;
+        const f=da/(da-db);
+        const x=axis[a]+f*(axis[b]-axis[a]),y=yAt(scene.origin[1]+p[3*a+1]*(1-f)+p[3*b+1]*f);
+        if(moved) { line.lineTo(x,y); if(x>=0 && x<=w && y>=0 && y<=h) count[group]++; }
+        else line.moveTo(x,y);
+        moved=true;
+      }
+    }
+    ctx.lineJoin='round';
+    ctx.lineCap='round';
+    if (!local) for(let i=0;i<lines.length;i++) {
+      ctx.strokeStyle=['#ffdf86','#ff933b','#f8d997','#3bbff6'][i];
+      ctx.lineWidth=i===3 ? 3.5 : 2.6;
+      ctx.stroke(lines[i]);
+    }
+    sec.intersections=count;
+  }
+  return sheet;
+}
 
-  ctx.fillStyle = '#b9cac8';
-  ctx.font = '10.5px "Microsoft YaHei", sans-serif';
-  ctx.fillText(`${Math.round(sec.y_max)}m`, 3, padT + 8);
-  ctx.fillText(`${Math.round(sec.y_min)}m`, 3, H - padB);
-  ctx.fillText(`水平长 ${(sec.length_m / 1000).toFixed(2)} km · C++求值 ${sec.eval_ms} ms`, padL, H - 4);
+function draw2DSectionPreview(sec, sheet) {
+  const cv=$('section-preview'), ctx=cv.getContext('2d');
+  const w=cv.width,h=cv.height;
+  ctx.fillStyle='#0d181b';
+  ctx.fillRect(0,0,w,h);
+  ctx.drawImage(sheet,72,18,w-90,h-66);
+  ctx.fillStyle='#cfe0de';
+  ctx.font='19px "Microsoft YaHei",sans-serif';
+  ctx.fillText(Math.round(sec.y_max)+' m',3,30);
+  ctx.fillText(Math.round(sec.y_min)+' m',3,h-46);
+  ctx.fillText('水平长 '+fmt(sec.length_m/1000,2)+' km　·　原高程　·　'+fmt(sec.eval_ms,0)+' ms',72,h-12);
 }
 
 function createGPU() {
@@ -407,16 +539,21 @@ function createGPU() {
 
   const pumice = `
   float pore(vec3 p) {
-    vec3 h = fract(floor(p)*vec3(.1031,.11369,.13787));
-    h += dot(h,h.yzx+19.19);
-    vec3 q=fract(p)-.5+.48*(fract((h.xxy+h.yzz)*h.zyx)-.5);
-    float aa = max(.035,length(fwidth(p)));
-    return (1.-smoothstep(.17,.22+aa,length(q)))*(1.-smoothstep(.16,.78,aa));
+    // 岩肋方向上的错动和不等径气孔，远景按像素足迹滤去亚像素孔隙。
+    p += .24*sin(p.yzx*1.37+p.zxy*.7);
+    vec3 h=fract(floor(p)*vec3(.1031,.11369,.13787));
+    h+=dot(h,h.yzx+19.19);
+    vec3 seed=fract((h.xxy+h.yzz)*h.zyx);
+    vec3 q=fract(p)-.5+.54*(seed-.5);
+    float r=.07+.14*fract(dot(seed,vec3(11.,7.,3.)));
+    float aa=max(.025,.42*length(fwidth(p)));
+    return (1.-smoothstep(r*.58,r+aa,length(q)))*(1.-smoothstep(.06,.33,aa));
   }
   float pumiceLight(vec3 p) {
-    float fold = p.y + 24.*sin(.009*p.x+.004*p.z) + 9.*cos(.019*p.z);
+    float fold=p.y+24.*sin(.009*p.x+.004*p.z)+9.*cos(.019*p.z);
     float ribs=sin(.037*fold)*(1.-smoothstep(.7,3.,fwidth(.037*fold)));
-    return 1.+.10*ribs-.28*pore(p/38.)-.32*pore(p/5.5)-.24*pore(p/.95);
+    vec3 q=vec3(.8*p.x-.6*p.z,fold,.6*p.x+.8*p.z);
+    return 1.+.08*ribs-.18*pore(q/38.)-.20*pore(q/5.5)-.12*pore(q/.95);
   }`;
 
   const fsSolid = `#version 300 es
@@ -437,6 +574,7 @@ function createGPU() {
   uniform vec2 uElevRange, uCutOrigin, uCutNormal;
   uniform vec3 uLandformColors[9];
   uniform vec2 uWindow;
+  uniform vec3 uMouth;
   ${pumice}
   uniform vec3 uMatColors[12];
   uniform vec3 uEye;
@@ -449,7 +587,15 @@ function createGPU() {
     float windowAlpha = 1.;
     if (uWindow.x>0.) {
       vec2 r=(gl_FragCoord.xy-.5*uWindow)/uWindow;
-      windowAlpha=mix(.12,1.,smoothstep(.32,.52,length(r)));
+      windowAlpha=uMouth.z>0. ? mix(.05,1.,smoothstep(.78,1.02,length(vPos.xz-uMouth.xy)/uMouth.z))
+                              : mix(.12,1.,smoothstep(.32,.52,length(r)));
+    }
+    if (uPass==6) {
+      if (vSoil<=.005) discard;
+      float coverage=1.-smoothstep(24.,31.5,length(vPos.xz-uMouth.xy));
+      vec3 water=mix(vec3(.32,.83,.83),vec3(.02,.29,.53),1.-exp(-.56*vSoil));
+      fragColor=vec4(water,coverage*(.36+.46*(1.-exp(-vSoil))));
+      return;
     }
     if (uPass == 4) {
       fragColor = vec4(0.32, 0.86, 0.90, 0.78);
@@ -480,13 +626,16 @@ function createGPU() {
 
       vec3 N = normalize(vNorm);
       vec3 V = normalize(uEye - vPos);
+      // 只在聚焦透视时揭开朝向视点的洞顶，保留背壁、河床和当日水带。
+      if (uWindow.x>0. && cavKind==0u && isWater==0u && dot(N,V)>.24) discard;
       float rim = pow(1.0 - clamp(abs(dot(V, N)), 0.0, 1.0), 2.2);
       float lit = 0.45 + 0.55 * abs(dot(N, normalize(vec3(-0.42, 0.80, -0.42))));
       vec3 baseCol = isWater == 1u ? vec3(0.18, 0.76, 0.96) :
-                     (cavKind == 0u ? vec3(0.32, 0.85, 0.78) :
+                     (cavKind == 0u ? vec3(0.61, 0.72, 0.62) :
                       cavKind == 1u ? vec3(0.94, 0.56, 0.16) : vec3(0.68, 0.56, 0.88));
       if (cavKind==2u) baseCol *= pumiceLight(vPos);
       vec3 col = baseCol * lit + baseCol * rim * 0.36;
+      if (isWater==1u) col=vec3(.08,.68,.98);
       if (int(cavId) == uSelectedCav) {
         col += vec3(.08,.065,.04) * rim;
       }
@@ -622,7 +771,7 @@ function createGPU() {
   void main() {
     vec4 c = texture(uWallTex, vUV);
     if (c.a < 0.1) discard;
-    fragColor = vec4(c.rgb, 0.98);
+    fragColor = vec4(c.rgb, 1.0);
   }`;
 
   // 整岛五层实心三维地质层体着色器（顶盖 / 底盖 / 外圈断崖封口侧壁统一渲染，支持垂直爆炸与半透明围岩透视）
@@ -680,6 +829,7 @@ function createGPU() {
   out vec4 fragColor;
 
   uniform int uLayerIdx, uCapKind, uCutActive, uShowContours;
+  uniform vec4 uBeds;
   uniform float uAlpha, uOriginY, uContourStep;
   ${pumice}
   uniform vec2 uCutOrigin, uCutNormal;
@@ -702,8 +852,9 @@ function createGPU() {
     } else if (uLayerIdx == 1) {
       // 海相硬石灰岩与软泥灰岩真实褶皱互层韵律条带（直接还原 strat_top_y 与当前深度的海相旋回）
       float depthFromStrat = vAux.x - vOrigY;
-      float band = 0.5 + 0.5 * sin(depthFromStrat * 0.14);
-      col = mix(uMatColors[4], uMatColors[5], smoothstep(0.32, 0.68, band));
+      float period = max(.001,uBeds.y+uBeds.z);
+      float bed = mod(depthFromStrat-uBeds.x+uBeds.w,period);
+      col = depthFromStrat<uBeds.x || bed<uBeds.y ? uMatColors[4] : uMatColors[5];
       if (vOrigY < vAux.y) {
         col = mix(col, vec3(0.24, 0.68, 0.78), 0.14);
       }
@@ -749,7 +900,7 @@ function createGPU() {
     'uPass', 'uTheme', 'uClassMask', 'uCavMask', 'uSolidClasses', 'uShowContours',
     'uCutActive', 'uSelectedCav', 'uExplodedTop',
     'uOpacity', 'uOriginY', 'uContourStep', 'uElevRange', 'uCutOrigin', 'uCutNormal',
-    'uLandformColors', 'uMatColors', 'uWindow',
+    'uLandformColors', 'uMatColors', 'uWindow', 'uMouth',
   ].map(k => [k, gl.getUniformLocation(progSolid, k)]));
 
   const uWall = Object.fromEntries([
@@ -758,7 +909,7 @@ function createGPU() {
 
   const uStrata = Object.fromEntries([
     'uEye', 'uRight', 'uUp', 'uBack', 'uLens', 'uClip',
-    'uLayerIdx', 'uCapKind', 'uShiftY', 'uMinimum', 'uCutActive', 'uShowContours',
+    'uLayerIdx', 'uCapKind', 'uShiftY', 'uMinimum', 'uBeds', 'uCutActive', 'uShowContours',
     'uAlpha', 'uOriginY', 'uContourStep', 'uCutOrigin', 'uCutNormal', 'uMatColors',
   ].map(k => [k, gl.getUniformLocation(progStrata, k)]));
 
@@ -768,6 +919,32 @@ function createGPU() {
   const cavityVA = gl.createVertexArray();
   const wtVA = gl.createVertexArray();
   const breaklineVA = gl.createVertexArray();
+  const poolVA=gl.createVertexArray(), poolVB=gl.createBuffer(), poolIB=gl.createBuffer();
+  let poolCount=0;
+  function uploadPortal(data,center) {
+    const {steps:n,step_m:step,bed,depths}=data;
+    const vertices=new Float32Array(n*n*4),indices=[];
+    const [x,,z]=sub(center,scene.origin);
+    for(let i=0;i<n*n;i++) {
+      const col=i%n,row=Math.floor(i/n);
+      const depth=depths[i];
+      vertices[4*i]=x+(col-(n-1)*.5)*step;
+      vertices[4*i+1]=bed[i]-scene.origin[1]+Math.max(0,depth);
+      vertices[4*i+2]=z+(row-(n-1)*.5)*step;
+      vertices[4*i+3]=depth;
+      if(col && row && Math.max(depth,depths[i-1],depths[i-n],depths[i-n-1])>.005)
+        indices.push(i-n-1,i-1,i,i-n-1,i,i-n);
+    }
+    gl.bindVertexArray(poolVA);
+    gl.bindBuffer(gl.ARRAY_BUFFER,poolVB);
+    gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,3,gl.FLOAT,false,16,0);
+    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1,1,gl.FLOAT,false,16,12);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,poolIB);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(indices),gl.DYNAMIC_DRAW);
+    poolCount=indices.length;
+    gl.bindVertexArray(null);
+  }
   const wallVA = gl.createVertexArray();
   const wallVB = gl.createBuffer();
   const wallTex = gl.createTexture();
@@ -775,6 +952,19 @@ function createGPU() {
   const strataRimVA = gl.createVertexArray();
 
   let surfaceReady = false, subReady = false, wallReady = false, strataReady = false;
+  let undergroundMesh=null;
+  function updateStreamEdges(flow) {
+    if (!undergroundMesh || !flow?.stream_edges?.length) return;
+    const {p,stream,buffer}=undergroundMesh;
+    if (2*flow.stream_edges.length!==stream.length) throw Error('当日暗河断面与地下网格数量不一致');
+    for (let i=0;i<stream.length;i++) {
+      const edge=flow.stream_edges[i>>1];
+      for(let j=0;j<3;j++) p[stream[i]*3+j]=edge[(i%2)*3+j]-scene.origin[j];
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+    gl.bufferSubData(gl.ARRAY_BUFFER,0,p);
+    redraw();
+  }
   let positions = null, soilWt = null, vertexMeta = null, vertexBlend = null, triangles = null;
   let strataXZ = null, strataY = null, strataTris = null, strataRimVertCount = 0;
 
@@ -895,10 +1085,20 @@ function createGPU() {
     const cNrm = new Float32Array(buffer, off, 3 * nc); off += cNrm.byteLength;
     const cMeta = new Uint32Array(buffer, off, nc); off += cMeta.byteLength;
     const cTri = new Uint32Array(buffer, off, 3 * tc); off += cTri.byteLength;
+    const stream=[];
+    for(let i=0;i<nc;i++) {
+      if(cMeta[i] & (1<<20)) stream.push(i);
+      const cv=scene.cavities[cMeta[i]&65535];
+      if(scene.subsurface_network && cv?.kind===0 && cv.mouthRadius==null) {
+        cv.mouthRadius=Math.hypot(cPos[i*3]+scene.origin[0]-cv.inlet[0],cPos[i*3+2]+scene.origin[2]-cv.inlet[2]);
+      }
+    }
 
     if (nc > 0 && tc > 0) {
       gl.bindVertexArray(cavityVA);
-      const cpB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cpB); gl.bufferData(gl.ARRAY_BUFFER, cPos, gl.STATIC_DRAW);
+      const cpB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cpB); gl.bufferData(gl.ARRAY_BUFFER, cPos, gl.DYNAMIC_DRAW);
+      undergroundMesh={p:cPos,t:cTri,m:cMeta,stream,buffer:cpB};
+      updateStreamEdges(currentFlow);
       gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
       const cnB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, cnB); gl.bufferData(gl.ARRAY_BUFFER, cNrm, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 3, gl.FLOAT, false, 0, 0);
@@ -1009,46 +1209,16 @@ function createGPU() {
   }
 
   function uploadCutWall(sec) {
-    const nx = sec.nx, ny = sec.ny;
-    const mats = decodeRLE(sec.mat_rle, nx * ny);
-    const sats = decodeRLE(sec.sat_rle, nx * ny);
-    const pal = scene.materials.map(m => hexToRgb01(m.color).map(c => Math.round(c * 255)));
-
-    const rgba = new Uint8Array(nx * ny * 4);
-    const wallLit = 0.86 + 0.16 * (cutState.normalXZ[0] * -0.48 + cutState.normalXZ[1] * -0.42);
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        const idx = j * nx + i;
-        const m = mats[idx];
-        if (m === 0) continue;
-        const rgb = pal[m] || [160, 160, 160];
-        const grain = 1.0 + (((i * 17 + j * 31) % 11) - 5) * 0.009;
-        const lit = m === 10 ? 0.42 : (m === 11 ? 1.06 : wallLit * grain);
-        let r = Math.min(255, Math.round(rgb[0] * lit));
-        let g = Math.min(255, Math.round(rgb[1] * lit));
-        let b = Math.min(255, Math.round(rgb[2] * lit));
-        if (j > 0 && mats[idx - nx] !== 0 && mats[idx - nx] !== m) {
-          r = Math.round(r * 0.58); g = Math.round(g * 0.58); b = Math.round(b * 0.58);
-        } else if (sats[idx] && m !== 10 && m !== 11) {
-          r = Math.round(r * 0.78 + 16);
-          g = Math.round(g * 0.86 + 28);
-          b = Math.min(255, Math.round(b * 0.94 + 44));
-        }
-        rgba[idx * 4 + 0] = r;
-        rgba[idx * 4 + 1] = g;
-        rgba[idx * 4 + 2] = b;
-        rgba[idx * 4 + 3] = 255;
-      }
-    }
-
+    const sheet=sectionSheet(sec,undergroundMesh);
+    draw2DSectionPreview(sec,sheet);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, wallTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, nx, ny, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, sheet);
 
     const [x0, z0, x1, z1] = sec.line;
     const ox = scene.origin[0], oy = scene.origin[1], oz = scene.origin[2];
@@ -1111,6 +1281,7 @@ function createGPU() {
     const clipA = (far + near) / (far - near), clipB = (-2 * far * near) / (far - near);
     const lensY = basis.lens / tangent, lensX = height / width * lensY;
     const windowOpen = selectedCavity && !cutState.mode && !isStrataModeActive();
+    const mouth=windowOpen && portalView && selectedCavity[portalView.side];
     const eyeRel = sub(basis.eye, scene.origin);
     const opacity = 1 - Number($('alpha').value) / 100;
     const peel = $('peel-soil').checked ? 1.0 : 0.0;
@@ -1144,6 +1315,8 @@ function createGPU() {
       gl.uniform1i(uSolid.uSelectedCav, selectedCavity ? selectedCavity.id : -1);
       gl.uniform1i(uSolid.uExplodedTop, (strataMode && strataState.explodeGap > 25) ? 1 : 0);
       gl.uniform2f(uSolid.uWindow, windowOpen ? canvas.width : 0, canvas.height);
+      if (mouth) gl.uniform3f(uSolid.uMouth,mouth[0]-scene.origin[0],mouth[2]-scene.origin[2],selectedCavity.mouthRadius||0);
+      else gl.uniform3f(uSolid.uMouth,0,0,0);
       gl.uniform1f(uSolid.uOpacity, opacity);
       gl.uniform1f(uSolid.uOriginY, scene.origin[1]);
       gl.uniform1f(uSolid.uContourStep, contourStep);
@@ -1167,6 +1340,7 @@ function createGPU() {
       gl.uniform2f(uStrata.uLens, lensX, lensY);
       gl.uniform2f(uStrata.uClip, clipA, clipB);
       gl.uniform1f(uStrata.uMinimum, strataState.magnify ? 120 : 0);
+      gl.uniform4fv(uStrata.uBeds,scene.sediment_beds_m || [0,1,0,0]);
       gl.uniform1i(uStrata.uCutActive, cutState.mode !== 0 ? 1 : 0);
       gl.uniform2fv(uStrata.uCutOrigin, cutState.originXZ);
       gl.uniform2fv(uStrata.uCutNormal, cutState.normalXZ);
@@ -1235,6 +1409,13 @@ function createGPU() {
         }
       }
 
+      if (mouth && portalView.ready && poolCount) {
+        gl.depthMask(false);
+        gl.uniform1i(uSolid.uPass,6);
+        gl.bindVertexArray(poolVA);
+        gl.drawElements(gl.TRIANGLES,poolCount,gl.UNSIGNED_INT,0);
+        gl.depthMask(true);
+      }
       if ($('show-channels').checked && scene.channel_edges > 0) {
         gl.uniform1i(uSolid.uPass, 4);
         gl.bindVertexArray(channelVA);
@@ -1303,13 +1484,15 @@ function createGPU() {
     gl.bindVertexArray(null);
   }
 
+  function pickRay(px,py) {
+    return add(mul(basis.rayBack,-1),add(mul(basis.right,(px-width/2)/basis.focal),
+        mul(basis.rayUp,(height/2-py)/basis.focal)));
+  }
+
   function raycastStrataColumn(px, py) {
     if (!strataReady || !strataXZ || !strataY || !strataTris) return null;
     const eye = sub(basis.eye, scene.origin);
-    const ray = add(
-        mul(basis.back, -1),
-        add(mul(basis.right, (px - width / 2) / basis.focal), mul(basis.up, (height / 2 - py) / basis.focal))
-    );
+    const ray = pickRay(px,py);
     const [rx, ry, rz] = ray;
     const shifts = isStrataModeActive() ? currentLayerShifts() : [0, 0, 0, 0, 0];
     let nearest = Infinity, hit = null;
@@ -1378,10 +1561,7 @@ function createGPU() {
     }
 
     const eye = sub(basis.eye, scene.origin);
-    const ray = add(
-        mul(basis.back, -1),
-        add(mul(basis.right, (px - width / 2) / basis.focal), mul(basis.up, (height / 2 - py) / basis.focal))
-    );
+    const ray = pickRay(px,py);
     const [rx, ry, rz] = ray;
     const peel = $('peel-soil').checked ? 1.0 : 0.0;
     let nearest = Infinity, hit = null;
@@ -1466,7 +1646,7 @@ function createGPU() {
   }
 
   return {
-    loadSurface, loadSubsurface, uploadCutWall, clearCutWall,
+    loadSurface, loadSubsurface, updateStreamEdges, uploadPortal, uploadCutWall, clearCutWall,
     render, raycastSurface, raycastStrataColumn,
   };
 }
@@ -1553,17 +1733,18 @@ function draw() {
 
   if (strataState.explodeGap >= 200 && scene.strata_layers) drawLayerLabels(shifts);
 
-  if (selectedCavity) {
+  if (selectedCavity && !cutState.mode) {
     const sY = selectedCavity.kind === 0 ? shifts[1] : (selectedCavity.kind === 1 ? shifts[2] : shifts[4]);
     const shiftPt = p => [p[0], p[1] + sY, p[2]];
     drawBadge(project(shiftPt(selectedCavity.center)), `#${selectedCavity.id} ${selectedCavity.kind_name}`, '#ffd17d', true);
-    if (selectedCavity.open_inlet) drawBadge(project(shiftPt(selectedCavity.inlet)), '落水洞口', '#ff9d78', false);
-    if (selectedCavity.open_outlet) drawBadge(project(shiftPt(selectedCavity.outlet)), '返泉/天窗出口', '#7cf2e4', false);
+    const level=(side)=>portalView?.ready && portalView.side===side ? ' · 水深 '+fmt(portalView.depth,2)+' m' : '';
+    if (selectedCavity.open_inlet) drawBadge(project(shiftPt(selectedCavity.inlet)), '落水洞口'+level('inlet'), '#ff9d78', false);
+    if (selectedCavity.open_outlet) drawBadge(project(shiftPt(selectedCavity.outlet)), '返泉口'+level('outlet'), '#7cf2e4', false);
   }
   if (probeMarker) {
     drawBadge(project(probeMarker.visualWorld || probeMarker.world), probeMarker.label, '#8ef5ea', true);
   }
-  if (cutState.mode === 3 && cutState.ptA) {
+  if ((cutState.mode === 3 || cutState.pickingAB) && cutState.ptA) {
     drawBadge(project([cutState.ptA[0], scene.origin[1], cutState.ptA[1]]), '剖面起点 A', '#ffbe6b', true);
     if (cutState.ptB) drawBadge(project([cutState.ptB[0], scene.origin[1], cutState.ptB[1]]), '剖面终点 B', '#ffbe6b', false);
   }
@@ -1603,10 +1784,8 @@ function zoom(mult) {
 function focusStation(idx) {
   const p = scene?.review_points?.[idx];
   if (!p) return;
+  applyStrataPreset('intact');
   activeStation = idx;
-  selectedCavity = null;
-  $('cavity-detail').hidden = true;
-  $('cavity-select').value = '';
   camera.target = [p.x, p.bed_m, p.z];
   camera.distance = Math.max(80, p.span_m / (2 * tangent * Math.min(1, width / height)));
   camera.pitch = 0.62;
@@ -1621,6 +1800,9 @@ function focusLandformHotspot(lfId) {
   if (!scene) return;
   const list = scene.hotspots.filter(h => h.landform === lfId);
   if (!list.length) return;
+  applyStrataPreset('intact');
+  activeStation=-1;
+  syncCrossLinks();
   const cb = $('lf-cb-' + lfId);
   if (cb && !cb.checked) { cb.checked = true; updateAllLandformsBtn(); }
   const h = list[hotspotCursor[lfId] % list.length];
@@ -1639,6 +1821,7 @@ function selectCavity(id, fly = true) {
     activeStation=-1;
     syncCrossLinks();
   }
+  if (fly || id==null || id==='' || cutState.mode) portalView=null;
   selectedCavity = id == null || id === '' ? null : (scene.cavities.find(c => c.id === Number(id)) ?? null);
   $('cavity-select').value = selectedCavity ? String(selectedCavity.id) : '';
   $('cavity-detail').hidden = !selectedCavity;
@@ -1675,13 +1858,37 @@ function selectCavity(id, fly = true) {
   redraw();
 }
 
+async function loadPortal(side) {
+  if (!scene.subsurface_network || !selectedCavity) return;
+  const active=portalView={side,ready:false};
+  const q=new URLSearchParams(query);
+  q.set('view',sceneToken);
+  q.set('portal',selectedCavity.id);
+  q.set('side',side);
+  try {
+    const data=await (await request('/api/island/terrain3d/flow?'+q)).json();
+    if (portalView!==active) return;
+    gpu.uploadPortal(data,selectedCavity[side]);
+    active.ready=true;
+    active.depth=Math.max(0,data.depths[Math.floor(data.depths.length/2)]);
+    $('cav-note').textContent='洞口局部实床水深 '+fmt(active.depth,2)+' m · 点击“回到地下体”可查看廊道。';
+    redraw();
+  } catch(e) {
+    if (portalView===active) $('cav-note').textContent='局部水面读取失败 · '+e.message;
+  }
+}
+
 function focusPortal(key) {
   if (!selectedCavity) return;
-  const point = selectedCavity[key];
-  camera.target = [...point];
-  camera.pitch = .94;
-  camera.distance = 66;
-  camera.mode = key==='inlet' ? '落水洞' : '返泉口';
+  if (cutState.mode) {
+    $('cut-mode').value='0';
+    updateCutGeometry();
+  }
+  camera.target=[...selectedCavity[key]];
+  camera.pitch=.68;
+  camera.distance=66;
+  camera.mode=key==='inlet' ? '落水洞' : '返泉口';
+  loadPortal(key);
   redraw();
 }
 
@@ -1713,7 +1920,7 @@ function syncStrataUI() {
 }
 
 function applyStrataPreset(presetKey, reframe = false) {
-  if (cutState.mode) {
+  if (cutState.mode || cutState.pickingAB) {
     $('cut-mode').value='0';
     updateCutGeometry();
   }
@@ -1844,6 +2051,7 @@ function updateStrataHoverCard(sh) {
 
 async function inspectBorehole(hit) {
   const [wx, wy, wz] = hit.world;
+  const stamp=currentFlow;
   const visWorld = hit.visualWorld || hit.world;
   const lfInfo = hit.strataHit
       ? (scene.strata_layers?.[hit.strataHit.layerIdx] || {name: '三维地层'})
@@ -1863,17 +2071,19 @@ async function inspectBorehole(hit) {
       run: query.get('run'),
       node: query.get('node'),
       island: query.get('island'),
+      year:query.get('year'),day:query.get('day'),seconds:query.get('seconds'),
       x: wx.toFixed(2),
       z: wz.toFixed(2),
     });
-    const d = await (await fetch('/api/island/terrain3d/probe?' + q)).json();
+    const d = await (await request('/api/island/terrain3d/probe?' + q)).json();
+    if(probeMarker?.world!==hit.world || currentFlow!==stamp) return;
     if (!d.land || (hit.onCutWall && (wy > d.ground_y + 15 || wy < d.bottom_y - 15))) {
       probeMarker = null;
       redraw();
       $('probe-summary').textContent = '所点位置位于岛体轮廓之外，请点击岛屿地表、分层岩体或剖切墙内部。';
       return;
     }
-    const hitLayer = hit.onCutWall ? d.layers.find(ly => wy <= ly.top_y + 1 && wy >= ly.bot_y - 1) : null;
+    const hitLayer = hit.onCutWall ? d.layers.find(ly => wy <= ly.top_y + .005 && wy >= ly.bot_y - .005) : null;
     if (hitLayer) {
       probeMarker = {world: [wx, clamp(wy, d.bottom_y, d.ground_y), wz], label: `${hitLayer.name} · Y ${fmt(wy, 1)} m`};
       redraw();
@@ -2006,7 +2216,7 @@ let dragStart = null, moved = false, panDrag = false, lastHoverTime = 0;
 function pan(dx, dy) {
   updateBasis();
   const m = basis.range / basis.focal;
-  camera.target = add(camera.target, add(mul(basis.right, -dx * m), mul(basis.up, dy * m)));
+  camera.target = add(camera.target, add(mul(basis.right, -dx * m), mul(basis.rayUp, dy * m)));
   camera.mode = '自由';
   redraw();
 }
@@ -2072,7 +2282,7 @@ canvas.addEventListener('pointerup', e => {
     const r = canvas.getBoundingClientRect();
     const hit = gpu.raycastSurface(e.clientX - r.left, e.clientY - r.top);
     if (hit) {
-      if (cutState.mode === 3 && cutState.pickingAB) {
+      if (cutState.pickingAB) {
         if (!cutState.ptA || cutState.ptB) {
           cutState.ptA = [hit.world[0], hit.world[2]];
           cutState.ptB = null;
@@ -2080,7 +2290,13 @@ canvas.addEventListener('pointerup', e => {
           redraw();
         } else {
           cutState.ptB = [hit.world[0], hit.world[2]];
+          if (Math.hypot(...sub3From2(cutState.ptA,cutState.ptB)) < 1) {
+            cutState.ptB=null;
+            $('cut-status').textContent='A、B 至少相距 1 米，请重选 B';
+            return;
+          }
           cutState.pickingAB = false;
+          cutState.frameNext = true;
           updateCutGeometry(true);
         }
         return;
@@ -2096,7 +2312,12 @@ canvas.addEventListener('wheel', e => {
   zoom(Math.exp(clamp(e.deltaY, -250, 250) * 0.0017));
 }, {passive: false});
 
-$('fit').onclick = () => { selectCavity(null,false); fitWholeIsland(); redraw(); };
+$('fit').onclick = () => {
+  if (cutState.mode || cutState.pickingAB || selectedCavity) applyStrataPreset('intact');
+  fitWholeIsland();
+  redraw();
+};
+$('go-body').onclick=()=>{ if(selectedCavity) selectCavity(selectedCavity.id); };
 $('go-sink').onclick = () => focusPortal('inlet');
 $('go-spring').onclick = () => focusPortal('outlet');
 $('top').onclick = () => { camera.pitch = Math.PI / 2 - 0.005; camera.mode = '俯视'; redraw(); };
@@ -2164,10 +2385,33 @@ for (const id of ['show-bottom', 'show-cav-0', 'show-cav-1', 'show-cav-2', 'show
 }
 
 $('cut-mode').onchange = () => {
-  if (Number($('cut-mode').value) === 3) {
-    cutState.pickingAB = false;
-  }
+  const mode = $('cut-mode').value;
+  if (isStrataModeActive() || selectedCavity) applyStrataPreset('intact');
+  $('cut-mode').value=mode;
+  cutState.pickingAB=false;
   updateCutGeometry(true);
+  if (mode==='0') fitWholeIsland();
+};
+$('face-wall').onclick=faceWall;
+$('vertical').onchange=()=>{
+  $('scale-mode').textContent='剖面 · 垂向 '+$('vertical').value+'×';
+  faceWall();
+};
+$('section-preview').ondblclick=()=>$('section-preview').classList.toggle('large');
+$('cut-cavity').onclick=()=>{
+  if (!selectedCavity) return;
+  const [x,,z]=selectedCavity.center;
+  const span=Math.max(90,3*selectedCavity.max_span_m,3*(selectedCavity.vertical_extent_m||0));
+  const angle=selectedCavity.kind===0 ?
+      Math.atan2(selectedCavity.outlet[2]-selectedCavity.inlet[2],selectedCavity.outlet[0]-selectedCavity.inlet[0]) : 0;
+  const dx=span*Math.cos(angle),dz=span*Math.sin(angle);
+  $('cut-mode').value='3';
+  cutState.pickingAB=false;
+  cutState.ptA=[x-dx,z-dz];
+  cutState.ptB=[x+dx,z+dz];
+  cutState.frameNext=true;
+  updateCutGeometry();
+  selectCavity(selectedCavity.id,false);
 };
 $('cut-pos').oninput = () => {
   cutState.ratio = Number($('cut-pos').value) / 100;
@@ -2177,15 +2421,30 @@ $('cut-pos').oninput = () => {
 $('cut-flip').onclick = () => {
   cutState.flip *= -1;
   updateCutGeometry(false);
+  faceWall();
 };
 $('cut-pick-ab').onclick = () => {
+  selectCavity(null,false);
   cutState.pickingAB = true;
+  cutState.mode=0;
+  cutState.section=null;
+  clearTimeout(cutState.timer);
+  $('cutaway-badge').hidden=true;
+  $('scale-mode').textContent='选取 A、B · 真实厚度 1∶1';
+  cutState.lineWorld=null;
+  ++cutState.reqSeq;
+  gpu.clearCutWall();
+  fitWholeIsland();
+  camera.pitch=Math.PI*.49;
   cutState.ptA = null;
   cutState.ptB = null;
   $('cut-status').textContent = '请在三维岛体上依次单击 A、B 两点…';
   redraw();
 };
-$('cavity-select').onchange = () => selectCavity($('cavity-select').value, true);
+$('cavity-select').onchange = () => {
+  if ($('cavity-select').value==='') applyStrataPreset('intact',true);
+  else selectCavity($('cavity-select').value);
+};
 
 async function request(url) {
   const res = await fetch(url, {signal: AbortSignal.timeout(120000)});
@@ -2208,7 +2467,14 @@ async function setDate(next) {
   try {
     const flow=await (await request('/api/island/terrain3d/flow?'+q)).json();
     if (seq!==flowSeq) return;
+    gpu.updateStreamEdges(flow);
     currentFlow=flow;
+    if (probeMarker) {
+      probeMarker=null;
+      $('probe-metrics').hidden=true;
+      $('borehole-bars').replaceChildren();
+      $('probe-summary').textContent='岛历已更新，单击地表或剖面可重新钻探。';
+    }
     for (const k of ['year','day','seconds']) query.set(k,next.get(k));
     const url=new URL(location.href);
     for (const [k,value] of query) url.searchParams.set(k,value);
@@ -2217,6 +2483,7 @@ async function setDate(next) {
     $('calendar').title=flow.method;
     fillCalendar();
     if (selectedCavity) selectCavity(selectedCavity.id,false);
+    if (portalView) loadPortal(portalView.side);
     if (cutState.mode) updateCutGeometry(true);
     syncCrossLinks();
   } catch (e) {
@@ -2284,6 +2551,8 @@ async function start() {
   if (params.has('layer')) isolateLayer(Number(params.get('layer'))-1);
   if (params.has('cavity')) {
     selectCavity(params.get('cavity'));
+    if (params.get('section')==='1' && selectedCavity) $('cut-cavity').click();
+    else if (selectedCavity?.kind===0 && ['inlet','outlet'].includes(params.get('portal'))) focusPortal(params.get('portal'));
   }
   redraw();
 }

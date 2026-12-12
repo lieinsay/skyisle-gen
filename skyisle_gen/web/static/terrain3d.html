@@ -167,6 +167,11 @@
               <button id="cut-pick-ab" class="mini" hidden>重新点选 A-B</button>
               <span id="cut-status" class="muted"></span>
             </div>
+            <div class="cut-actions">
+              <button id="face-wall" class="mini">正对剖面</button>
+              <label>垂向夸张 <select id="vertical"><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+            </div>
+            <p class="section-key">青虚线为潜水面，橙色为矿脉，金边标出洞腔，蓝色为地下水。双击预览可放大或收起。</p>
             <canvas id="section-preview" width="900" height="360" aria-label="同步二维地质剖面图"></canvas>
           </div>
         </div>
@@ -203,8 +208,10 @@
             <div><dt id="flow-name">当刻分流与返泉</dt><dd id="cav-flow"></dd></div>
           </dl>
           <div class="cut-actions">
+            <button class="mini" id="go-body">回到地下体</button>
             <button class="mini" id="go-sink">落水漏斗</button>
             <button class="mini" id="go-spring">返泉潭</button>
+            <button class="mini" id="cut-cavity">过此处剖切</button>
           </div>
           <p id="cav-note" class="muted"></p>
         </div>
