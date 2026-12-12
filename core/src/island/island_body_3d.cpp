@@ -608,6 +608,30 @@ void recover_channel_hydraulics(ContinuousReach& r) {
     }
 }
 
+// 河口两岸放开后，将平直槽坡向两侧扩散到半个岸宽，受现有谷地范围限制。
+// 沿横断面对折线坡作移动平均，得到与内坡、未冲刷滩面相切的二次曲线。
+// 以三次过渡扣除原断面圆角的水平退距，保持内侧的高程与切线不变。
+double mouth_shoulder_cut(const RiverStation& st, double n, double side, double outer,
+                          double ground_gradient) {
+    const double span = std::min(.5 * side, outer);
+    if (span <= 0. || std::abs(n) >= span) return 0.;
+    const double ramp = bank_ramp(side, st.d_bf_m);
+    const double offset = .5 * side * ramp;
+    const double slope = st.d_max_m / (side * (1. - ramp));
+    if (3. * offset >= span) return 0.;
+    const double t = n / span;
+    const double shoulder = slope * (.25 * span * (1. - t) * (1. - t) - offset * smoothstep3(.5 * (1. - t)));
+    // 在岸肩两侧重新分配冲刷量。奇函数在等坡母床上的积分为零，端点处值与导数均为零。
+    // 上限由外侧冲刷深度非负且单调收束给出，保留受陡谷壁控制的岸坡。
+    const double bound = .25 * slope * (1. - 3. * offset / span);
+    const double roll = 1. - std::abs(t);
+    const double change = std::clamp(ground_gradient, -bound, bound) * n * roll * roll;
+    const double original = n < 0. ? st.d_max_m * (1. - bank_shape(1. + n / side, ramp)) : 0.;
+    // 谷壁离圆角过近时，在一个退距内平滑退回普通断面。
+    const double room = smoothstep3((span - 3. * offset) / offset);
+    return room * (shoulder + change - original);
+}
+
 void evaluate_channel_cross_profile(const RiverStation& st, double n_m,
                                     double hard_left, double hard_right, double endcap_side,
                                     double& bed_y_out, double& rock_bed_y_out,
@@ -3576,8 +3600,7 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
 
     double rgx = 0.0, rgz = 0.0, sgx = 0.0, sgz = 0.0;
     double rock_base = patch.eval(ctrl_rock_m, spacing_m, &rgx, &rgz);
-    const double soil_base = std::max(0.0, surface_details ? patch.eval(ctrl_soil_m, spacing_m, &sgx, &sgz)
-                                                         : patch.eval(ctrl_soil_m, spacing_m));
+    const double soil_base = std::max(0.0, patch.eval(ctrl_soil_m, spacing_m, &sgx, &sgz));
     const double alluv_base = surface_details
         ? std::clamp(patch.eval(ctrl_alluvium_m, spacing_m), 0.0, soil_base) : 0.0;
     out.strat_top_y = patch.eval(ctrl_strat_top_m, spacing_m);
@@ -3734,6 +3757,20 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
                 const double relief = (1.0 - valley) * (uncut_ground - bank_y);
                 ch_bed += relief;
                 ch_rock += relief;
+                // 冲刷在常年湖岸接触带展开，造床水深以外的上游河岸沿用普通冲淤断面。
+                if (reach.into_lake >= 0 && interp.d_max_m > 0. && bank_y < lake.spill_m + interp.d_max_m) {
+                    const double half = .5 * interp.w_bf_m;
+                    const double offset = .56 * half * interp.asymmetry * endcap_side;
+                    const double side = half + (bp.n < 0. ? offset : -offset);
+                    const double gradient = (dx * gz - dz * gx) / std::max(1.e-9, std::hypot(dx, dz));
+                    const double cut = mouth_shoulder_cut(interp, std::abs(bp.n) - half, side,
+                        .5 * interp.w_fp_m + 10. - half, bp.n < 0. ? -gradient : gradient);
+                    const double open = 1. - smoothstep3((bank_y - lake.spill_m) / interp.d_max_m);
+                    const double soft = 1. - (bp.n < 0. ? hard_right : hard_left);
+                    const double delta = cut * open * soft * endcap_side;
+                    ch_bed -= delta;
+                    ch_rock -= delta;
+                }
             }
             w_ch *= end_fade;
             cv_w *= end_fade;
