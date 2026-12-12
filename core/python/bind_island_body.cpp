@@ -123,6 +123,15 @@ void bind_island_body(nb::module_& m) {
         .def_ro("full_high", &WholeIslandBase3D::full_high)
         .def_ro("hard_cliff_tri_count", &WholeIslandBase3D::hard_cliff_tri_count)
         .def_ro("hard_cliff_area_m2", &WholeIslandBase3D::hard_cliff_area_m2)
+        .def("channel_samples", [](const WholeIslandBase3D& self) {
+            const size_t n = self.channel_edge_reach.size();
+            std::vector<int32_t> rows(n * 4);
+            for (size_t i=0; i<n; ++i) {
+                rows[4*i] = self.channel_edges[2*i]; rows[4*i+1] = self.channel_edges[2*i+1];
+                rows[4*i+2] = self.channel_edge_reach[i]; rows[4*i+3] = self.channel_edge_station[i];
+            }
+            return to_np(std::move(rows), {n, 4});
+        })
         .def("export_water_terrain_bytes", [](const WholeIslandBase3D& self) {
             // 逐字节对齐官方 water_view.py 的 terrain.gz 解压内容：
             //   rel_xyz_f32 [3*N*4] + triangles [3*T*4] + coast_edges [2*Ec*4] + channel_edges [2*Eh*4] + vertex_catchment [N*4]
@@ -389,6 +398,34 @@ void bind_island_body(nb::module_& m) {
             }
             return nb::make_tuple(std::move(st), ms);
         }, "weather"_a, "day"_a, "seconds"_a = 27000.0)
+        .def("river_axis", [](const IslandBody3D& self, int id, ArrD1 arc) {
+            const auto& reach = self.reaches.at(id);
+            const size_t n = arc.shape(0);
+            std::vector<double> rows(n * 4);
+            for (size_t i = 0; i < n; ++i) {
+                const auto p = sample_river_axis(reach, arc(i));
+                rows[i*4] = p.x; rows[i*4+1] = p.z; rows[i*4+2] = p.nx; rows[i*4+3] = p.nz;
+            }
+            return to_np(std::move(rows), {n, 4});
+        }, "reach"_a, "arc"_a)
+        .def("water_profile", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water) {
+            if (points.shape(1) != 2) throw std::invalid_argument("expected x,z pairs");
+            const size_t count = points.shape(0);
+            std::vector<double> rows(count * 4);
+            {
+                nb::gil_scoped_release release;
+                for (size_t i = 0; i < count; ++i) {
+                    const double x = points(i, 0), z = points(i, 1);
+                    if (!std::isfinite(x) || !std::isfinite(z)) throw std::invalid_argument("nonfinite profile");
+                    const auto s = self.sample_hydraulic_surface(x, z);
+                    const auto w = self.evaluate_continuous_water(x, z, s, water);
+                    double* row = rows.data() + i * 4;
+                    row[0] = s.original_rock_y; row[1] = s.ground_y;
+                    row[2] = w.first; row[3] = s.land ? w.second : -1.;
+                }
+            }
+            return to_np(std::move(rows), {count, 4});
+        }, "points"_a, "water"_a)
         .def("survey_rivers", [](const IslandBody3D& self, const WaterMomentState& water, double x, double z) {
             RiverSurvey survey;
             {
@@ -491,6 +528,8 @@ void bind_island_body(nb::module_& m) {
             d["bedrock_lith"] = int(s.bedrock_lith);
             d["zone"] = int(s.zone);
             d["reach_id"] = s.reach_id;
+            d["reach_s_m"] = s.reach_s_m;
+            d["reach_n_m"] = s.reach_n_m;
             d["lake_id"] = s.lake_id;
             return d;
         }, "x"_a, "z"_a)
@@ -748,6 +787,7 @@ void bind_island_body(nb::module_& m) {
                 sh.reserve(lk.shoreline.size() * 2);
                 for (const auto& p : lk.shoreline) { sh.push_back(p[0]); sh.push_back(p[1]); }
                 ld["shoreline"] = to_np(std::move(sh), {lk.shoreline.size(), 2});
+                ld["shore_loops"] = lk.shore_loops;
                 llist.append(ld);
             }
             d["lakes"] = llist;

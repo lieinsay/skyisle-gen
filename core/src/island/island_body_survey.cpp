@@ -5,6 +5,25 @@
 #include <stdexcept>
 
 namespace skyisle::island {
+
+RiverAxisPoint sample_river_axis(const ContinuousReach& reach, double s) {
+    if (reach.stations.size() < 2 || !std::isfinite(s)) throw std::invalid_argument("invalid river axis");
+    const auto& stations = reach.stations;
+    const auto next = std::lower_bound(stations.begin() + 1, stations.end(), s,
+        [](const RiverStation& a, double along) { return a.s_m < along; });
+    const size_t j = std::min(size_t(next - stations.begin()), stations.size() - 1);
+    const auto& a = stations[j-1];
+    const auto& b = stations[j];
+    const double t = std::clamp((s - a.s_m) / (b.s_m - a.s_m), 0., 1.);
+    const auto axis = river_curve(a, b, t);
+    const double len = std::max(1.e-9, std::hypot(axis.dx, axis.dz));
+    const double nx = -axis.dz / len, nz = axis.dx / len;
+    const double offset = .28 * (a.asymmetry + t*(b.asymmetry-a.asymmetry)) *
+                                (a.w_bf_m + t*(b.w_bf_m-a.w_bf_m));
+    const double x = axis.x + nx*offset, z = axis.z + nz*offset;
+    return {x, z, nx, nz, j, t};
+}
+
 namespace {
 
 struct Sample {
@@ -25,19 +44,7 @@ struct RiverSurveyor {
     }
 
     Sample thalweg(double s) const {
-        const auto& stations = body.reaches[reach].stations;
-        const auto next = std::lower_bound(stations.begin() + 1, stations.end(), s,
-            [](const RiverStation& a, double along) { return a.s_m < along; });
-        const size_t j = std::min(size_t(next - stations.begin()), stations.size() - 1);
-        const auto& a = stations[j-1];
-        const auto& b = stations[j];
-        const double t = std::clamp((s - a.s_m) / (b.s_m - a.s_m), 0., 1.);
-        const auto axis = river_curve(a, b, t);
-        const double len = std::max(1.e-9, std::hypot(axis.dx, axis.dz));
-        const double nx = -axis.dz / len, nz = axis.dx / len;
-        const double offset = .28 * (a.asymmetry + t*(b.asymmetry-a.asymmetry)) *
-                                    (a.w_bf_m + t*(b.w_bf_m-a.w_bf_m));
-        const double x = axis.x + nx*offset, z = axis.z + nz*offset;
+        const auto [x, z, nx, nz, j, t] = sample_river_axis(body.reaches[reach], s);
         const auto& q = water.reach_flow_m3s[reach];
         return {s, x, z, nx, nz, depth(x,z), q[j-1] + t*(q[j]-q[j-1])};
     }

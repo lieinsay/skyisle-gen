@@ -4,6 +4,14 @@
 
 namespace skyisle::island {
 
+struct RiverAxisPoint {
+    double x, z, nx, nz;
+    size_t next;
+    double fraction;
+};
+
+RiverAxisPoint sample_river_axis(const ContinuousReach& reach, double s);
+
 // 对天然水面点查，不以水力断面的估算宽度代替岸线。
 struct RiverSectionReading {
     int reach = -1;

@@ -1,5 +1,6 @@
 #include "skyisle/island/island_body_3d.hpp"
 #include "wet_triangle.hpp"
+#include "skyisle/island/island_body_survey.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -126,6 +127,7 @@ struct Pt2 {
 struct TriWork {
     int32_t a = 0, b = 0, c = 0;
     bool bad = false;
+    double right = 1.e20;
 };
 
 struct EKey {
@@ -189,11 +191,23 @@ std::vector<std::array<int32_t, 3>> cdt_tile(const std::vector<Pt2>& raw_pts,
     std::vector<std::pair<int32_t, int32_t>> poly;
     poly.reserve(64);
 
-    for (int32_t pi = 0; pi < n; ++pi) {
+    // 按 x 扫描。外接圆已完全落在扫描线左侧的面不再参与新点的空圆检验。
+    std::vector<int32_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return pts[a].x == pts[b].x ? a < b : pts[a].x < pts[b].x;
+    });
+    std::vector<std::array<int32_t, 3>> out;
+    out.reserve(size_t(n) * 2);
+    for (int32_t pi : order) {
         const Pt2& pt = pts[pi];
         poly.clear();
         for (auto& t : tris) {
-            if (t.bad) continue;
+            if (t.right < pt.x) {
+                t.bad = true;
+                if (t.a < n && t.b < n && t.c < n) out.push_back({t.a, t.b, t.c});
+                continue;
+            }
             if (in_cc_ccw(pts[t.a], pts[t.b], pts[t.c], pt)) {
                 t.bad = true;
                 poly.push_back({t.a, t.b});
@@ -221,11 +235,13 @@ std::vector<std::array<int32_t, 3>> cdt_tile(const std::vector<Pt2>& raw_pts,
             if (std::abs(a2) <= 1e-14) continue;
             if (a2 > 0.0) tris.push_back({e.first, e.second, pi, false});
             else tris.push_back({e.second, e.first, pi, false});
+            const auto& a = pts[e.first]; const auto& b = pts[e.second];
+            const double ax = a.x-pt.x, az = a.z-pt.z, bx = b.x-pt.x, bz = b.z-pt.z;
+            const double aa = ax*ax+az*az, bb = bx*bx+bz*bz;
+            const double dx = (aa*bz-bb*az) / (2.*a2), dz = (bb*ax-aa*bx) / (2.*a2);
+            tris.back().right = pt.x + dx + std::hypot(dx, dz) + 1.e-9;
         }
     }
-
-    std::vector<std::array<int32_t, 3>> out;
-    out.reserve(tris.size());
     for (const auto& t : tris) {
         if (t.a >= n || t.b >= n || t.c >= n) continue;
         out.push_back({t.a, t.b, t.c});
@@ -435,6 +451,40 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
     const int trows = std::max(1, int(std::ceil((domain_s - domain_n) / tile_m)));
     const int ntiles = trows * tcols;
 
+    // 在同一世界坐标掩码中圈定湖岸和进出水口。留两圈外接圆余量覆盖边界相交面。
+    const int stride = int(std::ceil((domain_e - domain_w) / 8.)) + 1;
+    const int lines = int(std::ceil((domain_s - domain_n) / 8.)) + 1;
+    std::vector<uint8_t> fine(size_t(stride) * lines);
+    auto mark = [&](double x, double z, double radius) {
+        const int u = int((x - domain_w) / 8.), v = int((z - domain_n) / 8.);
+        const int n = int(std::ceil(radius / 8.)) + 4;
+        for (int j = std::max(0, v-n); j <= std::min(lines-1, v+n); ++j)
+            for (int i = std::max(0, u-n); i <= std::min(stride-1, u+n); ++i)
+                if ((j-v)*(j-v)+(i-u)*(i-u) <= n*n) fine[size_t(j)*stride+i] = 1;
+    };
+    auto refined = [&](double x, double z) {
+        const int i = int((x-domain_w)/8.), j = int((z-domain_n)/8.);
+        return i >= 0 && i < stride && j >= 0 && j < lines && fine[size_t(j)*stride+i];
+    };
+    for (const auto& lake : lakes)
+        for (const auto& loop : lake.shore_loops)
+            for (const auto& p : loop) mark(p[0], p[1], 40.);
+    for (const auto& r : reaches) {
+        if (r.stations.empty()) continue;
+        if (r.from_lake >= 0) {
+            const auto& lk = lakes[r.from_lake];
+            mark(lk.outlet_x, lk.outlet_z, 150.);
+            mark(r.stations.front().x, r.stations.front().z, 150.);
+        }
+        if (r.into_lake >= 0) {
+            const auto& lake = lakes[r.into_lake];
+            for (auto i = r.stations.rbegin(); i != r.stations.rend(); ++i) {
+                mark(i->x, i->z, 150.);
+                if (i->z_orig > lake.spill_m) break;
+            }
+        }
+    }
+
     // 1. 汇集全岛统一世界特征线段（外海岸线、5 道河槽流线、非凸湖岸闭合环、硬岩山崖折线），按瓦片桶精确裁剪
     std::vector<std::vector<WorldFeatureSeg>> tile_segs(ntiles);
     auto register_seg = [&](const WorldFeatureSeg& seg) {
@@ -453,8 +503,7 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
 
     for (const auto& cs : extract_coastline_segments(*this)) register_seg(cs);
 
-    // 全河网统一 7 流线顺流护肩贴线条带（深泓 + 左右常流内槽边 + 左右平岸槽肩 + 左右干岸外扩护肩强约束边）：
-    // 把外部 30~58m 背景三角形 100% 阻隔在河槽以外，确保主河与支流在任何水位下岸线均圆顺无锯齿！
+    // 以连续样条深泓为中心，保留窄沟和急弯，不跳过隔站的转向。
     for (size_t r = 0; r < reaches.size(); ++r) {
         const auto& st = reaches[r].stations;
         if (st.size() < 2) continue;
@@ -466,10 +515,11 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
             bool has_prev = false;
             double px = 0.0, pz = 0.0;
             int32_t prev_sid = 0;
-            for (size_t i = 0; i < st.size(); ) {
+            for (size_t i = 0; i < st.size(); ++i) {
                 const auto& a = st[i];
-                const double nx = -a.tz, nz = a.tx;
-                const double hw = std::max(1.5, 0.5 * a.w_bf_m);
+                const auto axis = sample_river_axis(reaches[r], a.s_m);
+                const double nx = axis.nx, nz = axis.nz;
+                const double hw = .5 * a.w_bf_m;
                 const double asym = a.asymmetry * 0.56 * hw;
                 const double skirt = std::clamp(0.65 * hw, 3.2, 8.5);
                 double n_off = 0.0;
@@ -486,12 +536,18 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                 const double qz = quant32(a.z + nz * n_off);
                 if (has_prev && std::hypot(qx - px, qz - pz) > 0.30) {
                     const uint8_t constrain = (lane == 0 || lane >= 3) ? 1 : 0;
+                    if (lane == 0) {
+                        const auto mid = sample_river_axis(reaches[r], .5 * (st[i-1].s_m + a.s_m));
+                        if (std::hypot(mid.x-.5*(px+qx), mid.z-.5*(pz+qz)) > .1) {
+                            register_seg({px,pz,mid.x,mid.z,0,1,int32_t(r),prev_sid});
+                            px = mid.x; pz = mid.z;
+                        }
+                    }
                     register_seg({px, pz, qx, qz, is_hard, constrain,
                                   lane == 0 ? int32_t(r) : -1, lane == 0 ? prev_sid : -1});
                 }
                 px = qx; pz = qz; prev_sid = int32_t(i); has_prev = true;
-                if (i + 1 == st.size()) break;
-                i = std::min(st.size() - 1, i + 2);
+
             }
         }
     }
@@ -588,21 +644,49 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
             }
             b_north.push_back({east, 0}); b_south.push_back({east, 0});
 
-            auto check_border_pt = [&](double x, double z, uint8_t hard) {
+            // 两侧瓦片以同一世界坐标决定细边界，避免跨块 T 接头。
+            const int subdiv = int(std::round(tile_m / 4.));
+            for (int j = 1; j < subdiv; ++j) {
+                const double x = quant32(west + j * tile_m / subdiv);
+                const double z = quant32(north + j * tile_m / subdiv);
+                if (refined(west,z)) b_west.push_back({z,0});
+                if (refined(east,z)) b_east.push_back({z,0});
+                if (refined(x,north)) b_north.push_back({x,0});
+                if (refined(x,south)) b_south.push_back({x,0});
+            }
+            auto check_border_pt = [&](double x, double z, uint8_t hard, bool axis) {
+                if (refined(x,z)) {
+                    if (!axis) return;
+                    hard = 2; // 深泓穿过共边的固定交点，发射前单独布局。
+                }
                 if (std::abs(x - west) < 1e-4) b_west.push_back({z, hard});
                 if (std::abs(x - east) < 1e-4) b_east.push_back({z, hard});
                 if (std::abs(z - north) < 1e-4) b_north.push_back({x, hard});
                 if (std::abs(z - south) < 1e-4) b_south.push_back({x, hard});
             };
 
+            std::unordered_map<int, std::vector<Pt2>> crossings;
             for (const auto& s : tile_segs[tid]) {
+                // 极短的裁剪片段也要先登记交点，否则相邻瓦片的边界集合不同。
+                if (s.reach_id >= 0) {
+                    auto cross = [&](bool vertical, double v) {
+                        const double a = vertical ? s.x0 : s.z0, b = vertical ? s.x1 : s.z1;
+                        if (a == b || v < std::min(a,b) || v > std::max(a,b)) return;
+                        const double f = (v-a)/(b-a);
+                        const double x = quant32(s.x0+f*(s.x1-s.x0)), z = quant32(s.z0+f*(s.z1-s.z0));
+                        if (x < west || x > east || z < north || z > south) return;
+                        check_border_pt(x,z,0,true);
+                        crossings[s.reach_id].push_back({x,z,0});
+                    };
+                    cross(true,west); cross(true,east); cross(false,north); cross(false,south);
+                }
                 double cx0 = 0, cz0 = 0, cx1 = 0, cz1 = 0;
                 if (!clip_segment_to_box(s.x0, s.z0, s.x1, s.z1, west, north, east, south, cx0, cz0, cx1, cz1)) continue;
                 cx0 = quant32(cx0); cz0 = quant32(cz0);
                 cx1 = quant32(cx1); cz1 = quant32(cz1);
                 if (std::hypot(cx1 - cx0, cz1 - cz0) <= 0.12) continue;
-                check_border_pt(cx0, cz0, s.hard);
-                check_border_pt(cx1, cz1, s.hard);
+                check_border_pt(cx0, cz0, s.hard, s.reach_id >= 0);
+                check_border_pt(cx1, cz1, s.hard, s.reach_id >= 0);
                 clipped.push_back({cx0, cz0, cx1, cz1, s.hard, s.constrain, s.reach_id, s.station_id});
             }
 
@@ -636,6 +720,30 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
 
             // 严格一维排序去重插入四条共享边界顶点（相邻瓦片看到同一条边界的输入完全相同，结果逐位一致）
             auto emit_1d = [&](std::vector<std::pair<double, uint8_t>>& arr, bool fixed_x, double fixed_val) {
+                // 沿每条细边把最近格点移到深泓交点。线性分摊相邻间距，保留端角。
+                const double start = fixed_x ? north : west;
+                std::vector<std::pair<int,double>> anchors{{0,start}};
+                for (const auto& p : arr) if (p.second == 2) {
+                    const int k = int(std::round((p.first-start)*subdiv/tile_m));
+                    if (k > 0 && k < subdiv) anchors.emplace_back(k,p.first);
+                }
+                if (anchors.size() > 1) {
+                    anchors.emplace_back(subdiv,start+tile_m);
+                    std::sort(anchors.begin(),anchors.end());
+                    arr.erase(std::remove_if(arr.begin(),arr.end(),[](auto p){return p.second==2;}),arr.end());
+                    for (auto& p : arr) {
+                        if (!(fixed_x ? refined(fixed_val,p.first) : refined(p.first,fixed_val))) continue;
+                        const int k = int(std::round((p.first-start)*subdiv/tile_m));
+                        if (k == 0 || k == subdiv) continue;
+                        const auto hi = std::lower_bound(anchors.begin(),anchors.end(),k,
+                            [](auto a,int b){return a.first<b;});
+                        const auto lo = hi-1;
+                        const int left = std::max(lo->first,k-4), right = std::min(hi->first,k+4);
+                        const double l = left == lo->first ? lo->second : start+left*tile_m/subdiv;
+                        const double h = right == hi->first ? hi->second : start+right*tile_m/subdiv;
+                        p.first = quant32(l + (h-l)*(k-left)/(right-left));
+                    }
+                }
                 std::sort(arr.begin(), arr.end(), [](const auto& a, const auto& b) {
                     if (std::abs(a.first - b.first) > 1e-6) return a.first < b.first;
                     return a.second > b.second;
@@ -677,41 +785,85 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                 const int64_t gx = int64_t(std::floor(x / kCellHash));
                 const int64_t gz = int64_t(std::floor(z / kCellHash));
                 const int rad = std::max(1, int(std::ceil(min_d / kCellHash)));
-                const double tol2 = min_d * min_d;
+                double tol2 = min_d * min_d;
+                int32_t nearest = -1;
                 for (int64_t dz = -rad; dz <= rad; ++dz) {
                     for (int64_t dx = -rad; dx <= rad; ++dx) {
                         auto it = ghash.find(bkey(gx + dx, gz + dz));
                         if (it == ghash.end()) continue;
                         for (int32_t id : it->second) {
                             const double d2 = (out.pts[id].x - x) * (out.pts[id].x - x) + (out.pts[id].z - z) * (out.pts[id].z - z);
-                            if (d2 < tol2) {
-                                if (hard) out.pts[id].hard = 1;
-                                return id;
-                            }
+                            if (d2 < tol2) { nearest = id; tol2 = d2; }
                         }
                     }
                 }
-                const int32_t id = int32_t(out.pts.size());
-                out.pts.push_back({x, z, hard});
-                ghash[bkey(gx, gz)].push_back(id);
-                return id;
+                if (nearest >= 0) {
+                    if (hard) out.pts[nearest].hard = 1;
+                    return nearest;
+                }
+                return insert_raw(x,z,hard);
             };
 
             std::vector<std::array<int32_t, 2>> constraints;
             constraints.reserve(clipped.size() * 2);
+            // 水下深泓优先，外侧流线与湖岸作为加密采样。细区用空圆剖分，避免交叉约束强制翻出小角。
+            constexpr double spacing = 3.25;
+            std::stable_partition(clipped.begin(), clipped.end(), [](const ClippedSeg& s) { return s.reach_id >= 0; });
             for (const auto& cs : clipped) {
                 const double seg_len = std::hypot(cs.x1 - cs.x0, cs.z1 - cs.z0);
-                const int nsub = std::clamp(int(std::ceil(seg_len / 26.0)), 1, 12);
-                // 0.48m 去重容差确保 3m 窄支流的 7 道平行河岸流线不会互相吞并塌缩！
-                int32_t prev_id = add_pt(cs.x0, cs.z0, cs.hard, 0.48);
+                const bool detail = refined(cs.x0,cs.z0) || refined(cs.x1,cs.z1);
+                const int nsub = std::max(1, int(std::ceil(seg_len / (detail ? 4.5 : 26.))));
+                const double separation = detail ? spacing : .48;
+                auto feature_point = [&](double x, double z) {
+                    const int id = add_pt(x,z,cs.hard,separation);
+                    if (cs.reach_id < 0 || id >= border_count || id < 0) return id;
+                    auto it = crossings.find(cs.reach_id);
+                    if (it == crossings.end()) return id;
+                    // 近边的重复深泓样点归入本河真实交点，不能吸附到相邻的干岸顶点。
+                    const Pt2* nearest = nullptr;
+                    double distance = 2.*separation+.5;
+                    for (const auto& p : it->second) {
+                        const double d = std::hypot(p.x-x,p.z-z);
+                        if (d < distance) { distance=d; nearest=&p; }
+                    }
+                    return nearest ? add_pt(nearest->x,nearest->z,0,separation) : id;
+                };
+                int32_t prev_id = feature_point(cs.x0,cs.z0);
                 for (int k = 1; k <= nsub; ++k) {
                     const double f = double(k) / double(nsub);
-                    const int32_t cid = add_pt(cs.x0 + f * (cs.x1 - cs.x0), cs.z0 + f * (cs.z1 - cs.z0), cs.hard, 0.48);
+                    const int32_t cid = feature_point(cs.x0 + f * (cs.x1 - cs.x0), cs.z0 + f * (cs.z1 - cs.z0));
                     if (prev_id >= 0 && cid >= 0 && prev_id != cid) {
-                        if (cs.constrain) constraints.push_back({prev_id, cid});
+                        if (cs.constrain && !detail) constraints.push_back({prev_id, cid});
                         if (cs.reach_id >= 0) out.chan_edges.push_back({prev_id, cid, cs.reach_id, cs.station_id});
                     }
                     prev_id = cid;
+                }
+            }
+            // 先放 4 m 格，再在遗漏的空圆内补点。候选间距 0.5 m，覆盖半径不超过
+            // 3.25+sqrt(2)/4 m。由正弦定理，细区空圆面边长 < 8 m、最小角 > 25°。
+            bool any_fine = false;
+            for (int j = 1; j < subdiv; ++j) for (int i = 1; i < subdiv; ++i) {
+                const double x = west+i*tile_m/subdiv, z = north+j*tile_m/subdiv;
+                if (!refined(x,z)) continue;
+                any_fine = true;
+                add_pt(x,z,0,spacing);
+            }
+            if (any_fine) {
+                const int side = int(std::ceil(tile_m*2.))+1;
+                std::vector<uint8_t> covered(size_t(side)*side);
+                auto paint = [&](const Pt2& p) {
+                    const double u = (p.x-west)*2., v = (p.z-north)*2.;
+                    for (int j = std::max(0,int(v)-6); j <= std::min(side-1,int(v)+7); ++j) {
+                        const double half = std::sqrt(std::max(0., 4.*spacing*spacing-(j-v)*(j-v)));
+                        const int lo = std::max(0,int(std::floor(u-half))+1), hi = std::min(side,int(std::ceil(u+half)));
+                        if (lo < hi) std::fill_n(covered.data()+size_t(j)*side+lo, hi-lo, uint8_t(1));
+                    }
+                };
+                for (const auto& p : out.pts) paint(p);
+                for (int j = 1; j+1 < side; ++j) for (int i = 1; i+1 < side; ++i) {
+                    if (covered[size_t(j)*side+i]) continue;
+                    const double x = west+i*.5, z = north+j*.5;
+                    if (refined(x,z)) paint(out.pts[add_pt(x,z,0,spacing)]);
                 }
             }
 
@@ -742,6 +894,7 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                         const double wx = u * cos_r - v * sin_r;
                         const double wz = u * sin_r + v * cos_r;
                         if (wx <= west + 1.5 || wx >= east - 1.5 || wz <= north + 1.5 || wz >= south - 1.5) continue;
+                        if (refined(wx,wz)) continue;
                         const double cd_fast = eval_coast_fast(*this, wx, wz);
                         if (cd_fast < 1.8) continue;
                         const auto s = sample_surface(wx, wz);
@@ -2087,8 +2240,7 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                         --best_si;
                     ev.cell_id = reach_cell_base[surf.reach_id] + uint32_t(best_si);
                     const double q = water.reach_flow_m3s[surf.reach_id][best_si];
-                    const double ww = water.reach_wet_width_m[surf.reach_id][best_si];
-                    if (q > 1e-4 && std::abs(surf.reach_n_m) <= 0.58 * std::max(ww, rc.stations[best_si].w_bf_m) + 3.5) {
+                    if (q > 1e-4 && sdep > 0.) {
                         ev.kind = rc.is_ephemeral ? 3 : 1; // 1=常流河道流水，3=大雨临时起流的上游暴雨山溪
                     } else {
                         ev.kind = 0; // 暴雨漫过河岸的低平河漫滩积水或静潭归其他地表水
@@ -2147,7 +2299,25 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
         if (diff < 0.) veval[v].signed_depth_m = diff;
     }
 
-    // 5. 与游戏一致。至少一角达到实体水深才建面，岸边沿零水深线收口。
+    // 5. 只沿共享的正水深边合并。以整片连通水域的峰值深度判定是否保留，
+    // 实际边界始终用同一组带符号深度求零交点。
+    std::vector<uint32_t> root(nv);
+    std::iota(root.begin(),root.end(),0u);
+    auto component = [&](uint32_t i) {
+        while (root[i] != i) { root[i] = root[root[i]]; i = root[i]; }
+        return i;
+    };
+    for (size_t t = 0; t < size_t(nt)*3; t += 3) {
+        uint32_t deep = nv;
+        for (int j = 0; j < 3; ++j) {
+            uint32_t v = base.triangles[t+j];
+            if (veval[v].signed_depth_m <= 0.) continue;
+            v = component(v);
+            if (deep == nv) { deep = v; continue; }
+            if (veval[v].signed_depth_m > veval[deep].signed_depth_m) std::swap(v,deep);
+            root[v] = deep;
+        }
+    }
     struct WetCornerEntry {
         uint32_t vertex;
         float depth;
@@ -2175,7 +2345,8 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
             for (int c = 1; c < 3; ++c) {
                 if (ev[c]->signed_depth_m > ev[best_c]->signed_depth_m) best_c = c;
             }
-            if (ev[best_c]->signed_depth_m < mesh_depth_m) continue;
+            if (ev[best_c]->signed_depth_m <= 0. ||
+                veval[component(vs[best_c])].signed_depth_m < mesh_depth_m) continue;
             float d_corner[3];
             for (int c = 0; c < 3; ++c) {
                 d_corner[c] = float(ev[c]->signed_depth_m);
