@@ -128,41 +128,69 @@ def find_zib_entry(ctx, catalog: dict, node: int, island: int):
     }
 
 
-def load_forcing_for_year(ctx, zib_info: dict | None, body, node: int, year: int) -> tuple[dict, str]:
-    """优先使用已登记群包的逐日天气（含前期上年雨雪），跨年份自动调用生成器种子天气核精确生成。"""
-    from .. import _core
-    if year == 0 and zib_info and zib_info.get("weather_path") and zib_info.get("weather_sig"):
-        arch = Archive(zib_info["weather_path"], b"ZWW1", node, zib_info["weather_sig"])
-        forcing = published_weather(arch)
-        if "antecedent_rain_mm" not in forcing:
-            ctx_w = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
-            cfg = _core.make_config(flat_config(resolve_island_settings(ctx_w).island))
-            prev = _core.weather_year(inputs(ctx_w, node, {}), planet_obj(ctx_w), cfg, body.rim_m, -1)["weather"]
-            forcing["antecedent_rain_mm"] = np.asarray(prev["precip_mm"], dtype=float).tolist()
-            forcing["antecedent_temp_c"] = np.asarray(prev["temp_c"], dtype=float).tolist()
-        return forcing, f"{zib_info['source_label']} · 登记逐日天气"
+@lru_cache(maxsize=4)
+def _archived_weather(path, sig, node, size, mtime):
+    return published_weather(Archive(path, b"ZWW1", node, sig))
 
+
+def _year_weather(ctx, body, node, year, archived, days):
+    """源档以外独立生成当年和上年，不遍历中间的年份。"""
+    from .. import _core
     ctx_w = with_island_profile(ctx, CONFIG_DIR / "watershed_group.toml")
     cfg = _core.make_config(flat_config(resolve_island_settings(ctx_w).island))
     inp = inputs(ctx_w, node, {})
     pv = planet_obj(ctx_w)
-    prev = _core.weather_year(inp, pv, cfg, body.rim_m, year - 1)["weather"]
-    curr = _core.weather_year(inp, pv, cfg, body.rim_m, year)["weather"]
-    cal = ctx.load_json(1, "planet")["calendar"]
-    day_s = float(cal.get("day_hours", 24.0)) * 3600.0
-    forcing = {
-        "day_seconds": day_s,
-        "climate_rain_mm": float(body.mean_rain_mm),
-        "reference_height_m": float(body.ref_height_m),
-        "lapse_c_km": float(body.lapse_c_km),
-        "rain_mm": np.asarray(curr["precip_mm"], dtype=float).tolist(),
-        "temp_c": np.asarray(curr["temp_c"], dtype=float).tolist(),
-        "reference_temp_c": np.asarray(curr["temp_c"], dtype=float).tolist(),
-        "antecedent_rain_mm": np.asarray(prev["precip_mm"], dtype=float).tolist(),
-        "antecedent_temp_c": np.asarray(prev["temp_c"], dtype=float).tolist(),
-    }
-    label = (zib_info["source_label"] if zib_info else "整岛三维连续底子按需构建") + f" · 第 {year} 年精确水情"
-    return forcing, label
+
+    def read(y):
+        if archived and y >= 0 and (y + 1) * days <= len(archived["rain_mm"]):
+            sl = slice(y * days, (y + 1) * days)
+            return archived["rain_mm"][sl], archived["temp_c"][sl]
+        data = _core.weather_year(inp, pv, cfg, body.rim_m, y)["weather"]
+        return (np.asarray(data["precip_mm"], dtype=float).tolist(),
+                np.asarray(data["temp_c"], dtype=float).tolist())
+
+    rain, temp = read(year)
+    prev_rain, prev_temp = read(year - 1)
+    if len(rain) != days or len(prev_rain) != days:
+        raise ValueError("岛群雨温年长与历法不符")
+    return dict(day_seconds=archived["day_seconds"] if archived else ctx.load_json(1, "planet")["calendar"]["day_hours"] * 3600.,
+                climate_rain_mm=body.mean_rain_mm, reference_height_m=body.ref_height_m, lapse_c_km=body.lapse_c_km,
+                reference_temp_c=archived["reference_temp_c"] if archived else temp,
+                rain_mm=rain, temp_c=temp, antecedent_rain_mm=prev_rain, antecedent_temp_c=prev_temp)
+
+
+def water_at_date(ctx, info, body, node, year, day, seconds):
+    from .. import _core
+    days = round(ctx.load_json(1, "planet")["calendar"]["year_days_solar"])
+    absolute = year * days + day
+    if year < 0 or not 0 <= day < days or absolute > 2147483647:
+        raise ValueError("岛历日期超出有效范围")
+    archived = None
+    archive_key = None
+    if info and info["weather_path"] and info["weather_sig"]:
+        path = info["weather_path"]
+        stat = path.stat()
+        archive_key = (path, info["weather_sig"], node, stat.st_size, stat.st_mtime_ns)
+        archived = _archived_weather(*archive_key)
+        if len(archived["reference_temp_c"]) != days or len(archived["rain_mm"]) % days:
+            raise ValueError("登记天气与岛历年长不一致")
+    covered = archived is not None and absolute < len(archived["rain_mm"])
+    first = 0 if covered else year * days
+    key = (body, archive_key, first, covered)
+    with RUNTIME.lock:
+        if key not in RUNTIME.calendars:
+            forcing = archived if covered else _year_weather(ctx, body, node, year, archived, days)
+            RUNTIME.calendars[key] = (_core.IslandWaterCalendar(body, forcing, first), forcing)
+            if len(RUNTIME.calendars) > 6:
+                RUNTIME.calendars.popitem(last=False)
+        RUNTIME.calendars.move_to_end(key)
+        calendar, forcing = RUNTIME.calendars[key]
+    if not 0 <= seconds < forcing["day_seconds"]:
+        raise ValueError("岛历时刻超出当日范围")
+    source = info["source_label"] if info else "按需构建的岛体"
+    method = "登记天气与连续库存" if covered else "当年天气，库存用上一年雨温预热"
+    return calendar.solve(absolute, seconds), forcing["rain_mm"][absolute - first], f"{source} · {method}"
+
 
 
 class _RuntimeManager:
@@ -170,6 +198,7 @@ class _RuntimeManager:
     def __init__(self):
         self.lock = threading.Lock()
         self.items = OrderedDict()
+        self.calendars = OrderedDict()
 
     def get_or_load(self, ctx, catalog: dict, node: int, island: int, cache_dir: Path, report=None):
         from .. import _core
@@ -344,12 +373,10 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
     year = int(selection.get("year", 0))
     day = int(selection.get("day", 85))
     seconds = float(selection.get("seconds", 27000))
-    forcing, prov_label = load_forcing_for_year(ctx, zib_info, body, node, year)
-    wm, _solve_ms = body.solve_water_moment(forcing, day, seconds)
+    wm, rain_today, prov_label = water_at_date(ctx, zib_info, body, node, year, day, seconds)
 
     if report:
         report(f"正在求算第 {year} 年第 {day} 天连续水面、湿岸裁剪与流域水账…")
-    rain_today = float(forcing["rain_mm"][day]) if 0 <= day < len(forcing["rain_mm"]) else 0.0
     frame = body.evaluate_water_view_frame(base, wm, rain_today)
 
     with gzip.open(directory / "surface.gz", "wb", compresslevel=1) as gz:
@@ -415,9 +442,7 @@ def build_zib_calendar_survey(ctx, catalog: dict, cache_dir: Path, rid: str, nod
     days = round(cal["year_days_solar"])
     months = int(cal["months_per_season"] * cal["seasons"])
     body, base, meta, _ms, zib_info, _zp = RUNTIME.get_or_load(ctx, catalog, node, island, cache_dir)
-    forcing, _ = load_forcing_for_year(ctx, zib_info, body, node, year)
-    day_clamped = max(0, min(int(day), len(forcing["rain_mm"]) - 1))
-    wm, _ = body.solve_water_moment(forcing, day_clamped, float(seconds))
+    wm, _, method = water_at_date(ctx, zib_info, body, node, year, day, seconds)
     deep_metrics = body.measure_deep_reaches(wm, 3.0)
 
     # 从整岛河段摘要读取前两条主干河的上、中、下游代表断面实测湿宽与最深水深
@@ -477,7 +502,8 @@ def build_zib_calendar_survey(ctx, catalog: dict, cache_dir: Path, rid: str, nod
         "year_days": days,
         "months": months,
         "estimate": False,
-        "exact_year": None,  # 支持任意年份毫秒级精确求解
+        "exact_year": None,
+        "method": method,
         "review_days": review_days,
         "survey": {
             "river_area_m2": {
@@ -720,17 +746,12 @@ class Terrain3DViews:
         x0, z0, x1, z1 = (float(q[k]) for k in ("x0", "z0", "x1", "z1"))
         nx = max(64, min(640, int(q.get("nx", 512))))
         ny = max(64, min(320, int(q.get("ny", 260))))
-        day = int(q.get("day", 85))
-        wm = None
-        try:
-            forcing, _ = load_forcing_for_year(ctx, zinfo, body, node, 0)
-            day_c = max(0, min(day, len(forcing["rain_mm"]) - 1))
-            wm, _ = body.solve_water_moment(forcing, day_c, 27000.0)
-        except Exception:
-            wm = None
+        wm, _, method = water_at_date(ctx, zinfo, body, node, int(q.get("year", 0)), int(q.get("day", 85)),
+                                      float(q.get("seconds", 27000)))
         sec = body.sample_cross_section(x0, z0, x1, z1, nx, ny, wm)
         sw = sec["surface_water_y"]
         return {
+            "source": method, "calendar_day": wm.day, "seconds": wm.seconds,
             "line": [round(float(v), 2) for v in sec["line"]],
             "length_m": round(float(sec["length_m"]), 2),
             "y_min": round(float(sec["y_min"]), 2),

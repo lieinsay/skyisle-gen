@@ -1563,6 +1563,28 @@ int main() try {
         const auto wet = body.solve_water_moment(weather, 0, weather.day_seconds);
         CHECK(wet.lake_stage_m[0] >= lake.spill_m && wet.lake_outflow_m3s[0] > 0.0);
 
+        {
+            auto series = weather;
+            series.rain_mm = {0., 120., 3., 0.};
+            series.temp_c = {12., 8., -2., 5.};
+            IslandWaterCalendar calendar(body, series, 336);
+            const auto midnight = calendar.solve(337, 0.);
+            CHECK(midnight.day == 337 && midnight.lake_volume_m3 == wet.lake_volume_m3 &&
+                  midnight.runoff_factor == wet.runoff_factor);
+            CHECK(calendar.solve(337, 1.).lake_volume_m3 != midnight.lake_volume_m3);
+            for (int d : {3, 0, 1, 2, 3}) {
+                const auto expected = body.solve_water_moment(series, d, 12345.);
+                const auto query = calendar.solve(336 + d, 12345.);
+                CHECK(calendar.indexed_days() == 4 && query.lake_volume_m3 == expected.lake_volume_m3 &&
+                      query.runoff_factor == expected.runoff_factor && query.topsoil_saturation == expected.topsoil_saturation);
+            }
+            series.temp_c.pop_back();
+            bool rejected = false;
+            try { IslandWaterCalendar invalid(body, series); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            CHECK(rejected);
+        }
+
         body.lakes[0].mean_inflow_m3s = 300.0 * 0.0028 / weather.day_seconds;
         weather.antecedent_rain_mm.clear();
         weather.antecedent_temp_c.clear();
@@ -1693,6 +1715,9 @@ int main() try {
         CHECK(empty_dam.max_overbank_extra_m == 0.0 && empty_dam.reach_max_depth_m[0][8] == 0.0 &&
               empty_dam.total_surface_water_m3 == dry.total_surface_water_m3);
         const auto flooded = body.solve_water_moment(weather, 1, 27000.0, &dam);
+        IslandWaterCalendar calendar(body, weather);
+        CHECK(calendar.solve(1, 27000., &dam).reach_stage_m == flooded.reach_stage_m);
+        CHECK(calendar.solve(1, 27000.).reach_stage_m == storm.reach_stage_m);
         CHECK(flooded.max_overbank_extra_m > 100.0 && flooded.reach_wet_width_m[0][8] > 14.0);
         const auto floodplain = body.sample_surface(240.0, 270.0);
         CHECK(floodplain.reach_id == -1 && body.evaluate_continuous_water(240.0, 270.0, floodplain, storm).second <= 0.0);

@@ -20,7 +20,8 @@ if (terrainSource && ['127.0.0.1', 'localhost'].includes(location.hostname)) {
   const t3dPort = location.port === '8667' ? '8668' : location.port;
   const hostPrefix = (t3dPort && ['127.0.0.1', 'localhost'].includes(location.hostname))
       ? (location.protocol + '//' + location.hostname + ':' + t3dPort) : '';
-  const t3dParams = new URLSearchParams({run: query.get('run'), node: query.get('node'), island: query.get('island'), day: query.get('day')});
+  const t3dParams = new URLSearchParams(query);
+  t3dParams.delete('mode');
   if (params.has('station')) t3dParams.set('station', params.get('station'));
   terrain.textContent = '岛屿地形与地下 3D 透视 ↗';
   terrain.href = hostPrefix + '/terrain3d.html?' + t3dParams;

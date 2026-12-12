@@ -11,6 +11,7 @@
 #include <numeric>
 #include <queue>
 #include <stdexcept>
+#include <utility>
 
 #include "skyisle/island/build.hpp"
 #include "skyisle/island/generate.hpp"
@@ -3931,13 +3932,53 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
     return pt;
 }
 
+namespace {
+void validate_calendar_weather(const LocalWaterForcing& weather) {
+    weather.validate_antecedent();
+    if (weather.rain_mm.empty() || weather.rain_mm.size() != weather.temp_c.size() ||
+        !(weather.day_seconds > 0. && std::isfinite(weather.day_seconds))) {
+        throw std::invalid_argument("Invalid island weather series or day length");
+    }
+    for (size_t i = 0; i < weather.rain_mm.size(); ++i) {
+        if (!(weather.rain_mm[i] >= 0.) || !std::isfinite(weather.rain_mm[i]) || !std::isfinite(weather.temp_c[i]))
+            throw std::invalid_argument("Invalid island rain or temperature");
+    }
+}
+} // namespace
+
+IslandWaterCalendar::IslandWaterCalendar(const IslandBody3D& body, LocalWaterForcing weather, int first_day)
+    : body_(body), weather_(std::move(weather)), first_day_(first_day) {
+    validate_calendar_weather(weather_);
+    if (first_day < 0) throw std::invalid_argument("Negative calendar origin");
+}
+
+size_t IslandWaterCalendar::indexed_days() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return starts_.size();
+}
+
+WaterMomentState IslandWaterCalendar::solve(int day, double seconds, const std::vector<HydraulicNodeOverride>* overrides) {
+    if (day < first_day_) throw std::invalid_argument("Day before calendar origin");
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto state = body_.solve_calendar_day(weather_, day - first_day_, seconds, overrides, this);
+    state.day = day;
+    return state;
+}
+
 WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weather, int day, double seconds,
                                                   const std::vector<HydraulicNodeOverride>* overrides) const {
-    if (day < 0 || size_t(day) >= weather.rain_mm.size()) {
-        throw std::invalid_argument("IslandBody3D::solve_water_moment: requested day outside weather series");
-    }
-    const double day_s = std::max(1.0, weather.day_seconds);
-    const double frac_day = std::clamp(seconds / day_s, 0.0, 1.0);
+    validate_calendar_weather(weather);
+    return solve_calendar_day(weather, day, seconds, overrides, nullptr);
+}
+
+WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weather, int day, double seconds,
+        const std::vector<HydraulicNodeOverride>* overrides, IslandWaterCalendar* calendar) const {
+    if (day < 0 || size_t(day) >= weather.rain_mm.size() || !(seconds >= 0. && seconds <= weather.day_seconds))
+        throw std::invalid_argument("Requested time outside island weather series");
+    const double day_s = weather.day_seconds;
+    const double frac_day = seconds / day_s;
+    const auto* start = calendar && !calendar->starts_.empty()
+        ? &calendar->starts_[std::min(size_t(day), calendar->starts_.size() - 1)] : nullptr;
 
     // 1. 接续上年 336 天前期雨雪 + 当年至目标时刻的快流/融雪/慢基流双水库积分（毫秒级！）
     double snow_pack_mm = 0.0;
@@ -3971,8 +4012,8 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
         fast_store_mm -= out_f;
         slow_store_mm -= out_s;
 
-        q_base_mm_day = out_s / std::max(1e-4, dt_days);
-        q_total_mm_day = (out_f + out_s) / std::max(1e-4, dt_days);
+        q_base_mm_day = out_s / dt_days;
+        q_total_mm_day = (out_f + out_s) / dt_days;
     };
 
     WaterMomentState state;
@@ -3990,6 +4031,7 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
         const auto& lake = lakes[l];
         const auto spill = bracket_lake_curve(lake.level_curve_m, lake.spill_m);
         spill_storage_m3[l] = spill.sample(lake.vol_curve_m3);
+        if (start) continue;
         const double initial = lake_balance_level(lake, lake.mean_inflow_m3s, loss_ms - mean_rain_ms);
         // 旧 ZIB1 的第七档可能在溢口以下，从档案自身的曲线插值得真满溢库容。
         if (initial >= lake.spill_m) {
@@ -4049,14 +4091,30 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
         step_hydrology(rain_mm, temp_c, dt_days, q_tot, q_base);
         step_lakes(rain_mm, dt_days, q_tot / std::max(1e-4, mean_daily_ro));
     };
-    const size_t n_ant = std::min(weather.antecedent_rain_mm.size(), weather.antecedent_temp_c.size());
-    for (size_t i = 0; i < n_ant; ++i) {
-        step_day(weather.antecedent_rain_mm[i], weather.antecedent_temp_c[i], 1.0);
+    auto remember = [&] {
+        if (calendar) calendar->starts_.push_back({snow_pack_mm, fast_store_mm, slow_store_mm,
+                                                    q_tot, q_base, state.lake_volume_m3});
+    };
+    int from = 0;
+    if (start) {
+        from = int(start - calendar->starts_.data());
+        snow_pack_mm = start->snow;
+        fast_store_mm = start->fast;
+        slow_store_mm = start->slow;
+        q_tot = start->runoff;
+        q_base = start->baseflow;
+        state.lake_volume_m3 = start->lakes;
+    } else {
+        for (size_t i = 0; i < weather.antecedent_rain_mm.size(); ++i)
+            step_day(weather.antecedent_rain_mm[i], weather.antecedent_temp_c[i], 1.0);
+        remember();
     }
-    for (int d = 0; d <= day; ++d) {
-        const double dt_days = (d < day) ? 1.0 : std::max(1.0 / 96.0, frac_day);
-        step_day(weather.rain_mm[d], weather.temp_c[d], dt_days);
+    for (int d = from; d < day; ++d) {
+        step_day(weather.rain_mm[d], weather.temp_c[d], 1.);
+        remember();
     }
+    // 零点继承前一整日结束状态。当天的雨雪只按实际经过的时间参与，部分日永不写回日界。
+    if (frac_day > 0.) step_day(weather.rain_mm[day], weather.temp_c[day], frac_day);
     for (size_t l = 0; l < n_lakes; ++l) {
         const auto& lake = lakes[l];
         const double storage = state.lake_volume_m3[l];

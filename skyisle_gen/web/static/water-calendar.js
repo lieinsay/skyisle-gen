@@ -22,7 +22,7 @@ async function setupWaterCalendar(query) {
     el('exact-day').disabled = !exact;
     el('estimate-day').hidden = !cal.estimate;
     el('quick-day').hidden = !cal.estimate;
-    el('date-method').textContent = (cal.estimate ? '速查按当地雨雪估算全岛存水，地图显示最相似的实测日。当日估算从相近的午夜存量开始，细算到所选时刻。' : '') +
+    el('date-method').textContent = cal.method || (cal.estimate ? '速查按当地雨雪估算全岛存水，地图显示最相似的实测日。当日估算从相近的午夜存量开始，细算到所选时刻。' : '') +
       (cal.exact_year === null ? '' : '本样板可精确回放第 '+cal.exact_year+' 年。');
   };
   month.oninput = year.oninput = update;

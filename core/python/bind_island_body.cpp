@@ -341,6 +341,9 @@ void bind_island_body(nb::module_& m) {
         .def_ro("z0_m", &IslandBody3D::z0_m)
         .def_ro("spacing_m", &IslandBody3D::spacing_m)
         .def_ro("rim_m", &IslandBody3D::rim_m)
+        .def_ro("mean_rain_mm", &IslandBody3D::mean_rain_mm)
+        .def_ro("ref_height_m", &IslandBody3D::ref_height_m)
+        .def_ro("lapse_c_km", &IslandBody3D::lapse_c_km)
         .def_ro("peak_m", &IslandBody3D::peak_m)
         .def_ro("cliff_m", &IslandBody3D::cliff_m)
         .def_ro("max_shore_m", &IslandBody3D::max_shore_m)
@@ -743,4 +746,14 @@ void bind_island_body(nb::module_& m) {
             d["breaklines"] = blist;
             return d;
         });
+
+    nb::class_<IslandWaterCalendar>(m, "IslandWaterCalendar")
+        .def("__init__", [](IslandWaterCalendar* calendar, const IslandBody3D& body, nb::dict weather, int first_day) {
+            new (calendar) IslandWaterCalendar(body, parse_weather_dict(weather), first_day);
+        }, "body"_a, "weather"_a, "first_day"_a = 0, nb::keep_alive<1, 2>())
+        .def_prop_ro("indexed_days", &IslandWaterCalendar::indexed_days)
+        .def("solve", [](IslandWaterCalendar& calendar, int day, double seconds) {
+            nb::gil_scoped_release rel;
+            return calendar.solve(day, seconds);
+        }, "day"_a, "seconds"_a);
 }

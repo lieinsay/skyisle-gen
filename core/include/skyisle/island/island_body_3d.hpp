@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -509,6 +510,8 @@ struct WholeWaterFrame3D {
     std::vector<PipePassageRecord> pipes;
 };
 
+class IslandWaterCalendar;
+
 class IslandBody3D {
 public:
     static constexpr double CHUNK_SIZE_M = 256.0;
@@ -616,6 +619,9 @@ public:
                                                 double rain_today_mm = 0.0) const;
 
 private:
+    friend class IslandWaterCalendar;
+    WaterMomentState solve_calendar_day(const LocalWaterForcing& weather, int day, double seconds,
+        const std::vector<HydraulicNodeOverride>* overrides, IslandWaterCalendar* calendar) const;
     enum class SurfaceDetail { bed, hydraulic, full };
     ContinuousSurfaceSample sample_surface_impl(double x, double z, SurfaceDetail detail) const;
     double lake_path_ridge(const ContinuousLake& lake, const SpatialBucket& bucket, double x, double z,
@@ -623,6 +629,27 @@ private:
                           double endpoint_bed = std::numeric_limits<double>::quiet_NaN(),
                           double water_stage = std::numeric_limits<double>::infinity(),
                           bool prefer_nearest = false) const;
+};
+
+// 只保存天然日界库存。每个日界独立于查询顺序、当日时刻、玩家地形和水工覆写。
+// 调用方持有只读岛体，寿命须覆盖此日历。每份日历固定一段有明确起点的天气。
+class IslandWaterCalendar {
+public:
+    IslandWaterCalendar(const IslandBody3D& body, LocalWaterForcing weather, int first_day = 0);
+    WaterMomentState solve(int day, double seconds,
+                           const std::vector<HydraulicNodeOverride>* overrides = nullptr);
+    size_t indexed_days() const;
+private:
+    friend class IslandBody3D;
+    struct Midnight {
+        double snow, fast, slow, runoff, baseflow;
+        std::vector<double> lakes;
+    };
+    const IslandBody3D& body_;
+    const LocalWaterForcing weather_;
+    const int first_day_;
+    mutable std::mutex mutex_;
+    std::vector<Midnight> starts_;
 };
 
 }  // namespace skyisle::island

@@ -236,7 +236,7 @@ async function fetchSectionWall() {
     run: query.get('run'),
     node: query.get('node'),
     island: query.get('island'),
-    day: query.get('day'),
+    year: query.get('year'), day: query.get('day'), seconds: query.get('seconds'),
     x0: x0.toFixed(2), z0: z0.toFixed(2),
     x1: x1.toFixed(2), z1: z1.toFixed(2),
     nx: '512', ny: '260',
