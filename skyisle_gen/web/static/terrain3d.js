@@ -454,8 +454,7 @@ function createGPU() {
     if (uPass == 1) {
       uint matId = clamp(vMeta, 0u, 11u);
       vec3 N = normalize(vNorm);
-      vec3 geomN = normalize(cross(dFdx(vPos), dFdy(vPos)));
-      N = normalize(mix(N, geomN, 0.45));
+
       float sun = max(0.0, dot(N, normalize(vec3(-0.48, 0.75, -0.44))));
       float bounce = max(0.0, dot(N, normalize(vec3(0.35, -0.85, 0.38))));
       vec3 albedo = uMatColors[int(matId)];
@@ -467,8 +466,6 @@ function createGPU() {
     // 爆炸视图下第 ① 层（表土与冲积松散层）在无土裸岩陡崖/山脊处自然尖灭镂空，露出下伏基岩天窗！
     if (uExplodedTop == 1 && vSoil < 0.08) discard;
 
-    vec3 geomN = normalize(cross(dFdx(vPos), dFdy(vPos)));
-    if (geomN.y < 0.0) geomN = -geomN;
     uint rockMat = (vMeta >> 8u) & 15u;
 
     float macroSlope = vBlend.x;
@@ -478,16 +475,17 @@ function createGPU() {
     float lakeW = max(0.0, vBlend.w);
     float talusW = max(0.0, -vBlend.w);
 
-    bool isHardCliffFace = (geomN.y <= 0.8949 && vSoil < 0.17) || (vHardHint > 0.5 && geomN.y <= 0.912 && vSoil < 0.22);
-    vec3 N = isHardCliffFace ? geomN : normalize(mix(normalize(vNorm), geomN, clamp((0.20 - vSoil) * 3.5, 0.0, 0.55)));
-    if (N.y < 0.0) N = -N;
+    vec3 N = normalize(vNorm);
+    float slopeDeg = degrees(acos(clamp(N.y, 0.0, 1.0)));
+    float exposed = 1.0 - smoothstep(0.055, 0.19, vSoil);
+    float cliff = smoothstep(23.0, 36.0, slopeDeg + 2.0 * vHardHint) * exposed;
 
     int domLf = macroSlope >= 7.5 ? 4 : 5;
     if (vSoil < 0.095 && ridgePromW >= 0.45) domLf = 2;
     if (talusW >= 0.50) domLf = 3;
     if (chanW >= 0.34) domLf = 6;
     if (coastRimW >= 0.46) domLf = 0;
-    if (isHardCliffFace) domLf = 1;
+    if (cliff >= 0.5) domLf = 1;
     if (chanW >= 1.0) domLf = 7;
     if (lakeW >= 1.0) domLf = 8;
 
@@ -496,14 +494,14 @@ function createGPU() {
     vec3 albedo;
     if (uTheme == 0) {
       if (uSolidClasses == 1) {
-        albedo = uLandformColors[domLf];
+        albedo = mix(uLandformColors[domLf == 1 ? 2 : domLf], uLandformColors[1], domLf == 2 || domLf == 1 ? cliff : 0.0);
       } else {
         vec3 c = mix(uLandformColors[5], uLandformColors[4], smoothstep(6.2, 8.8, macroSlope));
         c = mix(c, uLandformColors[2], (1.0 - smoothstep(0.055, 0.135, vSoil)) * ridgePromW);
         c = mix(c, uLandformColors[3], smoothstep(0.32, 0.68, talusW));
         c = mix(c, uLandformColors[6], smoothstep(0.20, 0.50, chanW));
         c = mix(c, uLandformColors[0], coastRimW);
-        if (isHardCliffFace) c = uLandformColors[1];
+        c = mix(c, uLandformColors[1], cliff);
         c = mix(c, uLandformColors[7], smoothstep(0.92, 1.08, chanW));
         c = mix(c, uLandformColors[8], smoothstep(0.88, 1.12, lakeW));
         albedo = c;
@@ -526,16 +524,9 @@ function createGPU() {
                (s < 0.35 ? mix(vec3(0.55, 0.74, 0.56), vec3(0.86, 0.78, 0.44), s / 0.35) :
                            mix(vec3(0.86, 0.78, 0.44), vec3(0.72, 0.42, 0.20), (s - 0.35) / 0.65));
     } else if (uTheme == 3) {
-      float slopeDeg = acos(clamp(geomN.y, 0.0, 1.0)) * 57.29578;
-      if (isHardCliffFace) {
-        albedo = vec3(0.95, 0.34, 0.22);
-      } else if (slopeDeg < 7.5) {
-        albedo = vec3(0.42, 0.72, 0.49);
-      } else if (slopeDeg < 20.0) {
-        albedo = mix(vec3(0.58, 0.76, 0.46), vec3(0.86, 0.69, 0.38), (slopeDeg - 7.5) / 12.5);
-      } else {
-        albedo = mix(vec3(0.86, 0.69, 0.38), vec3(0.76, 0.42, 0.36), clamp((slopeDeg - 20.0) / 15.0, 0.0, 1.0));
-      }
+      albedo = mix(vec3(0.42,0.72,0.49), vec3(0.86,0.69,0.38), smoothstep(5.0,20.0,slopeDeg));
+      albedo = mix(albedo, vec3(0.76,0.42,0.36), smoothstep(20.0,35.0,slopeDeg));
+      albedo = mix(albedo, vec3(0.95,0.34,0.22), cliff);
     } else {
       float h = clamp((vOrigY - uElevRange.x) / max(uElevRange.y - uElevRange.x, 1.0), 0.0, 1.0);
       albedo = mix(vec3(0.54, 0.58, 0.53), vec3(0.87, 0.85, 0.77), h);

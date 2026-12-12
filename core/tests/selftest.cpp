@@ -2010,6 +2010,18 @@ int main() try {
         CHECK(!whole.coast_edges.empty() && !whole.channel_edges.empty());
         CHECK(!whole.catchments.empty() && whole.vertex_catchment.size() == whole.vertex_count);
         CHECK(!whole.bottom_tris.empty());
+        // 壁顶与地表共用位置和边序，底壳反向复用顶面拓扑，壁底直接引用底壳索引。
+        CHECK(whole.bottom_tris.size()==whole.triangles.size()+6*whole.coast_edges.size());
+        for (size_t j=0;j<whole.coast_edges.size();j+=2) {
+            const size_t k=whole.triangles.size()+6*j;
+            for (size_t side=0;side<2;++side) {
+                const auto top=whole.coast_edges[j+side];
+                const auto wall=whole.bottom_tris[k+1-side];
+                for (int axis=0;axis<3;++axis)
+                    CHECK(whole.rel_xyz_f32[3*top+axis]==whole.bottom_rel_xyz_f32[3*wall+axis]);
+                CHECK(whole.bottom_tris[k+(side ? 11 : 8)]==top);
+            }
+        }
         CHECK(whole.strata_vertex_count > 20 && whole.strata_tri_count > 20 && whole.strata_rim_edge_count > 8);
         CHECK(whole.strata_y_f32.size() == size_t(whole.strata_vertex_count) * 6);
         for (uint32_t sv = 0; sv < whole.strata_vertex_count; ++sv) {

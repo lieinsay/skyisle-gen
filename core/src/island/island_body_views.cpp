@@ -532,6 +532,13 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                 else if (lane == 5) { n_off = -(hw + skirt); is_hard = a.hard_right ? 1 : 0; }
                 else { n_off = hw + skirt; is_hard = a.hard_left ? 1 : 0; }
 
+                if (alluvial_banks && lane>0) {
+                    const auto lines=bank_lines(int(r),a.s_m);
+                    constexpr int feature[]={0,2,1,4,3,4,3};
+                    const auto &edge=lines[feature[lane]];
+                    n_off=(edge[0]-a.x)*nx+(edge[1]-a.z)*nz;
+                    if (lane>=5) n_off+=lane==5 ? -skirt : skirt;
+                }
                 const double qx = quant32(a.x + nx * n_off);
                 const double qz = quant32(a.z + nz * n_off);
                 if (has_prev && std::hypot(qx - px, qz - pz) > 0.30) {
@@ -1643,6 +1650,35 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
             return id;
         };
 
+        // 底壳沿地表三角形的同一组水平坐标反向铺面。顶点 i 的下方就是底点 i，
+        // 不再独立提取第二道海岸或向岛内平移岸线。按面积累加底面法线。
+        base.bottom_rel_xyz_f32.reserve((nv+base.coast_edges.size())*3);
+        base.bottom_normals_f32.reserve((nv+base.coast_edges.size())*3);
+        base.bottom_tris.reserve(nt*3+base.coast_edges.size()*6);
+        for (uint32_t i=0;i<nv;++i) {
+            const auto &p=vsamples[i];
+            const auto mat=lith_to_submat(lith_at(p.bottom_y+3.,p.strat_top_y,p.skel_top_y,strat));
+            push_bot_v(base.xyz[3*i],p.bottom_y,base.xyz[3*i+2],0.,0.,0.,mat);
+        }
+        for (size_t j=0;j<base.triangles.size();j+=3) {
+            const auto a=base.triangles[j],b=base.triangles[j+2],c=base.triangles[j+1];
+            base.bottom_tris.insert(base.bottom_tris.end(),{a,b,c});
+            const auto &p=base.bottom_rel_xyz_f32;
+            const double ux=p[3*b]-p[3*a],uy=p[3*b+1]-p[3*a+1],uz=p[3*b+2]-p[3*a+2];
+            const double vx=p[3*c]-p[3*a],vy=p[3*c+1]-p[3*a+1],vz=p[3*c+2]-p[3*a+2];
+            for (auto i:{a,b,c}) {
+                base.bottom_normals_f32[3*i]+=float(uy*vz-uz*vy);
+                base.bottom_normals_f32[3*i+1]+=float(uz*vx-ux*vz);
+                base.bottom_normals_f32[3*i+2]+=float(ux*vy-uy*vx);
+            }
+        }
+        for (uint32_t i=0;i<nv;++i) {
+            auto *n=base.bottom_normals_f32.data()+3*i;
+            const double len=std::hypot(n[0],std::hypot(n[1],n[2]));
+            if (len<1.e-9) {n[0]=0.f;n[1]=-1.f;n[2]=0.f;continue;}
+            for (int k=0;k<3;++k) n[k]=float(n[k]/len);
+        }
+
         auto get_rim_chain = [&](uint32_t sv) -> std::array<uint32_t, 3> {
             auto it = rim_rings.find(sv);
             if (it != rim_rings.end()) return it->second;
@@ -1658,15 +1694,17 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
 
             const auto& s = vsamples[sv];
             const double wall_drop = std::max(28.0, cliff_m);
-            const double y1 = wy - 0.46 * wall_drop;
-            const double y2 = std::min(wy - wall_drop, s.bottom_y);
+            const double y1 = wy - 0.46 * std::min(wall_drop,wy-s.bottom_y);
+
             const uint8_t m0 = lith_to_submat(lith_at(wy - 1.0, s.strat_top_y, s.skel_top_y, strat));
             const uint8_t m1 = lith_to_submat(lith_at(y1, s.strat_top_y, s.skel_top_y, strat));
-            const uint8_t m2 = SUB_PUMICE;
+
 
             const uint32_t b0 = push_bot_v(wx, wy, wz, out_nx, 0.12, out_nz, m0);
-            const uint32_t b1 = push_bot_v(wx - 3.0 * out_nx, y1, wz - 3.0 * out_nz, out_nx, -0.15, out_nz, m1);
-            const uint32_t b2 = push_bot_v(wx - 8.5 * out_nx, y2, wz - 8.5 * out_nz, out_nx * 0.72, -0.69, out_nz * 0.72, m2);
+            const uint32_t b1 = push_bot_v(wx, std::max(s.bottom_y, y1), wz, out_nx, -0.15, out_nz, m1);
+            const uint32_t b2 = sv;
+            auto *normal=base.bottom_normals_f32.data()+3*b2;
+            normal[0]=float(out_nx*.8);normal[1]=-.6f;normal[2]=float(out_nz*.8);
             std::array<uint32_t, 3> arr = {b0, b1, b2};
             rim_rings[sv] = arr;
             return arr;
@@ -1676,58 +1714,10 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
             const auto ru = get_rim_chain(base.coast_edges[e]);
             const auto rv = get_rim_chain(base.coast_edges[e + 1]);
             // 上层临空岩壁带与下层浮石过渡带（双面朝外定向）
-            base.bottom_tris.insert(base.bottom_tris.end(), {ru[0], rv[0], rv[1], ru[0], rv[1], ru[1]});
-            base.bottom_tris.insert(base.bottom_tris.end(), {ru[1], rv[1], rv[2], ru[1], rv[2], ru[2]});
+            base.bottom_tris.insert(base.bottom_tris.end(), {rv[0], ru[0], ru[1], rv[0], ru[1], rv[1]});
+            base.bottom_tris.insert(base.bottom_tris.end(), {rv[1], ru[1], ru[2], rv[1], ru[2], rv[2]});
         }
 
-        // 110m 规则网格闭合并连接空岛倒锥底壳内部，边缘自动收缩贴合岸内浮石龙骨底面
-        const double bstep = 110.0;
-        const int bcols = std::max(4, int(std::ceil((domain_e - domain_w) / bstep)) + 1);
-        const int brows = std::max(4, int(std::ceil((domain_s - domain_n) / bstep)) + 1);
-        std::vector<int32_t> bgrid(size_t(brows) * size_t(bcols), -1);
-        std::vector<double> bcd(size_t(brows) * size_t(bcols), -100.0);
-
-        for (int r = 0; r < brows; ++r) {
-            const double wz = domain_n + r * bstep;
-            for (int c = 0; c < bcols; ++c) {
-                const double wx = domain_w + c * bstep;
-                const size_t k = size_t(r) * bcols + c;
-                const double cd = eval_coast_fast(*this, wx, wz);
-                bcd[k] = cd;
-                if (cd < -bstep) continue;
-                double qx = wx, qz = wz;
-                if (cd < 8.5) {
-                    // 将岸边首圈网格点精确拉回临空壁底缘 (coast_dist == 8.5m)，使底壳与崖壁完美闭合无缺口！
-                    double gx = 0.0, gz = 0.0;
-                    const double fv = eval_coast_fast(*this, qx, qz, &gx, &gz);
-                    const double g2 = gx * gx + gz * gz;
-                    if (g2 > 1e-6) {
-                        const double push_in = std::clamp((8.5 - fv) / g2, -bstep * 1.2, bstep * 1.2);
-                        qx += push_in * gx;
-                        qz += push_in * gz;
-                    }
-                }
-                const auto s = sample_surface(qx, qz);
-                const auto s_xp = sample_surface(qx + 18.0, qz);
-                const auto s_zp = sample_surface(qx, qz + 18.0);
-                const double dbx = (s_xp.bottom_y - s.bottom_y) / 18.0;
-                const double dbz = (s_zp.bottom_y - s.bottom_y) / 18.0;
-                const uint8_t mat = lith_to_submat(lith_at(s.bottom_y + 3.0, s.strat_top_y, s.skel_top_y, strat));
-                bgrid[k] = int32_t(push_bot_v(qx, s.bottom_y, qz, dbx, -1.0, dbz, mat));
-            }
-        }
-        for (int r = 0; r + 1 < brows; ++r) {
-            for (int c = 0; c + 1 < bcols; ++c) {
-                const size_t k00 = size_t(r) * bcols + c, k10 = k00 + 1;
-                const size_t k01 = size_t(r + 1) * bcols + c, k11 = k01 + 1;
-                if (bgrid[k00] < 0 || bgrid[k10] < 0 || bgrid[k01] < 0 || bgrid[k11] < 0) continue;
-                if (std::max({bcd[k00], bcd[k10], bcd[k01], bcd[k11]}) < 2.0) continue;
-                const uint32_t v00 = uint32_t(bgrid[k00]), v10 = uint32_t(bgrid[k10]);
-                const uint32_t v01 = uint32_t(bgrid[k01]), v11 = uint32_t(bgrid[k11]);
-                // 朝下法线定向
-                base.bottom_tris.insert(base.bottom_tris.end(), {v00, v10, v11, v00, v11, v01});
-            }
-        }
     }
 
     // 7B. 构建全部天然三维地下空间实体网格（溶洞廊道 + 地下暗河水面 + 倾斜断层热液矿脉片 + 深部浮石巨洞）
