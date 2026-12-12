@@ -52,7 +52,9 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
         const LocalWaterForcing& weather, const WatershedReplayOptions& options, LocalMesh* finer_terrain = nullptr);
 
 // 同一床面、天气和通道。后续时刻从上次接受的地表及地下库存起算，较早时刻从原始天气首日回放。
-void seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
-        const WatershedReplayOptions& options, const std::function<void(int,double,double)>& progress = {});
+// 可选停止标志只允许从 false 变为 true。取消时返回 false，原检查点保持不变。
+bool seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
+        const WatershedReplayOptions& options, const std::function<void(int,double,double)>& progress = {},
+        const std::atomic<bool>* cancel = nullptr);
 
 }

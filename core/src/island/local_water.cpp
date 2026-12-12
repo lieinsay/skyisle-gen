@@ -453,7 +453,8 @@ std::vector<int> local_portal_cells(const LocalMesh& m,const std::vector<double>
     return cell_at;
 }
 
-LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>&day_frame) {
+LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const Config&c,const std::vector<int>&snapshots,double initial_depth,double max_step,const std::function<void(int,double,double)>&progress,const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>&day_frame,const std::atomic<bool>* cancel) {
+    if(cancel && cancel->load(std::memory_order_relaxed))return {};
     const auto setup_start=std::chrono::steady_clock::now();
     const size_t nc=m.cells.size(),nd=w.rain_mm.size();
     if(!m.hydraulic)throw std::invalid_argument("local water: build hydraulic_mesh() after terrain evolution");
@@ -913,6 +914,7 @@ LocalWaterResult local_water(const LocalMesh&m,const LocalWaterForcing&w,const C
         std::vector<double>evap_depth(nc);
         independent(nc,[&](size_t first,size_t last){for(size_t k=first;k<last;++k)if(included[k] && heat[k]>0)evap_depth[k]=pet[k]*std::pow(std::max(0.0,w.temp_c[day]+lapse*(w.reference_height_m-height[k])/1000),1.514)/heat[k];});
         while(elapsed<interval_stop-1e-6){
+            if(cancel && cancel->load(std::memory_order_relaxed))return {};
             if(progress && std::chrono::duration<double>(Clock::now()-progress_time).count()>30){progress(int(day),std::accumulate(volume.begin(),volume.end(),0.0),elapsed);progress_time=Clock::now();}
             double stop=interval_stop;if(day>=size_t(std::max(0,w.evaluation_start_day)) && elapsed<w.day_seconds*.5-1e-6)stop=std::min(stop,w.day_seconds*.5);if(int(day)==w.moment_day && elapsed<w.moment_seconds-1e-6)stop=std::min(stop,w.moment_seconds);
             const double dt=std::min(step,stop-elapsed),fraction=dt/w.day_seconds;const size_t n=ids.size();

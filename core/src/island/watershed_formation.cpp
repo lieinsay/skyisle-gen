@@ -57,15 +57,16 @@ WatershedReplay replay_watershed(const LocalMesh& bed, const Config& forming_con
     return result;
 }
 
-void seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
-        const WatershedReplayOptions& options, const std::function<void(int,double,double)>& progress) {
+bool seek_watershed(WatershedReplay& replay, const Config& forming_config, const LocalWaterForcing& weather,
+        const WatershedReplayOptions& options, const std::function<void(int,double,double)>& progress, const std::atomic<bool>* cancel) {
+    if (cancel && cancel->load(std::memory_order_relaxed)) return false;
     if (options.day < 0 || static_cast<size_t>(options.day) >= weather.rain_mm.size() ||
             !(options.seconds >= 0 && options.seconds < weather.day_seconds) ||
             !(options.max_step_seconds > 0 && std::isfinite(options.max_step_seconds))) {
         throw std::invalid_argument("watershed replay needs a valid source time and positive maximum step");
     }
     const auto& previous = replay.water;
-    if (previous.moment_day == options.day && previous.moment_seconds == options.seconds) return;
+    if (previous.moment_day == options.day && previous.moment_seconds == options.seconds) return true;
     LocalWaterForcing forcing;
     forcing.rain_mm = weather.rain_mm;
     forcing.temp_c = weather.temp_c;
@@ -105,11 +106,13 @@ void seek_watershed(WatershedReplay& replay, const Config& forming_config, const
             pipe.initial_patch_m3 = stock.final_patch_m3;
         }
     }
-    auto next = local_water(replay.terrain, forcing, forming_config, {}, 0, options.max_step_seconds, progress);
+    auto next = local_water(replay.terrain, forcing, forming_config, {}, 0, options.max_step_seconds, progress, {}, cancel);
+    if (cancel && cancel->load(std::memory_order_relaxed)) return false;
     if (next.moment_day != options.day || next.moment_seconds != options.seconds) {
         throw std::runtime_error("watershed replay did not reach the requested time");
     }
     replay.water = std::move(next);
+    return true;
 }
 
 }

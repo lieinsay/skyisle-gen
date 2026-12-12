@@ -1,6 +1,7 @@
 #pragma once
 #include "skyisle/island/types.hpp"
 #include "skyisle/island/watershed_geometry.hpp"
+#include <atomic>
 #include <functional>
 namespace skyisle::island {
 inline constexpr const char* LOCAL_WATER_MODEL_ID="pl-fv-dwe-v6-dry-storage-head";
@@ -320,10 +321,12 @@ struct LocalWaterResult {
     double max_local_residual=0,max_surface_jump=0;
     int substeps=0,retries=0,iterations=0;
 };
+// cancel 仅由调用方单向置位，取消时返回空结果，不能用作已完成的水账。
 LocalWaterResult local_water(const LocalMesh& mesh,const LocalWaterForcing& forcing,
     const Config& cfg,const std::vector<int>& snapshot_days,double initial_depth=0,
     double max_step_seconds=3600,const std::function<void(int,double,double)>& progress={},
-    const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>& day_frame={});
+    const std::function<void(int,const std::vector<double>&,const std::vector<double>&,const std::vector<int>&,double,const std::vector<double>&,double)>& day_frame={},
+    const std::atomic<bool>* cancel=nullptr);
 std::array<double,3> local_water_precision_probe(double datum);
 std::array<double,3> local_water_block_linear_probe();
 std::array<double,3> local_water_empty_storage_probe();
