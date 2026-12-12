@@ -4332,6 +4332,8 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
             bay = bay && dam < 0 && (terminal || ((!source || st.s_m > outlet_s) &&
                 st.z_orig <= std::min(lakes[rc.into_lake].spill_m, receiving_stage)));
             const bool joined = rc.down_reach >= 0 && receiving_stage > -1.e8;
+            // 直排岛缘的天然溢流同样逐段结算摩阻，末站取自由出流的正常水位。
+            const bool free_outlet = source && source_flow > 1.e-5 && source_stage > source->spill_m && dam < 0;
             double stage_local;
             bool backwater = false;
             if (bay || (joined && terminal && q > 1.e-4)) {
@@ -4341,7 +4343,7 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
                                              ? (st.z_thalweg - 0.45)
                                              : ((st.z_sill > st.z_thalweg + 0.15) ? (st.z_sill - 0.02) : (st.z_thalweg - 0.05));
                 stage_local = dry_stage;
-            } else if ((rc.into_lake >= 0 || joined) && dam < 0 && !terminal) {
+            } else if ((rc.into_lake >= 0 || joined || free_outlet) && dam < 0 && !terminal) {
                 // 河口和支流汇口从已知尾水位逐段解复合断面摩阻。
                 const double ds = rc.stations[i + 1].s_m - st.s_m;
                 backwater = true;
@@ -4369,6 +4371,8 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
                     const double drawdown = (source_stage - source->spill_m) / 3.;
                     const double upstream = smoothstep3(1. + (st.s_m - outlet_s) / funnel);
                     const double available = source_stage - upstream * drawdown;
+                    // 自由跌水段从临界水深进入下游。缓流近似不能把已转换的速度水头加回堰后。
+                    if (free_outlet) stage = std::min(stage, available);
                     stage = available + mix * (stage - available);
                 } else {
                     const double mix = smoothstep3((st.s_m - outlet_s - 4.0) / 32.0);
@@ -4400,7 +4404,8 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
             const double step_s = (i > 0) ? std::max(1.0, st.s_m - rc.stations[i - 1].s_m) : 15.0;
             const double backwater_len = std::max(45.0, 1.8 * st.d_max_m / std::max(0.0015, st.slope));
             const double decay = std::clamp(-std::expm1(-step_s / backwater_len), 0.04, 0.45);
-            down_stage = rc.into_lake >= 0 || joined ? stage : stage - std::max(0.0, stage - stage_local) * decay;
+            down_stage = rc.into_lake >= 0 || joined || free_outlet
+                ? stage : stage - std::max(0.0, stage - stage_local) * decay;
 
             const double d_max = std::max(0.0, state.reach_stage_m[r][i] - st.z_thalweg);
             state.reach_max_depth_m[r][i] = d_max;
