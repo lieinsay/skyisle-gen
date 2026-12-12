@@ -614,7 +614,7 @@ public:
     // 任意平面/三维坐标微秒级连续采样
     ContinuousSurfaceSample sample_surface(double x, double z) const;
     ContinuousSurfaceSample sample_hydraulic_surface(double x, double z) const;
-    GeologyPoint3D sample_geology_3d(double x, double y, double z) const;
+    GeologyPoint3D sample_geology_3d(double x, double y, double z, const WaterMomentState* water = nullptr) const;
 
     // 毫秒级多历日水情求解与主河深水段统计（支持可选动态人工水工节点覆写）
     WaterMomentState solve_water_moment(const LocalWaterForcing& weather, int day, double seconds = 27000.0,

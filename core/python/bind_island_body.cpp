@@ -646,8 +646,8 @@ void bind_island_body(nb::module_& m) {
             d["pipes"] = plist;
             return d;
         }, "base"_a, "water"_a, "rain_today_mm"_a = 0.0)
-        .def("sample_geology_3d", [](const IslandBody3D& self, double x, double y, double z) {
-            const auto gp = self.sample_geology_3d(x, y, z);
+        .def("sample_geology_3d", [](const IslandBody3D& self, double x, double y, double z, const WaterMomentState* water) {
+            const auto gp = self.sample_geology_3d(x, y, z, water);
             nb::dict d;
             d["mat"] = int(gp.mat);
             d["mat_name"] = std::string(subsurface_mat_name(gp.mat));
@@ -663,7 +663,7 @@ void bind_island_body(nb::module_& m) {
             d["ksat_m_day"] = gp.ksat_m_day;
             d["cavity_id"] = gp.cavity_id;
             return d;
-        }, "x"_a, "y"_a, "z"_a)
+        }, "x"_a, "y"_a, "z"_a, "water"_a = nb::none())
         .def("sample_voxel_geology", [](const IslandBody3D& self, double cx, double cz,
                                         double span_xz_m, double voxel_m, int max_ny, int threads) {
             VoxelGeologyVolume vol;

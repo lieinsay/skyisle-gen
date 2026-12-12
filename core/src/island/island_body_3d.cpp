@@ -3995,8 +3995,8 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
     return out;
 }
 
-GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) const {
-    return geology_in_column(x,y,z,sample_surface(x,z),nullptr);
+GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z, const WaterMomentState* water) const {
+    return geology_in_column(x,y,z,sample_surface(x,z),water);
 }
 
 GeologyPoint3D IslandBody3D::geology_in_column(double x, double y, double z,

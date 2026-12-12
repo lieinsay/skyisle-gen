@@ -1949,9 +1949,9 @@ int main() try {
             const auto stream=read.stream_edges(flowing);
             CHECK(stream.size()==c.nodes.size() && stream.front()[1]==read.cavities[0].nodes.front().y);
             const auto& at=c.nodes.front();
-            const auto local=read.sample_cross_section(at.x-4.,at.z,at.x+4.,at.z,17,17,nullptr,at.y-4.,at.y+4.);
+            const auto local=read.sample_cross_section(at.x-4.,at.z,at.x+4.,at.z,17,17,&flowing,at.y-4.,at.y+4.);
             CHECK(local.y_min==at.y-4. && local.y_max==at.y+4.);
-            CHECK(local.mat_grid[8*17+8]==read.sample_geology_3d(at.x,at.y,at.z).mat);
+            CHECK(local.mat_grid[8*17+8]==read.sample_geology_3d(at.x,at.y,at.z,&flowing).mat);
             const double diverted=flowing.cavity_flow_m3s[0];
             CHECK(diverted>0.);
             for (int i=0; i<=r.spring_station; ++i) {

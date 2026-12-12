@@ -738,9 +738,25 @@ class Terrain3DViews:
 
     def underground_flow(self, q: dict) -> dict:
         """地下体和地形网格跨日共享，真实流量独立按岛历查询。"""
-        ctx, body, _, _, info, node = self._resolve_body(q)
+        ctx, body, _, meta, info, node = self._resolve_body(q)
         year, day = int(q.get("year", 0)), int(q.get("day", 85))
         wm, _, method = water_at_date(ctx, info, body, node, year, day, float(q.get("seconds", 27000)))
+        if "portal" in q:
+            idx = int(q["portal"])
+            side = q.get("side")
+            if side not in ("inlet", "outlet") or not 0 <= idx < len(meta["cavities"]):
+                raise ValueError("洞口索引或方向无效")
+            cv = meta["cavities"][idx]
+            if cv["kind"] != 0 or not cv["open_" + side]:
+                raise ValueError("此地下体没有对应的地表开口")
+            # 仅在定位洞口时按半米取样，返回 C++ 实床水位与带符号水深，干湿边界沿用水系台口径。
+            x, _, z = cv[side]
+            offsets = np.arange(-64, 65, dtype=np.float64) * .5
+            xx, zz = np.meshgrid(offsets + x, offsets + z)
+            points = np.column_stack((xx.ravel(), zz.ravel()))
+            values = body.water_profile(points, wm)
+            return dict(steps=len(offsets), step_m=.5, day=wm.day, seconds=wm.seconds,
+                        depths=np.round(values[:, 3], 4).tolist(), bed=np.round(values[:, 1], 4).tolist())
         return dict(year=year, day=day, seconds=wm.seconds, method=method, flow_m3s=wm.cavity_flow_m3s,
                     coupled=getattr(body, "subsurface_network", False),
                     stream_edges=body.stream_edges(wm) if getattr(body, "subsurface_network", False) else [])
@@ -783,10 +799,15 @@ class Terrain3DViews:
         }
 
     def probe(self, q: dict) -> dict:
-        _ctx, body, _base, _meta, _zinfo, _node = self._resolve_body(q)
+        ctx, body, _base, _meta, info, node = self._resolve_body(q)
+        water = {}
+        if getattr(body, "subsurface_network", False) and "day" in q:
+            wm, _, _ = water_at_date(ctx, info, body, node, int(q.get("year", 0)), int(q["day"]),
+                                     float(q.get("seconds", 27000)))
+            water["water"] = wm
         x, z = float(q["x"]), float(q["z"])
         sf = body.sample_surface(x, z)
-        top_gp = body.sample_geology_3d(x, float(sf["ground_y"]) - 0.03, z)
+        top_gp = body.sample_geology_3d(x, float(sf["ground_y"]) - 0.03, z, **water)
         layers = []
         if sf["land"] and sf["ground_y"] > sf["bottom_y"]:
             gy = float(sf["ground_y"])
@@ -806,7 +827,7 @@ class Terrain3DViews:
             cur_sat = False
             cur_cav = -1
             for idx_y, yv in enumerate(ys):
-                gp = body.sample_geology_3d(x, float(yv), z)
+                gp = body.sample_geology_3d(x, float(yv), z, **water)
                 m_id = int(gp["mat"])
                 if m_id == 0:
                     continue
@@ -816,7 +837,7 @@ class Terrain3DViews:
                         lo_y, hi_y = float(yv), float(ys[max(0, idx_y - 1)])
                         for _ in range(6):
                             mid_y = 0.5 * (lo_y + hi_y)
-                            if int(body.sample_geology_3d(x, mid_y, z)["mat"]) == cur_mat:
+                            if int(body.sample_geology_3d(x, mid_y, z, **water)["mat"]) == cur_mat:
                                 hi_y = mid_y
                             else:
                                 lo_y = mid_y
