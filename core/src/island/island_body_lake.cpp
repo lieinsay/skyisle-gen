@@ -75,6 +75,15 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
             root_cost = cost;
         }
     }
+    // 距湖心较近的浅台有时高于首个蓄水档，不能用它的高程给整个盆底设门槛。
+    // 在首档已淹没的盆内核心中按最终实床选最低点，避免低水位库容不可逆。
+    if (!lk.basin.exterior.empty() && bed_at(start) >= lk.level_curve_m[1]) {
+        for (const auto& cp : lk.core_pts) {
+            const int k = cell(cp);
+            if (bed_at(k) < std::min(bed_at(start), lk.level_curve_m[1]) &&
+                !outside_lake_basin(lk, west + (k % cols) * step, north + (k / cols) * step)) start = k;
+        }
+    }
     using Entry = std::pair<double, int>;
     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
     queue.push({head[start] = crest[start] = bed_at(start), start});
