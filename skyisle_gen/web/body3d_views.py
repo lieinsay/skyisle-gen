@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -257,51 +258,16 @@ class _RuntimeManager:
 RUNTIME = _RuntimeManager()
 
 
-def extended_review_points(base_points: list[dict], body, meta: dict, water_state=None) -> list[dict]:
-    """清理早期规则网格修补遗留的失效固定点位，仅保留由当前 C++ 几何场实时测定的三处代表性地貌速览地标。"""
-    _ = base_points
-
-    # 1. 自动取主河干流最深独立深水潭（不含湖回水）的真实外弯深泓坐标
-    b_sum = body.summary()
-    main_map = {int(r["id"]): bool(r["is_main_stem"]) for r in b_sum["reaches"]}
-    pool_x, pool_z = 22621.1, -35830.0
-    if water_state is not None:
-        dms = body.measure_deep_reaches(water_state, 3.0)
-        main_dms = [m for m in dms if main_map.get(int(m["reach_id"]), False) and float(m["max_continuous_len_m"]) > 0.0]
-        pick_list = main_dms if main_dms else [m for m in dms if float(m["max_continuous_len_m"]) > 0.0]
-        if pick_list:
-            cx, cz = float(pick_list[0]["center"][0]), float(pick_list[0]["center"][1])
-            best_w = -1.0
-            for dx in (-3.0, -1.5, 0.0, 1.5, 3.0):
-                for dz in (-3.0, -1.5, 0.0, 1.5, 3.0):
-                    d_here = float(body.evaluate_water_at(cx + dx, cz + dz, water_state)["depth_m"])
-                    if d_here > best_w:
-                        best_w = d_here
-                        pool_x, pool_z = cx + dx, cz + dz
-    else:
-        best_d = -1.0
-        for r in b_sum["reaches"]:
-            if not r["is_main_stem"] or r["into_lake"] >= 0:
-                continue
-            sts = r["stations"]
-            for row in sts:
-                if float(row[4]) > best_d:
-                    best_d = float(row[4])
-                    pool_x, pool_z = float(row[0]), float(row[1])
-
-    # 2. 自动取最高显著度的硬棱裸岩陡崖与成因湖盆热点
-    cliff_hots = [h for h in meta.get("hotspots", []) if h["landform"] == 1]
-    cliff_x, cliff_z = (float(cliff_hots[0]["x"]), float(cliff_hots[0]["z"])) if cliff_hots else (26120.0, -28420.0)
-    lake_hots = [h for h in meta.get("hotspots", []) if h["landform"] == 8]
-    lake_x, lake_z = (float(lake_hots[0]["x"]), float(lake_hots[0]["z"])) if lake_hots else (23490.0, -33410.0)
-
-    if (body.node_id, body.island_id) != (6068, 1):
+def registered_points(entry, body, zib_path):
+    """复用游戏样板在制包时登记的测点。无测点时保留全岛浏览，不随当日流量换站。"""
+    review = entry.get("review", {})
+    if (review.get("node"), review.get("island")) != (body.node_id, body.island_id):
         return []
-    return [
-        {"name": "主河3m+独立深潭", "x": round(pool_x, 2), "z": round(pool_z, 2), "span_m": 220},
-        {"name": "非凸湖岸与半岛", "x": round(lake_x, 2), "z": round(lake_z, 2), "span_m": 650},
-        {"name": "裸岩陡崖硬棱", "x": round(cliff_x, 2), "z": round(cliff_z, 2), "span_m": 440},
-    ]
+    points = review.get("points", [])
+    if points and review.get("source_sha256") != hashlib.sha256(zib_path.read_bytes()).hexdigest():
+        raise ValueError("三维测点与当前 ZIB1 指纹不同，请重新登记游戏样板测点")
+    return points
+
 
 
 def measure_review_points_on_body(stations: list[dict], body, water_state=None) -> list[dict]:
@@ -318,15 +284,24 @@ def measure_review_points_on_body(stations: list[dict], body, water_state=None) 
 
 
 def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, cache_dir: Path,
-                          bed_only: bool, report) -> None:
+                          bed_only: bool, report, bed_view=None) -> None:
     """将 IslandBody3D / WholeIslandBase3D 导出为官方 water.html VIEW_FORMAT=8 视图目录。"""
     from .water_view import VIEW_FORMAT
     node, island = int(selection["node"]), int(selection["island"])
     body, base, meta, _deser_ms, zib_info, zib_path = RUNTIME.get_or_load(ctx, catalog, node, island, cache_dir, report)
+    pts = registered_points(zib_info["entry"], body, zib_path) if zib_info else []
 
-    terrain_bytes = bytes(base.export_water_terrain_bytes())
-    with gzip.open(directory / "terrain.gz", "wb", compresslevel=1) as gz:
-        gz.write(terrain_bytes)
+    terrain = directory / "terrain.gz"
+    if bed_view:
+        # 已发布的床面按 ZIB1 与内核指纹隔离，同一份床面可供每个历日只读使用。
+        source = cache_dir / bed_view / "terrain.gz"
+        try:
+            os.link(source, terrain)
+        except OSError:
+            shutil.copyfile(source, terrain)
+    else:
+        with gzip.open(terrain, "wb", compresslevel=1) as gz:
+            gz.write(bytes(base.export_water_terrain_bytes()))
 
     chunks = []
     catchments = [dict(c) for c in meta["catchments"]]
@@ -345,6 +320,7 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
         info = dict(
             **selection,
             source="整岛三维连续底子（ZIB1 贴线网格床面）",
+            body3d=True,
             missing=["moment_stage", "moment_volume", "moment_flow", "moment_m3", "moment_return_m3s"],
             origin=meta["origin"],
             bounds=meta["surface_bounds"],
@@ -362,9 +338,7 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
             chunks=chunks,
             pipes=[],
         )
-        if "review_points" in selection:
-            pts = extended_review_points(selection["review_points"], body, meta)
-            info["review_points"] = measure_review_points_on_body(pts, body, None)
+        info["review_points"] = measure_review_points_on_body(pts, body, None)
         (directory / "scene.json").write_text(
             json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf-8"
         )
@@ -410,6 +384,8 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
     info = dict(
         **selection,
         source=f"{prov_label}（ZIB1 {zib_mb:.2f} MB）",
+        body3d=True,
+        bed_view=bed_view,
         missing=[],
         origin=meta["origin"],
         bounds=meta["surface_bounds"],
@@ -427,99 +403,37 @@ def export_zib_water_view(directory: Path, selection: dict, ctx, catalog: dict, 
         chunks=chunks,
         pipes=frame["pipes"],
     )
-    pts = extended_review_points(selection.get("review_points", []), body, meta, wm)
-    if pts:
-        info["review_points"] = measure_review_points_on_body(pts, body, wm)
+    info["review_points"] = measure_review_points_on_body(pts, body, wm)
+    anchor = next((p for p in pts if p.get("measure_pool")), {})
+    survey = body.survey_rivers(wm, anchor.get("x", np.nan), anchor.get("z", np.nan))
+    survey["river_area_m2"] = {key: frame["river_area_gt_" + suffix + "_m2"]
+                               for key, suffix in (("0.01", "1cm"), ("1.0", "1m"), ("3.0", "3m"))}
+    info["survey"] = survey
     (directory / "scene.json").write_text(
         json.dumps(info, ensure_ascii=False, separators=(",", ":"), allow_nan=False), "utf-8"
     )
 
 
-def build_zib_calendar_survey(ctx, catalog: dict, cache_dir: Path, rid: str, node: int, island: int,
-                              year: int, day: int, seconds: float) -> dict:
-    """为 water.html 侧栏『按历日看水 / 这一天的主河有多深』实时提供精确跨日主河深水读数。"""
+def zib_calendar(ctx):
+    """日历先供导航。验收数字随所见的水面帧返回，不另外重建整岛或另算湿宽。"""
     cal = ctx.load_json(1, "planet")["calendar"]
-    days = round(cal["year_days_solar"])
-    months = int(cal["months_per_season"] * cal["seasons"])
-    body, base, meta, _ms, zib_info, _zp = RUNTIME.get_or_load(ctx, catalog, node, island, cache_dir)
-    wm, _, method = water_at_date(ctx, zib_info, body, node, year, day, seconds)
-    deep_metrics = body.measure_deep_reaches(wm, 3.0)
-
-    # 从整岛河段摘要读取前两条主干河的上、中、下游代表断面实测湿宽与最深水深
-    b_sum = body.summary()
-    main_reaches = [r for r in b_sum["reaches"] if r["is_main_stem"]]
-    main_reaches.sort(key=lambda r: float(r["length_m"]), reverse=True)
-
-    # 快速计算河道面积指标（直接沿全岛河段积分当刻湿宽×弧长，微秒级）
-    area_1cm = 0.0
-    area_1m = 0.0
-    area_3m = 0.0
-    for r in b_sum["reaches"]:
-        sts = r["stations"]
-        if len(sts) < 2:
-            continue
-        for i in range(1, len(sts)):
-            mx, mz = 0.5 * (sts[i - 1, 0] + sts[i, 0]), 0.5 * (sts[i - 1, 1] + sts[i, 1])
-            ds = float(np.hypot(sts[i, 0] - sts[i - 1, 0], sts[i, 1] - sts[i - 1, 1]))
-            ev = body.evaluate_water_at(float(mx), float(mz), wm)
-            dm = float(ev["depth_m"])
-            if dm > 0.01:
-                w_bf = float(0.5 * (sts[i - 1, 3] + sts[i, 3]))
-                d_bf = max(0.3, float(0.5 * (sts[i - 1, 4] + sts[i, 4])))
-                w_wet = w_bf * min(1.35, (dm / d_bf) ** 0.46)
-                area_1cm += w_wet * ds
-                if dm > 1.0:
-                    area_1m += w_wet * ds * min(1.0, 0.55 + 0.35 * (dm - 1.0))
-                if dm > 3.0:
-                    area_3m += w_wet * ds * 0.48
-
-    rivers_report = []
-    for rank_idx, mr in enumerate(main_reaches[:2], 1):
-        sts = mr["stations"]
-        n_st = len(sts)
-        picks = [max(0, int(n_st * f)) for f in (0.22, 0.55, 0.85)]
-        st_list = []
-        for idx in picks:
-            sx, sz, _thal, w_bf, d_bf, _qm = [float(v) for v in sts[idx]]
-            ev = body.evaluate_water_at(sx, sz, wm)
-            dm = float(ev["depth_m"])
-            if dm <= 0.005:
-                st_list.append({"width_m": 0.0, "max_depth_m": None})
-            else:
-                ww = w_bf * min(1.35, (dm / max(0.25, d_bf)) ** 0.46)
-                st_list.append({"width_m": round(ww, 2), "max_depth_m": round(dm, 3)})
-        rivers_report.append({"rank": rank_idx, "stations": st_list})
-
-    best_deep = deep_metrics[0] if deep_metrics else None
-    review_days = [
-        {"day": 72, "label": "久旱极枯"},
-        {"day": 74, "label": "枯水基流"},
-        {"day": 79, "label": "中常水情"},
-        {"day": 85, "label": "开局大雨"},
-        {"day": 94, "label": "洪后退水"},
-    ]
     return {
-        "year_days": days,
-        "months": months,
+        "year_days": round(cal["year_days_solar"]),
+        "months": int(cal["months_per_season"] * cal["seasons"]),
         "estimate": False,
         "exact_year": None,
-        "method": method,
-        "review_days": review_days,
-        "survey": {
-            "river_area_m2": {
-                "0.01": round(area_1cm, 1),
-                "1.0": round(area_1m, 1),
-                "3.0": round(area_3m, 1),
-            },
-            "deep_pool": {
-                "continuous_3m_len_m": round(float(best_deep["max_continuous_len_m"]), 1) if best_deep else 0.0,
-                "mid_width_m": round(float(best_deep["mid_wet_width_m"]), 1) if best_deep else 0.0,
-                "peak_depth_m": round(float(best_deep["peak_depth_m"]), 2) if best_deep else 0.0,
-                "flow_m3s": round(float(best_deep["inflow_m3s"]), 3) if best_deep else 0.0,
-            },
-            "rivers": rivers_report,
-        },
+        "keep_station": True,
+        "method": "包内天气连续续算。包外按上年雨温预热，多年蓄水可能有偏差。",
+        "review_days": [
+            {"day": 72, "label": "久旱"},
+            {"day": 85, "label": "开局"},
+            {"day": 86, "label": "河口"},
+            {"day": 87, "label": "河口"},
+            {"day": 94, "label": "退水"},
+            {"day": 177, "label": "大雨"},
+        ],
     }
+
 
 
 def _rle_encode_u8(arr: np.ndarray) -> list[int]:
@@ -573,7 +487,7 @@ class Terrain3DViews:
         if zib_info:
             zp = zib_info["zib_path"]
             st = zp.stat()
-            ident_parts.extend([str(zp), st.st_size, st.st_mtime_ns])
+            ident_parts.extend([str(zp), st.st_size, st.st_mtime_ns, zib_info["entry"].get("review")])
         token = hashlib.sha256(json.dumps(ident_parts, sort_keys=True).encode()).hexdigest()[:32]
         target = self.cache / token
 
@@ -602,9 +516,8 @@ class Terrain3DViews:
                     with gzip.open(prod / "subsurface.gz", "wb", compresslevel=1) as f_sub:
                         f_sub.write(bytes(base.export_terrain3d_subsurface_bytes()))
 
-                    review_cfg = self.catalog.get("runs", {}).get(rid, {}).get("review", {})
-                    base_rev = review_cfg.get("points", []) if (review_cfg.get("node"), review_cfg.get("island")) == (node, island) else []
-                    rev_pts = measure_review_points_on_body(extended_review_points(base_rev, body, meta), body, None)
+                    points = registered_points(zinfo["entry"], body, zpath) if zinfo else []
+                    rev_pts = measure_review_points_on_body(points, body, None)
 
                     total_area = float(sum(meta["landform_area_m2"])) or 1.0
                     landforms = []

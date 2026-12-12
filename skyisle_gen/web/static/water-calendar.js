@@ -6,6 +6,7 @@ async function setupWaterCalendar(query) {
   const el = id => document.getElementById(id);
   const year = el('water-year'), month = el('water-month'), day = el('water-day'), time = el('water-time');
   const total = cal.year_days;
+  if (cal.keep_station) el('exact-day').textContent = '查看水情';
   const months = cal.months;
   const first = m => Math.ceil((m - 1) * total / months);
   const ordinal = Number(query.get('day'));
@@ -31,12 +32,16 @@ async function setupWaterCalendar(query) {
     const url = new URL(location.href);
     for (const [k,v] of Object.entries({year:y,day:d,seconds:s})) url.searchParams.set(k,v);
     if (mode!=='exact') url.searchParams.set('mode',mode); else url.searchParams.delete('mode');
-    if (whole) for (const key of ['station','pipe','catchment','outlet','areas','view','minor']) url.searchParams.delete(key);
+    if (whole) {
+      for (const key of ['pipe','catchment','outlet','areas','view','minor']) url.searchParams.delete(key);
+      if (!cal.keep_station) url.searchParams.delete('station');
+    }
     return url;
   };
   for (const opt of cal.review_days) {
     const a = document.createElement('a');
     a.href = makeURL(0,opt.day,27000,'exact',true);
+    if (cal.keep_station) a.onclick = () => { a.href = makeURL(0,opt.day,27000,'exact',true); };
     a.textContent = opt.label+' · '+opt.day+' 天';
     if (+year.value===0 && ordinal===opt.day && seconds===27000 && !query.has('mode')) a.setAttribute('aria-current','date');
     el('review-days').append(a);
@@ -47,23 +52,34 @@ async function setupWaterCalendar(query) {
     const [h,m,s=0] = time.value.split(':').map(Number);
     location.assign(makeURL(Number(year.value),first(Number(month.value))+Number(day.value)-1,h*3600+m*60+s,mode,false));
   };
-  if (cal.survey && (seconds===27000 || cal.survey.deep_pool)) {
-    const s = cal.survey, fmt = v => v.toLocaleString('zh-CN',{maximumFractionDigits:1});
-    let areaText = '全岛归为河道流水的面积中，深过 1 厘米的有 '+fmt(s.river_area_m2['0.01'])+' 平方米，深过 1 米的有 '+fmt(s.river_area_m2['1.0'])+' 平方米';
-    if (s.river_area_m2['3.0'] != null) areaText += '，深过 3 米的有 '+fmt(s.river_area_m2['3.0'])+' 平方米';
-    areaText += '。湖盆和坡面另计。';
-    if (s.deep_pool && s.deep_pool.continuous_3m_len_m > 0) {
-      areaText += ' 主河独立深水潭（不含湖回水）连续 ≥3 米段长 '+fmt(s.deep_pool.continuous_3m_len_m)+' 米，中点湿宽 '+fmt(s.deep_pool.mid_width_m)+' 米，最深 '+s.deep_pool.peak_depth_m.toFixed(2)+' 米（流量 '+s.deep_pool.flow_m3s.toFixed(3)+' m³/s）。';
-    }
-    el('river-area').textContent = areaText;
-    for (const river of s.rivers) {
-      const p = document.createElement('p');
-      const values = river.stations.map(st=>st.max_depth_m===null ? '中心线无连续河水' :
-        '宽 '+fmt(st.width_m)+' 米、最深 '+(st.max_depth_m>=1.0 ? st.max_depth_m.toFixed(2)+' 米' : fmt(st.max_depth_m*100)+' 厘米'));
-      p.textContent = river.rank+' 号流域沿最长河支取三个断面，从上游至下游依次为 '+values.join(' / ')+'。';
-      el('main-river-lines').append(p);
-    }
-    el('main-river-survey').hidden = false;
-  }
+  if (cal.survey && (seconds===27000 || cal.survey.deep_pool)) showWaterSurvey(cal.survey);
   el('water-calendar').hidden = false;
+}
+
+function showWaterSurvey(s, fixed = false) {
+  const el = id => document.getElementById(id);
+  const fmt = v => v.toLocaleString('zh-CN',{maximumFractionDigits:1});
+  const area = s.river_area_m2;
+  let text = fixed ? '按本帧河道水面网格估算，' : '全岛河道流水中，';
+  text += '深过 1 厘米的有 '+fmt(area['0.01'])+' 平方米，深过 1 米的有 '+fmt(area['1.0'])+' 平方米';
+  if (area['3.0'] != null) text += '，深过 3 米的有 '+fmt(area['3.0'])+' 平方米';
+  text += '。湖盆另计。';
+  const pool = s.deep_pool;
+  if (pool?.continuous_3m_len_m > 0) {
+    text += fixed ? ' 从固定测点沿深泓量得，水深超过 3 米的连续河段长 ' : ' 主河独立深潭连续 ≥3 米段长 ';
+    text += fmt(pool.continuous_3m_len_m)+' 米，'+(fixed ? '中点超过 3 米的水带宽 ' : '中点湿宽 ')+
+      fmt(pool.mid_width_m)+' 米，最深 '+pool.peak_depth_m.toFixed(2)+' 米。';
+    text += fixed ? '上、下游流量各为 '+pool.flow_m3s.toFixed(3)+'、'+pool.outflow_m3s.toFixed(3)+' m³/s。' :
+      '流量 '+pool.flow_m3s.toFixed(3)+' m³/s。';
+  } else if (fixed && pool) text += ' 固定测点此时没有超过 3 米的连续河道深水。';
+  el('river-area').textContent = text;
+  el('main-river-lines').replaceChildren(...s.rivers.map(river => {
+    const p = document.createElement('p');
+    const values = river.stations.map(st => st.max_depth_m===null || st.width_m<=0 ? '无连续河水' :
+      '宽 '+fmt(st.width_m)+' 米、最深 '+(st.max_depth_m>=1 ? st.max_depth_m.toFixed(2)+' 米' : fmt(st.max_depth_m*100)+' 厘米'));
+    const label = fixed ? '河段 '+river.reach+' 四等分处的三个断面' : river.rank+' 号流域最长河支的三个断面';
+    p.textContent = label+'，从上游至下游依次为 '+values.join(' / ')+'。';
+    return p;
+  }));
+  el('main-river-survey').hidden = false;
 }

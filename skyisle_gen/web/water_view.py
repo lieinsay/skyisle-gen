@@ -273,9 +273,9 @@ class WaterViews:
         if not rid or rid in (".","..") or Path(rid).name != rid or ":" in rid or "\\" in rid:
             raise ValueError("无效的行星产物名")
         ctx = _ctx_from_run(str(self.out/rid))
-        from .body3d_views import build_zib_calendar_survey, find_zib_entry
+        from .body3d_views import zib_calendar, find_zib_entry
         if find_zib_entry(ctx, self.catalog, node, island) is not None:
-            return build_zib_calendar_survey(ctx, self.catalog, self.cache, rid, node, island, year, day, seconds)
+            return zib_calendar(ctx)
         cal = ctx.load_json(1,"planet")["calendar"]
         days = round(cal["year_days_solar"])
         months = int(cal["months_per_season"]*cal["seasons"])
@@ -318,11 +318,12 @@ class WaterViews:
             zfiles = [zib_info["zib_path"], ctx.out_dir / "manifest.json", Path(_core.__file__), Path(body3d_views.__file__)]
             if zib_info.get("weather_path") and Path(zib_info["weather_path"]).is_file():
                 zfiles.append(Path(zib_info["weather_path"]))
-            zident = ["zib-water", sel, [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in zfiles]]
+            zident = ["zib-water", sel, [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in zfiles],
+                      review.get("source_sha256")]
             token = hashlib.sha256(json.dumps(zident, sort_keys=True).encode()).hexdigest()[:32]
             target = self.cache / token
-            bed_sel = {k: v for k, v in sel.items() if k not in ("day", "seconds")}
-            bed_token = hashlib.sha256(json.dumps(["zib-bed", bed_sel, zident[2]], sort_keys=True).encode()).hexdigest()[:32]
+            bed_sel = {k: v for k, v in sel.items() if k not in ("year", "day", "seconds")}
+            bed_token = hashlib.sha256(json.dumps(["zib-bed", bed_sel, zident[2:]], sort_keys=True).encode()).hexdigest()[:32]
 
             def zib_export(product, selection, report):
                 if not (self.cache / bed_token / "scene.json").is_file():
@@ -338,7 +339,7 @@ class WaterViews:
                 with self.lock:
                     if token in self.jobs:
                         self.jobs[token]["bed_view"] = bed_token
-                body3d_views.export_zib_water_view(product, selection, ctx, self.catalog, self.cache, False, report)
+                body3d_views.export_zib_water_view(product, selection, ctx, self.catalog, self.cache, False, report, bed_token)
 
             with self.lock:
                 if not (target / "scene.json").is_file() and self.jobs.get(token, {}).get("state") != "pending":

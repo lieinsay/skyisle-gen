@@ -36,6 +36,7 @@ const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const norm = a => Math.hypot(...a);
 const waterClasses = ['其他地表水', '河道流水', '湖盆蓄水', '坡面径流', '小型洼地蓄水'];
 const shownClasses = () => waterClasses.reduce((mask, _, id) => mask | (Number($('class-' + id).checked) << id), 0);
+const opaqueLand = () => scene?.body3d && !activeCatchment && Number($('alpha').value) === 0;
 const title = {
   flowing: '正在出流',
   stored: '有存水 · 未出流',
@@ -72,6 +73,7 @@ function metric(id, v, unit, digits = 2) {
 
 let scene, sceneToken, gpu, selected = null, probe = null, frame = 0, width = 1, height = 1, basis;
 let activeCatchment = 0;
+let reviewIndex = -1, bankAbove = false;
 const camera = {
   target: [0, 0, 0],
   yaw: .55,
@@ -114,9 +116,23 @@ function sceneURL() {
   if (camera.mode === '侧视') url.set('view', 'side');
   if (camera.mode === '俯视') url.set('view', 'top');
   if (camera.mode === '流域' && region) url.set('view','region');
+  if (scene?.body3d) {
+    if (!$('show-surface').checked) url.set('bare','1');
+    const terrain = new URL($('terrain-review').href);
+    if (reviewIndex >= 0 && !selected && !activeCatchment) {
+      url.set('station', String(reviewIndex+1));
+      terrain.searchParams.set('station', String(reviewIndex+1));
+      if (bankAbove) url.set('above','1');
+    } else terrain.searchParams.delete('station');
+    $('terrain-review').href = terrain;
+  }
   history.replaceState(null, '', '?' + url);
 }
 function fit() {
+  reviewIndex = -1;
+  for (const button of $('review-stations').children) button.setAttribute('aria-pressed', 'false');
+  $('bank-tools').hidden = true;
+  $('review-reading').textContent = '';
   camera.yaw = .48;
   camera.pitch = .64;
   camera.mode = '全岛';
@@ -281,6 +297,33 @@ function setAngle(mode) {
   redraw();
 }
 
+// 仅用完整湿面求实际水面梯度。干端的负水深用于裁边，不能拿来求水面朝向。
+// 各分块同一原生顶点只取一份面积加权法线，孤立湿边没有可用梯度时保持水平。
+function waterNormals(points, ids, vertices) {
+  const sums = new Float32Array(3*points);
+  for (let i=0; i<vertices.length; i+=18) {
+    if (Math.min(vertices[i+3],vertices[i+9],vertices[i+15])<=0) continue;
+    const h = vertices[i+1]+vertices[i+3];
+    const ax = vertices[i+6]-vertices[i], az = vertices[i+8]-vertices[i+2], ay = vertices[i+7]+vertices[i+9]-h;
+    const bx = vertices[i+12]-vertices[i], bz = vertices[i+14]-vertices[i+2], by = vertices[i+13]+vertices[i+15]-h;
+    const y = az*bx-ax*bz, sign = Math.sign(y);
+    const x = sign*(ay*bz-az*by), z = sign*(ax*by-ay*bx);
+    for (let j=i/2; j<i/2+9; j+=3) {
+      const v=3*ids[j];
+      sums[v]+=x; sums[v+1]+=Math.abs(y); sums[v+2]+=z;
+    }
+  }
+  const normals = new Float32Array(vertices.length/2);
+  for (let i=0; i<normals.length; i+=3) {
+    const v=3*ids[i], x=sums[v], y=sums[v+1], z=sums[v+2];
+    const len=Math.sqrt(x*x+y*y+z*z);
+    if (len>0) {
+      normals[i]=x/len; normals[i+1]=y/len; normals[i+2]=z/len;
+    } else normals[i+1]=1;
+  }
+  return normals;
+}
+
 function createGPU() {
   const gl = canvas.getContext('webgl2', {antialias: true, alpha: true, premultipliedAlpha: true});
   if (!gl) throw Error('浏览器缺少 WebGL 2，无法绘制真实三角网。');
@@ -288,10 +331,11 @@ function createGPU() {
     '#version 300 es', 'precision highp float; precision highp int;',
     'layout(location=0) in vec3 position; layout(location=1) in float sourceDepth; layout(location=2) in uint cellClass; layout(location=3) in float belowSpill;',
     'layout(location=4) in uint catchmentTag; uniform highp uint activeBasin; uniform highp usampler2D basinStates; uniform int otherAreas;',
+    'layout(location=5) in vec3 waterNormal; out vec3 waterN;',
     'uniform highp usampler2D marked; uniform int layer, rowSize;',
     'uniform vec3 eye, rightAxis, upAxis, backAxis; uniform vec2 lens, clip;',
     'out vec3 pos; centroid out vec3 membership; centroid out float depth, lakeDepth; flat out uint emphasis, kind, regionTag, tier;',
-    'void main(){pos=position; depth=sourceDepth; lakeDepth=belowSpill; kind=cellClass%16u; emphasis=0u;',
+    'void main(){pos=position; waterN=waterNormal; depth=sourceDepth; lakeDepth=belowSpill; kind=cellClass%16u; emphasis=0u;',
     'uint region=catchmentTag/8u; int rid=int(region); uint state=texelFetch(basinStates,ivec2(rid%rowSize,rid/rowSize),0).r;',
     'regionTag=catchmentTag; tier=state; membership=vec3(0.);',
     'membership[layer==1 ? gl_VertexID%3 : 0]=(otherAreas==1 ? state==0u : region==activeBasin) ? 1. : -1.;',
@@ -301,18 +345,19 @@ function createGPU() {
   const fragment = [
     '#version 300 es', 'precision highp float; precision highp int;',
     'in vec3 pos; centroid in vec3 membership; centroid in float depth, lakeDepth; flat in uint emphasis, kind, regionTag, tier; out vec4 color; uniform int classMask, colorBasins, otherAreas, showMinor; uniform highp uint activeBasin;',
-    'uniform int layer, hasSelection, solidClasses; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
+    'in vec3 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
     'void main(){float change=fwidth(depth);vec3 n=normalize(cross(dFdx(pos),dFdy(pos)));vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || (layer==0 && dot(delta,cutDirection)>focusRadius*.07)))discard;',
     'bool filtered=activeBasin!=0u || otherAreas==1; if(layer==2){if(filtered && membership.x<0.)discard; color=vec4(.84,.82,.56,.58);return;}',
     'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
     'vec3 w=abs(membership);int corner=w.x>=w.y && w.x>=w.z ? 0 : w.y>=w.z ? 1 : 2; if(filtered && membership[corner]<0.)discard;',
     'vec3 c=k==1u?vec3(.22,.87,.85):k==2u?vec3(.33,.56,.91):k==4u?vec3(.49,.61,.76):k==3u?vec3(.60,.74,.51):vec3(.70,.73,.74);',
-    'vec3 ray=normalize(eye-pos); float path=depth/max(abs(ray.y),.001);',
+    'if(waterN.y>0.)n=normalize(waterN); vec3 ray=normalize(eye-pos); float path=depth/max(abs(ray.y),.001);',
     'float absorbed=1.-exp(-.42*path);',
     'float reflectance=.04+.96*pow(1.-clamp(abs(dot(ray,n)),0.,1.),5.);',
     'float a=k==3u ? absorbed : mix(reflectance,1.,absorbed);',
     'if((k==1u || k==2u || k==4u) && change>0.)a=mix(a,1.,.65*(1.-smoothstep(0.,change,depth)));',
     'if(solidClasses==1)a=k==3u?.36:k==0u?.50:.94;',
+    'else if(bankView==1){c=mix(vec3(.32,.59,.59),vec3(.12,.35,.46),absorbed);c=mix(c,vec3(.61,.76,.84),reflectance);a=mix(reflectance,1.,absorbed);}',
     'if(hasSelection==1){if(emphasis==0u)a*=.45;else c=mix(c,vec3(1.),.25);} color=vec4(c,a);return;}',
     'if(n.y<0.) n=-n;',
     'float h=clamp((pos.y-elevation.x)/max(elevation.y-elevation.x,1.),0.,1.);',
@@ -322,7 +367,7 @@ function createGPU() {
     'const vec3 palette[8]=vec3[8](vec3(.77,.59,.32),vec3(.47,.65,.40),vec3(.64,.47,.63),vec3(.76,.47,.34),vec3(.42,.62,.57),vec3(.62,.61,.39),vec3(.58,.52,.71),vec3(.69,.55,.48));',
     'float a=opacity;if(filtered){if(membership.x>0.){vec3 tint=tier==3u?vec3(.98,.68,.29):tier==1u?vec3(.63,.84,.51):vec3(.76,.72,.65);albedo=mix(albedo,tint,.68);a=max(a,.52);}else{if(a==0.)discard;albedo=vec3(dot(albedo,vec3(.30,.59,.11))*.68);a*=.64;}}',
     'else if(colorBasins==1 && (tier==3u || (tier==1u && showMinor==1)))albedo=mix(albedo,palette[int(regionTag%8u)],tier==3u?.77:.46);',
-    'color=vec4(albedo*shade*(1.-.25*iso),a);}'
+    'color=vec4(albedo*shade*(bankView==1 ? 1. : 1.-.25*iso),a);}'
   ].join('\n');
   function shader(type, src) {
     const s = gl.createShader(type);
@@ -338,7 +383,7 @@ function createGPU() {
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);
   const uniform = Object.fromEntries([
-    'eye', 'rightAxis', 'upAxis', 'backAxis', 'lens', 'clip', 'layer', 'rowSize', 'marked', 'elevation', 'opacity',
+    'eye', 'rightAxis', 'upAxis', 'backAxis', 'lens', 'clip', 'layer', 'rowSize', 'marked', 'elevation', 'opacity', 'bankView',
     'originY', 'contour', 'hasSelection', 'focus', 'focusRadius', 'cutDirection', 'classMask', 'solidClasses', 'colorBasins', 'activeBasin', 'basinStates', 'otherAreas', 'showMinor'
   ].map(k => [k, gl.getUniformLocation(program, k)]));
   const rowSize = Math.min(4096, gl.getParameter(gl.MAX_TEXTURE_SIZE));
@@ -468,6 +513,12 @@ function createGPU() {
     gl.bufferData(gl.ARRAY_BUFFER, wetTags, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(4);
     gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, 0, 0);
+    if (scene.body3d) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, waterNormals(scene.points, ids, vertices), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(5);
+      gl.vertexAttribPointer(5, 3, gl.FLOAT, false, 12, 0);
+    }
     gl.bindVertexArray(null);
     waterLoaded = true;
   }
@@ -506,6 +557,7 @@ function createGPU() {
     gl.uniform1i(uniform.colorBasins, $('show-catchments').checked ? 1 : 0);
     gl.uniform1i(uniform.showMinor, $('show-minor').checked ? 1 : 0);
     gl.uniform1i(uniform.hasSelection, selected ? 1 : 0);
+    gl.uniform1i(uniform.bankView, Number(!!scene.review_points?.[reviewIndex]?.bank_camera && !selected && !activeCatchment));
     if (selected) {
       gl.uniform2f(uniform.focus, camera.target[0] - scene.origin[0], camera.target[2] - scene.origin[2]);
       gl.uniform1f(uniform.focusRadius, focusRadius());
@@ -539,7 +591,8 @@ function createGPU() {
     }
     if (waterLoaded && $('show-surface').checked) {
       gl.depthMask(true);
-      gl.clear(gl.DEPTH_BUFFER_BIT);
+      // 实体地形保留遮挡。只有透视或单独检查流域时才透过前景查看水面。
+      if (!opaqueLand()) gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.uniform1i(uniform.layer, 1);
       gl.uniform1i(uniform.classMask, shownClasses());
       gl.uniform1i(uniform.solidClasses, Number($('solid-classes').checked));
@@ -551,7 +604,7 @@ function createGPU() {
     gl.bindVertexArray(null);
   }
   function drawShore() {
-    if (selected || !shore || Number($('alpha').value) === 100) return;
+    if (selected || !shore || Number($('alpha').value) === 100 || (scene.body3d && reviewIndex>=0)) return;
     ink.strokeStyle = 'rgba(195,211,187,' + (1 - Number($('alpha').value) / 100) * .8 + ')';
     ink.lineWidth = 1;
     ink.beginPath();
@@ -803,15 +856,17 @@ function pick(x, y) {
     selectPipe(nearest.id);
     return;
   }
+  let ground = null;
   if ($('show-surface').checked) {
     const sample = gpu.probeSurface(x, y);
-    if (sample) {
-      if (!selected) selectCatchment(sample.catchment);
+    if (sample && opaqueLand()) ground = gpu.probeLand(x, y);
+    if (sample && (!ground || norm(sub(sample.point,basis.eye)) <= norm(sub(ground.point,basis.eye)))) {
+      if (!selected && !(scene.body3d && reviewIndex>=0)) selectCatchment(sample.catchment);
       inspectWater(sample);
       return;
     }
   }
-  const ground = gpu.probeLand(x, y);
+  ground ??= gpu.probeLand(x, y);
   if (ground) selectCatchment(ground.catchment);
 }
 async function inspectWater(sample) {
@@ -944,6 +999,10 @@ $('alpha').oninput = () => {
   redraw();
 };
 function updateSurface() {
+  if (scene?.body3d) {
+    $('bare-bed').textContent = $('show-surface').checked ? '看裸床' : '看实水';
+    sceneURL();
+  }
   $('all-water').hidden = $('show-surface').checked && shownClasses() === (1 << waterClasses.length)-1;
   if (probe && (!$('show-surface').checked || !(shownClasses() & (1 << probe.kind)))) {
     probe = null;
@@ -952,6 +1011,12 @@ function updateSurface() {
   redraw();
 }
 $('show-surface').onchange = updateSurface;
+$('bare-bed').onclick = () => {
+  $('show-surface').checked = !$('show-surface').checked;
+  updateSurface();
+};
+$('bank-view').onclick = () => focusStation(reviewIndex);
+$('bank-above').onclick = () => focusStation(reviewIndex, true);
 $('all-water').onclick = () => {
   $('show-surface').checked=true;
   waterClasses.forEach((_,i) => $('class-'+i).checked=true);
@@ -990,10 +1055,18 @@ async function request(url) {
 function installScene(next, resetCamera) {
   if (next.format !== 8) throw Error('当前端口仍在运行旧版服务，请打开新版水系调试台。');
   scene = next;
+  if (scene.body3d) {
+    waterClasses[3] = $('class-3-name').textContent = '暴雨山溪';
+    $('wet-note').textContent = '水面三角形至少一角水深达到 8 厘米，岸边沿水深渐减至零。浅雨洼与坡面湿痕由游戏地表材质表现。';
+    if (resetCamera) $('show-surface').checked = params.get('bare') !== '1';
+    if (scene.survey) showWaterSurvey(scene.survey, true);
+    if (reviewIndex >= 0) showStationReading(scene.review_points[reviewIndex]);
+  }
   $('review').hidden = !scene.review_points?.length;
   $('review-stations').replaceChildren(...(scene.review_points ?? []).map((point, index) => {
     const button = document.createElement('button');
     button.textContent = point.name;
+    button.setAttribute('aria-pressed', String(index===reviewIndex));
     button.onclick = () => focusStation(index);
     return button;
   }));
@@ -1025,21 +1098,47 @@ async function asset(view, part) {
 }
 function restoreRequestedView() {
   if (params.has('station') && scene.review_points?.length) {
-    focusStation(Number(params.get('station')) - 1);
+    focusStation(Number(params.get('station')) - 1, params.get('above') === '1');
     return;
   }
   if (params.get('view') === 'side') setAngle('侧视');
   if (params.get('view') === 'top') setAngle('俯视');
   if (params.get('view') === 'region' && activeCatchment) focusCatchment();
 }
-function focusStation(index) {
+function showStationReading(p) {
+  const depth = p.depth_m == null ? '水情载入中' : '水深 ' + number(p.depth_m, 3) + ' 米';
+  $('review-reading').textContent = p.name + ' · X ' + number(p.x) + '，Z ' + number(p.z) + ' · 床高 ' + number(p.bed_m,3) + ' 米 · ' + depth;
+}
+function focusStation(index, above = false) {
   const p = scene.review_points?.[index];
   if (!p) return;
   selectPipe(null, false);
+  if (scene.body3d) selectCatchment(0);
+  reviewIndex = index;
+  bankAbove = above && !!p.bank_camera;
+  for (const [i, button] of Array.from($('review-stations').children).entries())
+    button.setAttribute('aria-pressed', String(i===index));
+  $('bank-above').setAttribute('aria-pressed', String(bankAbove));
+  $('bank-view').setAttribute('aria-pressed', String(!bankAbove));
+  $('bank-tools').hidden = !p.bank_camera;
   camera.target = [p.x, p.bed_m, p.z];
   camera.distance = p.span_m / (2 * tangent * Math.min(1, width / height));
   camera.pitch = .82;
   camera.mode = '验收点';
+  if (scene.body3d) {
+    $('show-network').checked = $('show-pipes').checked = $('show-catchments').checked = $('solid-classes').checked = false;
+    $('alpha').value = '0';
+    $('alpha-value').textContent = '0%';
+    waterClasses.forEach((_, i) => $('class-'+i).checked = true);
+    if (p.bank_camera && !above) {
+      camera.target = [...p.bank_camera.target];
+      const back = sub(p.bank_camera.eye, camera.target);
+      camera.distance = norm(back);
+      camera.yaw = Math.atan2(back[0], back[2]);
+      camera.pitch = Math.asin(back[1]/camera.distance);
+    }
+    updateSurface();
+  }
   if (p.reference_camera) {
     const fixed=p.reference_camera;
     selectCatchment(0);
@@ -1056,8 +1155,7 @@ function focusStation(index) {
     for (let i=0;i<waterClasses.length;i++) $('class-'+i).checked=true;
     updateSurface();
   }
-  const depth = p.depth_m == null ? '水情载入中' : '水深 ' + number(p.depth_m, 3) + ' 米';
-  $('review-reading').textContent = p.name + ' · X ' + number(p.x) + '，Z ' + number(p.z) + ' · 床高 ' + number(p.bed_m,3) + ' 米 · ' + depth;
+  showStationReading(p);
   const url = new URL(location.href);
   url.searchParams.set('station', String(index+1));
   history.replaceState(null, '', url);
@@ -1118,7 +1216,7 @@ async function start() {
   installScene(await res.json(), !preview);
   if (query.get('mode')==='calendar') $('calendar-reading').textContent = scene.source+'。';
   $('load').textContent = '正在载入地形与湿面三角网…';
-  const [land, water] = await Promise.all([preview ? null : asset(sceneToken, 'terrain'), asset(sceneToken, 'surface')]);
+  const [land, water] = await Promise.all([preview ? null : asset(scene.bed_view || sceneToken, 'terrain'), asset(sceneToken, 'surface')]);
   if (land) gpu.land(land);
   else gpu.updateCatchmentStates();
   gpu.water(water);
