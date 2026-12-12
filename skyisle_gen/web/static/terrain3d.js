@@ -507,6 +507,8 @@ function createGPU() {
   out vec3 vNorm;
   out float vSoil;
   out float vHardHint;
+  uniform vec3 uMatColors[12];
+  out vec4 vWallRock;
   out vec4 vBlend;
   flat out uint vMeta;
 
@@ -530,6 +532,8 @@ function createGPU() {
     vNorm = aNorm;
     vSoil = aSoilWt.x * (1.0 - uSoilPeel);
     vHardHint = float((aMeta >> 12u) & 1u);
+    // 侧壁三个高度环共享顶点，不能用三角形最后一个顶点的岩性覆盖整张面。
+    vWallRock = uPass==1 ? vec4(uMatColors[int(min(aMeta,11u))],float(aMeta==9u)) : vec4(0.);
     vBlend = aBlend;
     vMeta = aMeta;
     vec3 d = p - uEye;
@@ -565,6 +569,7 @@ function createGPU() {
   in vec3 vNorm;
   in float vSoil;
   in float vHardHint;
+  in vec4 vWallRock;
   in vec4 vBlend;
   flat in uint vMeta;
   out vec4 fragColor;
@@ -591,10 +596,11 @@ function createGPU() {
                               : mix(.12,1.,smoothstep(.32,.52,length(r)));
     }
     if (uPass==6) {
-      if (vSoil<=.005) discard;
       float coverage=1.-smoothstep(24.,31.5,length(vPos.xz-uMouth.xy));
       vec3 water=mix(vec3(.32,.83,.83),vec3(.02,.29,.53),1.-exp(-.56*vSoil));
-      fragColor=vec4(water,coverage*(.36+.46*(1.-exp(-vSoil))));
+      float edge=smoothstep(.005,.08+fwidth(vSoil),vSoil);
+      if (edge<=0.) discard;
+      fragColor=vec4(water,edge*coverage*(.36+.46*(1.-exp(-vSoil))));
       return;
     }
     if (uPass == 4) {
@@ -644,14 +650,13 @@ function createGPU() {
     }
 
     if (uPass == 1) {
-      uint matId = clamp(vMeta, 0u, 11u);
       vec3 N = normalize(vNorm);
 
       float sun = max(0.0, dot(N, normalize(vec3(-0.48, 0.75, -0.44))));
       float bounce = max(0.0, dot(N, normalize(vec3(0.35, -0.85, 0.38))));
-      vec3 albedo = uMatColors[int(matId)];
+      vec3 albedo = vWallRock.rgb;
       float shade = 0.40 + 0.52 * sun + 0.28 * bounce;
-      if (matId == 9u) albedo *= pumiceLight(vPos);
+      albedo *= mix(1.,pumiceLight(vPos),vWallRock.a);
       fragColor = vec4(albedo * shade, windowAlpha);
       return;
     }
@@ -1276,7 +1281,9 @@ function createGPU() {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!surfaceReady) return;
 
-    const near = Math.max(0.4, basis.range * 0.0012);
+    // 观察窗相机已在包围盒外留出 80 m。前移近裁面，避免米级洞口水边在远焦下抖动。
+    const near = selectedCavity && !cutState.mode ? Math.min(32,basis.range*.4) :
+      Math.max(.4, basis.range*(camera.mode==='正对剖面' ? .05 : .0012));
     const far = basis.range + 3.5 * camera.far + strataState.explodeGap * 6.0;
     const clipA = (far + near) / (far - near), clipB = (-2 * far * near) / (far - near);
     const lensY = basis.lens / tangent, lensX = height / width * lensY;
