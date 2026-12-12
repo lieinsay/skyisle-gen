@@ -742,7 +742,8 @@ class Terrain3DViews:
         year, day = int(q.get("year", 0)), int(q.get("day", 85))
         wm, _, method = water_at_date(ctx, info, body, node, year, day, float(q.get("seconds", 27000)))
         return dict(year=year, day=day, seconds=wm.seconds, method=method, flow_m3s=wm.cavity_flow_m3s,
-                    coupled=getattr(body, "subsurface_network", False))
+                    coupled=getattr(body, "subsurface_network", False),
+                    stream_edges=body.stream_edges(wm) if getattr(body, "subsurface_network", False) else [])
 
     def section(self, q: dict) -> dict:
         ctx, body, _base, _meta, zinfo, node = self._resolve_body(q)

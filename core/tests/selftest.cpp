@@ -1946,6 +1946,8 @@ int main() try {
             const auto flowing=read.solve_water_moment(wf,2,27000.);
             read.reaches.front().into_cavity=read.reaches.front().from_cavity=-1;
             const auto control=read.solve_water_moment(wf,2,27000.);
+            const auto stream=read.stream_edges(flowing);
+            CHECK(stream.size()==c.nodes.size() && stream.front()[1]==read.cavities[0].nodes.front().y);
             const auto& at=c.nodes.front();
             const auto local=read.sample_cross_section(at.x-4.,at.z,at.x+4.,at.z,17,17,nullptr,at.y-4.,at.y+4.);
             CHECK(local.y_min==at.y-4. && local.y_max==at.y+4.);

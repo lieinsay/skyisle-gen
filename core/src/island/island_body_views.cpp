@@ -438,6 +438,18 @@ std::vector<WorldFeatureSeg> extract_coastline_segments(const IslandBody3D& body
 
 }  // namespace
 
+std::vector<std::array<double,6>> IslandBody3D::stream_edges(const WaterMomentState& water) const {
+    std::vector<std::array<double,6>> edges;
+    if (!subsurface_network) return edges;
+    for (const auto& cv : cavities) {
+        if (cv.kind!=0) continue;
+        const double ratio=std::pow(water.cavity_flow_m3s.at(cv.id)/cv.flow_mean_m3s,.6);
+        for (size_t i=0; i<cv.nodes.size(); ++i)
+            edges.push_back(underground::stream_edge(cv,i,ratio));
+    }
+    return edges;
+}
+
 WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile_size_m) const {
     const double t0_ms = now_ms_views();
     WholeIslandBase3D base;

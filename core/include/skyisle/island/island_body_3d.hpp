@@ -646,6 +646,8 @@ public:
                                           const WaterMomentState* water = nullptr) const;
 
     // 构建整岛无缝三维贴线网格、地貌九分类、流域分区与地下三维实体底座（供水系 3D 透视与地形地下 3D 透视共用）
+    // 顺序与地下网格标为水的顶点一致。每对数据为一个主洞断面的左右水边。
+    std::vector<std::array<double,6>> stream_edges(const WaterMomentState& water) const;
     WholeIslandBase3D build_whole_island_base(int threads = 8, double tile_size_m = 512.0) const;
 
     // 在整岛三维底座上求值指定时刻的三维水面、湿边裁剪、水账控制体与岩溶暗河通路（直供 water.html VIEW_FORMAT = 8）

@@ -10,6 +10,22 @@
 
 namespace skyisle::island::underground {
 
+// 参考水带和换日后的水带共享同一组洞底、流量水深关系与返泉水头。
+inline std::array<double,6> stream_edge(const SubsurfaceCavity& cv, size_t i, double ratio) {
+    const auto& line=cv.nodes;
+    const auto& n=line[i];
+    const bool mouth=i==0 || i+1==line.size();
+    const auto& a=mouth ? line.front() : line[i-1];
+    const auto& b=mouth ? line.back() : line[i+1];
+    const double angle=std::atan2(b.z-a.z,b.x-a.x);
+    const double floor=n.y-.72*n.ry_m;
+    const double depth=std::clamp(std::max(n.water_depth_m*ratio,line.back().y-floor),0.,.72*n.ry_m);
+    const double y=mouth ? n.y : floor+depth;
+    const double half=n.rx_m*std::min(.8,std::sqrt(depth/(.72*n.ry_m)));
+    const double x=half*std::sin(angle), z=half*std::cos(angle);
+    return {n.x+x,y,n.z-z,n.x-x,y,n.z+z};
+}
+
 // 支洞共用汇合点。每个断面沿真实三维切线平行推进，竖井端环落在实床，矿脉沿倾向展开。
 template<class AddVertex>
 void draw_network(const IslandBody3D& body, const SubsurfaceCavity& cv, WholeIslandBase3D& base,
@@ -89,14 +105,9 @@ void draw_network(const IslandBody3D& body, const SubsurfaceCavity& cv, WholeIsl
             prev=ring;
             if (!open) continue;
             // 平底暗河沿洞底铺设。竖井处转成跌水帘，返泉口受下游水头顶托。
-            const double depth=std::min(.72*n.ry_m,n.water_depth_m);
-            const double y=mouth ? n.y : n.y-.72*n.ry_m+depth;
-            const double half=n.rx_m*std::min(.8,std::sqrt(depth/(.72*n.ry_m)));
-            uint32_t first=0;
-            for (int sign : {-1,1}) {
-                const auto id=vertex(n.x-sign*dz*half,y,n.z+sign*dx*half,0.,1.,0.,wall|(1u<<20));
-                if (sign<0) first=id;
-            }
+            const auto edge=stream_edge(cv,i,1.);
+            const auto first=vertex(edge[0],edge[1],edge[2],0.,1.,0.,wall|(1u<<20));
+            vertex(edge[3],edge[4],edge[5],0.,1.,0.,wall|(1u<<20));
             if (i) tris.insert(tris.end(),{last_water,first,first+1,last_water,first+1,last_water+1});
             last_water=first;
         }
