@@ -1528,6 +1528,14 @@ int main() try {
         CHECK(lake.floor_m == 100. && !basin.empty());
         CHECK(std::none_of(basin.begin(), basin.end(), [&](int k) { return k % grid.cols >= 4; }));
         CHECK(grid.flood_crest[2 * grid.cols + 3] >= grid.ground[2 * grid.cols + 3]);
+        lake.level_curve_m[7] = lake.spill_m;
+        lake.level_curve_m[8] = lake.spill_m + 1.5;
+        // 人为把粗分水线移进盆地。上坡小湾仍连通，越槛下泄的低谷仍排除。
+        drainage[2 * grid.cols + 2] = LakeDrainage::exterior;
+        trace_lake_basin(lake, grid, basin, drainage, ground);
+        CHECK(!lake.basin.exterior[2 * grid.cols + 2]);
+        CHECK(lake.basin.exterior[2 * grid.cols + 5]);
+        CHECK(lake.east >= 32. && lake.east < 80.);
         const double step = bounded_lake_grid_step(100'000., 800'000., 16.);
         CHECK(step > 16. && (std::ceil(100'000. / step)+1.) * (std::ceil(800'000. / step)+1.) <= ContinuousLake::max_grid_cells);
     }

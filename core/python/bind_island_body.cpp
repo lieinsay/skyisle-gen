@@ -558,6 +558,27 @@ void bind_island_body(nb::module_& m) {
             return d;
         }, "x"_a, "z"_a, "water"_a, "query_bed_y"_a = std::numeric_limits<double>::quiet_NaN())
         // 同一实床、同一水情，独立量取河槽下切和合成前的湖面，不能按合成后的水体标签筛掉水墙。
+        .def("survey_shores", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water) {
+            if (points.shape(1) != 2) throw std::invalid_argument("expected x,z pairs");
+            const size_t count = points.shape(0);
+            std::vector<double> rows(count * 7);
+            {
+                nb::gil_scoped_release release;
+                for (size_t i = 0; i < count; ++i) {
+                    const double x = points(i, 0), z = points(i, 1);
+                    if (!std::isfinite(x) || !std::isfinite(z)) throw std::invalid_argument("nonfinite survey point");
+                    const auto s = self.sample_surface(x, z);
+                    int32_t lake = -1;
+                    int flooded = 0;
+                    const auto w = self.evaluate_continuous_water(x, z, s, water, &lake,
+                        std::numeric_limits<double>::quiet_NaN(), false, &flooded);
+                    double* row = rows.data() + i * 7;
+                    row[0] = s.ground_y; row[1] = s.slope_deg; row[2] = s.reach_id;
+                    row[3] = w.first; row[4] = w.second; row[5] = lake; row[6] = flooded;
+                }
+            }
+            return to_np(std::move(rows), {count, 7});
+        }, "points"_a, "water"_a)
         .def("survey_water", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water) {
             if (points.shape(1) != 2) throw std::invalid_argument("expected x,z pairs");
             const size_t count = points.shape(0);
@@ -802,6 +823,10 @@ void bind_island_body(nb::module_& m) {
                 ld["out_reach"] = lk.out_reach;
                 ld["outlet_crest_s_m"] = lk.outlet_crest_s_m;
                 ld["level_curve_m"] = lk.level_curve_m;
+                ld["area_curve_m2"] = lk.area_curve_m2;
+                ld["vol_curve_m3"] = lk.vol_curve_m3;
+                ld["natural_flood_ceiling_m"] = lk.natural_flood_ceiling_m();
+                ld["outlet"] = std::array<double, 2>{lk.outlet_x, lk.outlet_z};
                 ld["max_area_m2"] = lk.max_area_m2;
                 ld["max_volume_m3"] = lk.max_volume_m3;
                 std::vector<double> sh;

@@ -28,7 +28,7 @@ namespace skyisle::island {
 
 namespace lake_storage {
 void rebuild_lake_access(ContinuousLake& lake, double fine_step, const std::function<double(double, double)>& ground);
-bool outside_lake_basin(const ContinuousLake& lake, double x, double z);
+double spill_fraction(const ContinuousLake& lake, double x, double z);
 }  // namespace lake_storage
 
 
@@ -1925,9 +1925,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             return grid.ground[k] < lake.spill_m && grid.flood_crest[k] <= lake.spill_m;
         })) * cell_area;
         if (frontier.empty() || lake.spill_m - lake.floor_m < 0.65 || lake.max_area_m2 < 20000.0) continue;
-        lake.basin = {grid.west, grid.north, grid.rows, grid.cols, {}, grid_step};
-        lake.basin.exterior.reserve(drainage.size());
-        for (const auto side : drainage) lake.basin.exterior.push_back(side == LakeDrainage::exterior || side == LakeDrainage::ocean);
+        lake.level_curve_m[kLakeSpillKnot] = lake.spill_m;
+        lake.level_curve_m.back() = lake.spill_m + 1.5;
         for (int k : rb.cells) cell_lake_id[k] = lake.id;
         lake.west = lake.north = std::numeric_limits<double>::infinity();
         lake.east = lake.south = -std::numeric_limits<double>::infinity();
@@ -1938,6 +1937,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             lake.north = std::min(lake.north, q[1]);
             lake.south = std::max(lake.south, q[1]);
         }
+        trace_lake_basin(lake, grid, frontier, drainage, eval_macro_ground);
         lake.west -= 96.0; lake.east += 96.0;
         lake.north -= 96.0; lake.south += 96.0;
 
@@ -3945,8 +3945,6 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
                 const auto& lk = spatial_lake(lid);
                 const double high = std::min(lk.level_curve_m.back(), lk.spill_m + 0.45);
                 if (uncut_ground > high + 0.20 || x < lk.west || x > lk.east || z < lk.north || z > lk.south) continue;
-                if (!lk.basin.exterior.empty() && lake_storage::outside_lake_basin(lk, x, z)) continue;
-                if (lake_storage::sample_lake_spill_loss(lk, x, z) > 0.0) continue;
                 const double field = lake_storage::sample_lake_access(lk, x, z);
                 if (field >= high + 1.15) continue;
                 const double ridge = field <= high - 0.35 ? field : lake_path_ridge(lk, bkt, x, z);
@@ -4688,7 +4686,8 @@ std::vector<DeepReachMetric> IslandBody3D::measure_deep_reaches(const WaterMomen
 std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, double z,
                                                                   const ContinuousSurfaceSample& surf,
                                                                   const WaterMomentState& water, int32_t* wet_lake,
-                                                                  double query_bed_y, bool material_only) const {
+                                                                  double query_bed_y, bool material_only, int* flooded_lakes) const {
+    if (flooded_lakes) *flooded_lakes = 0;
     if (wet_lake) *wet_lake = -1;
     if (!surf.land || buckets.empty()) return {surf.ground_y - 25.0, -25.0};
     const double ground = std::isfinite(query_bed_y) ? std::min(surf.ground_y, query_bed_y) : surf.ground_y;
@@ -4794,7 +4793,7 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         const double stg = water.lake_stage_m[lid];
         if (ground > stg + 1.0) continue;
         const double field = lake_storage::sample_lake_access(lk, x, z);
-        if (!excavated && field >= stg + 1.15 && lake_storage::outside_lake_basin(lk, x, z)) continue;
+        if (!excavated && field >= stg + 1.15) continue;
         const bool prefer_nearest = !excavated && ground <= stg && field <= std::min(stg - 0.28, lk.spill_m - 0.18);
         double crest = 0.0;
         const double endpoint_bed = excavated ? ground : std::numeric_limits<double>::quiet_NaN();
@@ -4811,6 +4810,28 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         if (!std::isfinite(ridge)) continue;
         // 人工切口只改变终点。天然连通场仍通过每条实床路径的种子水头约束中途高脊。
         double eff_stage = lake_storage::lake_surface_stage(stg, ground, ridge, crest);
+        // 只在下泄分水带使用格点间的连续过水余头。用相邻支撑点的
+        // 实床鞍高插值跨越水头耗尽位置，避免射线刚刚越槛时跳掉整列水。
+        if (!excavated && !lk.access.head.empty()) {
+            const double loss = lake_storage::sample_lake_spill_loss(lk, x, z);
+            const double release = lake_storage::spill_fraction(lk, x, z);
+            if (release > 0.) {
+                const double available = std::min(stg - ground, stg - field);
+                const double local = eff_stage - ground;
+                eff_stage = ground + (1. - release) * local + release * available;
+                if (loss > 0.) {
+                    ridge = field;
+                    crest = field - loss;
+                }
+            }
+        }
+        // 洪水越过天然鞍部后，背坡低槽的最大水深受鞍顶剩余水头制约，
+        // 与河谷侧向漫流采用相同的能量约束，过水断面随余头降为零而连续收尖。
+        if (!excavated && stg >= lk.spill_m && field > lk.spill_m && ground < field) {
+            const double release = smoothstep3((field - lk.spill_m) / std::max(1.e-6, stg - lk.spill_m));
+            const double cap = 2. * (stg - field);
+            eff_stage -= release * std::max(0., eff_stage - ground - cap);
+        }
         if (lk.out_reach >= 0 && surf.reach_id == lk.out_reach &&
             size_t(lk.out_reach) < water.reach_stage_m.size() &&
             size_t(lid) < water.lake_outflow_m3s.size() && water.lake_outflow_m3s[lid] > 0.) {
@@ -4831,6 +4852,7 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         }
         // 越槛流水只有接上已解析河槽才可作为地表水渲染。
         const double sd = eff_stage - ground;
+        if (flooded_lakes && sd > 0. && ridge <= crest + 1.e-9) ++*flooded_lakes;
         if (sd > best_signed_depth) {
             best_signed_depth = sd;
             best_stage = eff_stage;
