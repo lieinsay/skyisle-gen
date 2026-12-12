@@ -25,10 +25,7 @@ double bounded_lake_grid_step(double width, double height, double minimum_step) 
 
 namespace lake_storage {
 
-// 低于溢口的盆内水面等势。过槛后的开敞泄流沿床损失水头，低谷不能被
-// 位于溢口另一侧的种子重新解释为蓄水湖盆。小泄流槽更浅，沿程耗散较强。
-constexpr double kOutletEnergySlope = 0.032;
-
+// 湖泊连通场只刻画静水蓄积范围。越槛后的水面交给出流河段解算。
 bool outside_lake_basin(const ContinuousLake& lk, double x, double z) {
     const auto& basin = lk.basin;
     if (basin.exterior.empty()) return true;
@@ -39,12 +36,10 @@ bool outside_lake_basin(const ContinuousLake& lk, double x, double z) {
     return basin.exterior[k] != 0;
 }
 
-double lake_access_head(const ContinuousLake& lk, double head, double crest, double bed, double step,
+double lake_access_head(const ContinuousLake& lk, double head, double crest, double bed,
                         bool exterior, bool crosses_basin_edge) {
-    // 越过实床鞍部后，泄流从第一个下坡断面起消耗水头，与种子距离无关。
-    if (head > crest + 1e-9) return std::max(crest, bed) + (head - crest) + step * kOutletEnergySlope;
-    if (crosses_basin_edge || (exterior && crest >= lk.spill_m - 0.08 && bed < crest - 0.04))
-        return std::max(crest, bed) + 0.5 * step * kOutletEnergySlope;
+    // 跨出盆地且已越过控制鞍部的路径不再作为静水种子。允许同盆低地绕过粗格分界。
+    if (head > crest + 1e-9 || crosses_basin_edge || (exterior && crest >= lk.spill_m && bed < crest)) return lk.natural_flood_ceiling_m() + 2.;
     return std::max(head, bed);
 }
 
@@ -101,7 +96,7 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
                 const double sx = x + dx * f, sz = z + dz * f;
                 const double height = i == edge_steps ? y : ground(sx, sz);
                 const bool exterior = outside_lake_basin(lk, sx, sz);
-                next = lake_access_head(lk, next, next_crest, height, step / edge_steps,
+                next = lake_access_head(lk, next, next_crest, height,
                                         exterior, exterior && !previous_exterior);
                 previous_exterior = exterior;
                 next_crest = std::max(next_crest, height);
@@ -117,6 +112,27 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
         if (c + 1 < cols) visit(k + 1);
         if (r > 0) visit(k - cols);
         if (r + 1 < rows) visit(k + cols);
+    }
+    // 用最终岩土床与连通门槛在同一支撑面积上重积分各档库容。
+    // 无盆地掩码的局部试件保留调用者给定的曲线。
+    if (!lk.basin.exterior.empty() && lk.level_curve_m[7] == lk.spill_m) {
+        std::array<double, 9> area{}, volume{};
+        for (size_t i = 0; i < head.size(); ++i) {
+            if (head[i] > lk.level_curve_m.back() || head[i] > crest[i] + 1.e-9) continue;
+            if (outside_lake_basin(lk, west + (i % cols) * step, north + (i / cols) * step)) continue;
+            for (size_t j = 1; j < area.size(); ++j) {
+                const double h = lk.level_curve_m[j];
+                if (head[i] > h || bed[i] >= h) continue;
+                area[j] += step * step;
+                volume[j] += step * step * (h - bed[i]);
+            }
+        }
+        if (volume[7] > 0.) {
+            lk.area_curve_m2 = area;
+            lk.vol_curve_m3 = volume;
+            lk.max_area_m2 = area[7];
+            lk.max_volume_m3 = std::max(100., volume[7]);
+        }
     }
     lk.core_access_m.clear();
     for (const auto& cp : lk.core_pts) lk.core_access_m.push_back({head[cell(cp)], crest[cell(cp)]});
@@ -367,12 +383,11 @@ double IslandBody3D::lake_path_ridge(const ContinuousLake& lk, const SpatialBuck
         for (int j = 0; j <= steps + int(has_cut); ++j) {
             const bool cut_tip = has_cut && j > steps;
             const double along = cut_tip ? distance : double(j) * step;
-            const double interval = cut_tip ? unsurveyed_cut : step;
             const double f = distance > 0.0 ? 1.0 - along / distance : 0.0;
             const double qx = x + f * dx, qz = z + f * dz;
             const double bed = cut_tip ? endpoint_bed : sample_surface_impl(qx, qz, SurfaceDetail::bed).ground_y;
             const bool exterior = lake_storage::outside_lake_basin(lk, qx, qz);
-            ridge = lake_storage::lake_access_head(lk, ridge, crest, bed, interval,
+            ridge = lake_storage::lake_access_head(lk, ridge, crest, bed,
                                                    exterior, exterior && !previous_exterior);
             previous_exterior = exterior;
             crest = std::max(crest, bed);
@@ -406,7 +421,7 @@ double IslandBody3D::lake_path_ridge(const ContinuousLake& lk, const SpatialBuck
                     const double sx = from_x + (x - from_x) * f, sz = from_z + (z - from_z) * f;
                     const double bed = sample_surface_impl(sx, sz, SurfaceDetail::bed).ground_y;
                     const bool exterior = lake_storage::outside_lake_basin(lk, sx, sz);
-                    ridge = lake_storage::lake_access_head(lk, ridge, crest, bed, distance / steps,
+                    ridge = lake_storage::lake_access_head(lk, ridge, crest, bed,
                                                            exterior, exterior && !previous_exterior);
                     previous_exterior = exterior;
                     crest = std::max(crest, bed);
@@ -438,54 +453,52 @@ double IslandBody3D::lake_path_ridge(const ContinuousLake& lk, const SpatialBuck
     return lowest;
 }
 
-// 在高水岸线上游约八个平岸宽度内，由受限河槽过渡到溺谷。低水岸线之外
-// 允许保留消落带的细槽，但不能因局部底床起伏重新加深。
+// 以原断面的单位宽流量估计展宽后的冲刷深度。低水岸线控制展宽位置，
+// 水下纵剖由槽床及同盆母床的交点决定，不能在高水岸线截掉河槽。
 void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLake& lake, int outlet_station) {
-    const double flood = lake.level_curve_m.back();
-    const double high_shore = std::min(flood, lake.spill_m + 0.70);
-    const double ceiling = lake.natural_flood_ceiling_m();
-    auto& stations = reach.stations;
+    auto& st = reach.stations;
     const int begin = std::max(0, outlet_station + 1);
-    if (begin >= int(stations.size())) return;
-    const auto crossing = [&](double level) {
-        int i = int(stations.size()) - 1;
-        while (i > begin && stations[i - 1].z_orig <= level) --i;
-        const auto& b = stations[i];
-        if (i == begin || b.z_orig >= level) return b.s_m;
-        const auto& a = stations[i - 1];
-        return a.s_m + (b.s_m - a.s_m) * (a.z_orig - level) / (a.z_orig - b.z_orig);
-    };
-    const double high_s = crossing(high_shore);
-    const double flood_s = crossing(ceiling);
-    const double pool_s = crossing(shore);
-    const double delta = std::clamp(8.0 * stations.back().w_bf_m, 80.0, 180.0);
-    double last_cut = std::numeric_limits<double>::infinity();
-    for (int i = begin; i < int(stations.size()); ++i) {
-        auto& st = stations[i];
-        const double dry = lake_storage::smoothstep((high_s - st.s_m) / delta);
-        const double front = lake_storage::smoothstep((pool_s + 15.0 - st.s_m) / 15.0);
-        const double incision = std::max(0.0, st.z_orig - st.z_thalweg);
-        // 河槽不能低于入湖基准面。岸线低于溢口的闭流湖留出干滩低水通路。
-        const double available = std::max(0.0, st.z_orig - shore);
-        // 反复淹没的消落带只保留浅滩；高于库容曲线顶端才逐渐恢复河槽侵蚀。
-        const double exposure = lake_storage::smoothstep((st.z_orig - high_shore) / (ceiling - high_shore));
-        const double erosion = st.s_m < flood_s ? 1.0 :
-            lake_storage::smoothstep((st.z_orig - flood) / (ceiling - flood));
-        const double shoal = std::min(incision, 0.15 * front * exposure);
-        const double cut = i + 1 == int(stations.size()) ? 0.0 :
-            std::min({available, last_cut, shoal + std::min(dry, erosion) * (incision - shoal)});
-        if (dry < 1.0 || erosion < 1.0) last_cut = cut;
-        const double bed = st.z_orig - cut;
-        st.z_rock_bed += bed - st.z_thalweg;
-        st.z_thalweg = bed;
-        st.d_max_m = std::min(st.d_max_m, cut);
-        st.d_bf_m = std::min(st.d_bf_m, st.d_max_m);
-        const double flare = 1.0 + (1.2 + (1.0 - dry)) * (1.0 - dry);
-        st.w_bf_m *= flare;
-        st.w_fp_m *= flare;
-        st.asymmetry *= dry;
-        if (dry < 0.5) st.hard_left = st.hard_right = false;
-        st.q_bf_m3s = bankfull_capacity(st);
+    if (begin >= int(st.size())) return;
+    int j = int(st.size()) - 1;
+    while (j > begin && st[j-1].z_orig <= shore) --j;
+    const auto& mouth = st[j];
+    const double crossing = j == begin || mouth.z_orig >= shore ? mouth.s_m :
+        mouth.s_m - (mouth.s_m - st[j-1].s_m) * (shore - mouth.z_orig) / (st[j-1].z_orig - mouth.z_orig);
+    const double width = std::max(0.1, mouth.w_bf_m);
+    const double slope = std::max(.00085, mouth.slope);
+    // 在缓谷中允许更长的展宽段。扩散到两侧的距离还受当地漫滩及谷壁约束。
+    const double length = std::clamp(mouth.d_bf_m / slope, 6. * width, 12. * width);
+    const double flare = std::clamp(mouth.w_fp_m / width, 1., 3.5);
+    const double depth = std::min(std::max(0., shore - lake.floor_m),
+        std::min(mouth.d_max_m, 2. * mouth.d_bf_m) / std::pow(flare, .6));
+    const double grade = std::min(slope, depth / length);
+    double previous = std::numeric_limits<double>::infinity();
+    for (int i = begin; i < int(st.size()); ++i) {
+        auto& p = st[i];
+        const double upstream = crossing - p.s_m;
+        const double open = lake_storage::smoothstep(1. - upstream / length);
+        // 沿程光顺接到三角洲前缘，进入更深的天然盆底后不再切削。
+        const double floor = std::max(lake.floor_m, shore - depth + grade * std::clamp(upstream, 0., length));
+        const double raw = std::min(p.z_orig, p.z_thalweg);
+        const double base = std::max(raw, floor);
+        const double profile = base + open * (floor - base);
+        // 两面相交处在一个浅滩厚度内取光滑下包络，水下槽切线随天然湖底收束。
+        const double band = std::max(.001, depth * .25);
+        const double overlap = std::max(0., band - std::abs(profile - p.z_orig));
+        const double target = std::min(p.z_orig, std::max(lake.floor_m,
+            std::min(p.z_orig, profile) - open * overlap * overlap / (4. * band)));
+        const double bed = open > 0. ? std::min(previous, target) : target;
+        previous = bed;
+        if (bed == raw && open == 0.) continue;
+        p.z_rock_bed += bed - p.z_thalweg;
+        p.z_thalweg = bed;
+        const double cut = std::max(0., p.z_orig - bed);
+        p.w_bf_m += open * std::max(0., std::min(p.w_fp_m, width * flare) - p.w_bf_m);
+        p.d_max_m = std::min(p.d_max_m, cut);
+        p.d_bf_m = std::min(p.d_bf_m, .5 * p.d_max_m);
+        p.asymmetry *= 1. - open;
+        if (open > .5) p.hard_left = p.hard_right = false;
+        p.q_bf_m3s = bankfull_capacity(p);
     }
 }
 

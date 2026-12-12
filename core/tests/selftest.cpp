@@ -1827,20 +1827,17 @@ int main() try {
             inlet.stations.push_back(st);
         }
         ContinuousLake delta_lake;
+        delta_lake.floor_m = 103.2;
         delta_lake.spill_m = 105.0;
         delta_lake.level_curve_m[7] = 105.0;
         delta_lake.level_curve_m.back() = 106.5;
         settle_lake_inlet(inlet, 105.0, delta_lake, -1);
-        CHECK(inlet.stations[1].z_thalweg >= bed[6]);
-        double prev_cut = raw_cut[1];
-        for (size_t i = 2; i < inlet.stations.size(); ++i) {
+        CHECK(inlet.stations[2].z_thalweg < delta_lake.spill_m);
+        for (size_t i = 1; i < inlet.stations.size(); ++i) {
             const auto& st = inlet.stations[i];
-            const double here = st.z_orig - st.z_thalweg;
-            CHECK(here >= 0.0 && here <= prev_cut + 1e-9 && st.z_thalweg >= bed[6]);
-            CHECK(st.d_bf_m <= st.d_max_m && st.d_max_m <= 0.15);
-            CHECK(st.q_bf_m3s == bankfull_capacity(st) && st.w_bf_m >= 2.2 * 4.0);
-            if (st.z_orig <= 105.0) CHECK(st.z_thalweg < 105.0);
-            prev_cut = here;
+            CHECK(st.z_thalweg <= inlet.stations[i-1].z_thalweg && st.z_thalweg <= st.z_orig);
+            CHECK(st.d_bf_m <= st.d_max_m && st.d_max_m <= st.z_orig - st.z_thalweg + 1.e-9);
+            CHECK(st.q_bf_m3s == bankfull_capacity(st) && st.w_bf_m <= st.w_fp_m);
         }
         CHECK(inlet.stations.back().z_thalweg == bed[6]);
     }
@@ -1992,10 +1989,11 @@ int main() try {
             if (r.from_lake >= 0) {
                 ++outlets;
                 const auto& lk = through_lake.lakes[r.from_lake];
-                CHECK(r.stations.front().z_thalweg == r.stations.front().z_orig);
                 for (const auto& st : r.stations) {
-                    if (st.s_m >= lk.outlet_crest_s_m) break;
-                    CHECK(st.z_thalweg >= st.z_orig);
+                    if (st.s_m > lk.outlet_crest_s_m) break;
+                    CHECK(st.z_thalweg <= st.z_orig + 1.e-6);
+                    if (st.s_m == lk.outlet_crest_s_m)
+                        CHECK(std::abs(st.z_thalweg - lk.spill_m) < .02);
                 }
             }
         }

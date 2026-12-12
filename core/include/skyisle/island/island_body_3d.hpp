@@ -85,6 +85,7 @@ struct ContinuousSurfaceSample {
     double reach_n_m = 0.0;
     double river_cut_m = 0.0;            // 仅计连续河槽相对同点母地形的下切，不含洞口
     int lake_id = -1;
+    double original_rock_y = 0.;        // 河槽及洞口切削前的结构基岩
 };
 
 // 正向水沙冲淤形成的连续河段断面站
