@@ -367,7 +367,7 @@ struct WorldFeatureSeg {
 
 // Marching-Squares 抽取并牛顿投影精确 coast_dist_m == 0 光滑闭合外海岸线
 std::vector<WorldFeatureSeg> extract_coastline_segments(const IslandBody3D& body) {
-    const double gs = 25.0;
+    const double gs = 12.0;
     const double x_lo = body.x0_m + body.spacing_m;
     const double z_lo = body.z0_m + body.spacing_m;
     const double x_hi = body.x0_m + (body.cols - 2) * body.spacing_m;
@@ -498,7 +498,7 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
         }
     }
 
-    // 1. 汇集全岛统一世界特征线段（外海岸线、5 道河槽流线、非凸湖岸闭合环、硬岩山崖折线），按瓦片桶精确裁剪
+    // 1. 汇集全岛统一世界特征线段（外海岸线、7 道河槽流线、非凸湖岸闭合环、硬岩山崖折线），按瓦片桶精确裁剪
     std::vector<std::vector<WorldFeatureSeg>> tile_segs(ntiles);
     auto register_seg = [&](const WorldFeatureSeg& seg) {
         const double xlo = std::min(seg.x0, seg.x1) - 0.1, xhi = std::max(seg.x0, seg.x1) + 0.1;
@@ -525,49 +525,45 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
         const int n_lanes = ephem ? 3 : 7;
         for (int li = 0; li < n_lanes; ++li) {
             const int lane = ephem ? (li == 0 ? 0 : (li == 1 ? 3 : 4)) : li;
-            bool has_prev = false;
-            double px = 0.0, pz = 0.0;
-            int32_t prev_sid = 0;
-            for (size_t i = 0; i < st.size(); ++i) {
-                const auto& a = st[i];
-                const auto axis = sample_river_axis(reaches[r], a.s_m);
-                const double nx = axis.nx, nz = axis.nz;
-                const double hw = .5 * a.w_bf_m;
-                const double asym = a.asymmetry * 0.56 * hw;
-                const double skirt = std::clamp(0.65 * hw, 3.2, 8.5);
-                double n_off = 0.0;
-                uint8_t is_hard = 0;
-                if (lane == 0) n_off = asym;
-                else if (lane == 1) n_off = asym - 0.54 * (hw + asym);
-                else if (lane == 2) n_off = asym + 0.54 * (hw - asym);
-                else if (lane == 3) { n_off = -hw; is_hard = a.hard_right ? 1 : 0; }
-                else if (lane == 4) { n_off = hw; is_hard = a.hard_left ? 1 : 0; }
-                else if (lane == 5) { n_off = -(hw + skirt); is_hard = a.hard_right ? 1 : 0; }
-                else { n_off = hw + skirt; is_hard = a.hard_left ? 1 : 0; }
-
-                if (alluvial_banks && lane>0) {
-                    const auto lines=bank_lines(int(r),a.s_m);
-                    constexpr int feature[]={0,2,1,4,3,4,3};
-                    const auto &edge=lines[feature[lane]];
-                    n_off=(edge[0]-a.x)*nx+(edge[1]-a.z)*nz;
-                    if (lane>=5) n_off+=lane==5 ? -skirt : skirt;
-                }
-                const double qx = quant32(a.x + nx * n_off);
-                const double qz = quant32(a.z + nz * n_off);
-                if (has_prev && std::hypot(qx - px, qz - pz) > 0.30) {
-                    const uint8_t constrain = (lane == 0 || lane >= 3) ? 1 : 0;
-                    if (lane == 0) {
-                        const auto mid = sample_river_axis(reaches[r], .5 * (st[i-1].s_m + a.s_m));
-                        if (std::hypot(mid.x-.5*(px+qx), mid.z-.5*(pz+qz)) > .1) {
-                            register_seg({px,pz,mid.x,mid.z,0,1,int32_t(r),prev_sid});
-                            px = mid.x; pz = mid.z;
-                        }
+            // 在弧长上重算每条线的轴、偏心与断面，外岸不能复用轴线的中点。
+            auto point = [&](double s) {
+                const auto axis = sample_river_axis(reaches[r], s);
+                const auto& a = st[axis.next-1];
+                const auto& b = st[axis.next];
+                const double hw = .5 * (a.w_bf_m + axis.fraction * (b.w_bf_m - a.w_bf_m));
+                const double sign = lane % 2 == 1 ? -1. : 1.;
+                std::array<double,2> p{axis.x, axis.z};
+                if (lane) {
+                    constexpr int feature[] = {0,2,1,4,3,4,3};
+                    p = bank_lines(int(r),s)[feature[lane]];
+                    if (lane >= 5) {
+                        const double skirt = sign * std::clamp(.65 * hw, 3.2, 8.5);
+                        p[0] += axis.nx * skirt;
+                        p[1] += axis.nz * skirt;
                     }
-                    register_seg({px, pz, qx, qz, is_hard, constrain,
-                                  lane == 0 ? int32_t(r) : -1, lane == 0 ? prev_sid : -1});
                 }
-                px = qx; pz = qz; prev_sid = int32_t(i); has_prev = true;
-
+                return p;
+            };
+            auto first = point(st.front().s_m);
+            for (size_t i=1; i<st.size(); ++i) {
+                const auto& a = st[i];
+                const auto last = point(a.s_m);
+                const uint8_t hard = lane >= 3 && (lane % 2 == 1 ? a.hard_right : a.hard_left);
+                const auto emit = [&](auto&& self, double s0, const auto& p, double s1, const auto& q) -> void {
+                    const double sm = .5*(s0+s1);
+                    const auto m = point(sm);
+                    const double sag = std::hypot(m[0]-.5*(p[0]+q[0]), m[1]-.5*(p[1]+q[1]));
+                    if (sag > .08 && s1-s0 > .5) {
+                        self(self,s0,p,sm,m);
+                        self(self,sm,m,s1,q);
+                    } else if (std::hypot(q[0]-p[0],q[1]-p[1]) > .12) {
+                        register_seg({quant32(p[0]),quant32(p[1]),quant32(q[0]),quant32(q[1]),
+                                      hard,uint8_t(lane <= 4),lane == 0 ? int32_t(r) : -1,
+                                      lane == 0 ? int32_t(i-1) : -1});
+                    }
+                };
+                emit(emit, st[i-1].s_m, first, a.s_m, last);
+                first = last;
             }
         }
     }
@@ -826,7 +822,8 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
 
             std::vector<std::array<int32_t, 2>> constraints;
             constraints.reserve(clipped.size() * 2);
-            // 水下深泓优先，外侧流线与湖岸作为加密采样。细区用空圆剖分，避免交叉约束强制翻出小角。
+            // 优先登记深泓，岸脚、岸肩和湖岸共享最小间距内的同一顶点。
+            std::vector<EKey> fine_edges;
             constexpr double spacing = 3.25;
             std::stable_partition(clipped.begin(), clipped.end(), [](const ClippedSeg& s) { return s.reach_id >= 0; });
             for (const auto& cs : clipped) {
@@ -853,7 +850,10 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                     const double f = double(k) / double(nsub);
                     const int32_t cid = feature_point(cs.x0 + f * (cs.x1 - cs.x0), cs.z0 + f * (cs.z1 - cs.z0));
                     if (prev_id >= 0 && cid >= 0 && prev_id != cid) {
-                        if (cs.constrain && !detail) constraints.push_back({prev_id, cid});
+                        if (cs.constrain) {
+                            if (detail) fine_edges.push_back(uedge(prev_id,cid));
+                            else constraints.push_back({prev_id,cid});
+                        }
                         if (cs.reach_id >= 0) out.chan_edges.push_back({prev_id, cid, cs.reach_id, cs.station_id});
                     }
                     prev_id = cid;
@@ -953,6 +953,35 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                     }
                 }
             }
+
+            // 细区用 Gabriel 边预处理约束。若直径圆含第三点，吸附到最接近中点的
+            // 共点后递归分段。两段均严格变短，交叉线就近共点，且不会强翻出针尖面。
+            std::unordered_set<EKey,EKeyHash> seen;
+            const auto constrain = [&](auto&& self, EKey e) -> void {
+                if (!seen.insert(e).second) return;
+                const auto& a = out.pts[e.u];
+                const auto& b = out.pts[e.v];
+                const double x = .5*(a.x+b.x), z = .5*(a.z+b.z);
+                double best = (a.x-x)*(a.x-x) + (a.z-z)*(a.z-z) + 1.e-8;
+                int split = -1;
+                if (best * 2. >= spacing*spacing) {
+                    const double rad = std::sqrt(best);
+                    for (int j=int(std::floor((z-rad)/kCellHash)); j<=int(std::floor((z+rad)/kCellHash)); ++j)
+                        for (int i=int(std::floor((x-rad)/kCellHash)); i<=int(std::floor((x+rad)/kCellHash)); ++i) {
+                            const auto it = ghash.find(bkey(i,j));
+                            if (it == ghash.end()) continue;
+                            for (const int k : it->second) {
+                                if (k == e.u || k == e.v) continue;
+                                const auto& p = out.pts[k];
+                                const double d = (p.x-x)*(p.x-x) + (p.z-z)*(p.z-z);
+                                if (d < best) { best=d; split=k; }
+                            }
+                        }
+                }
+                if (split < 0) constraints.push_back({e.u,e.v});
+                else { self(self,uedge(e.u,split)); self(self,uedge(split,e.v)); }
+            };
+            for (const auto& edge : fine_edges) constrain(constrain,edge);
 
             auto raw_tris = cdt_tile(out.pts, constraints);
             out.tris.reserve(raw_tris.size());

@@ -3467,7 +3467,8 @@ void IslandBody3D::rebuild_spatial_index(bool keep_lake_cache) {
         const double x_lo = lk.west - 32.0, x_hi = lk.east + 32.0;
         const double z_lo = lk.north - 32.0, z_hi = lk.south + 32.0;
         const double span = std::max(40.0, std::max(x_hi - x_lo, z_hi - z_lo));
-        const double gs = std::clamp(span / 56.0, 10.0, 28.0);
+        // 每条岸环至少保留约百格的主轴分辨率，小湖再限制到 6 m。
+        const double gs = std::clamp(span / 112., 4., lk.max_area_m2 < 1.e6 ? 6. : 12.);
         const int gcols = std::max(4, int(std::ceil((x_hi - x_lo) / gs)) + 1);
         const int grows = std::max(4, int(std::ceil((z_hi - z_lo) / gs)) + 1);
         std::vector<double> fval(size_t(grows) * gcols, 1.0);
