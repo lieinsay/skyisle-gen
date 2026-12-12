@@ -657,6 +657,8 @@ private:
         const std::vector<HydraulicNodeOverride>* overrides, IslandWaterCalendar* calendar) const;
     enum class SurfaceDetail { bed, hydraulic, full };
     ContinuousSurfaceSample sample_surface_impl(double x, double z, SurfaceDetail detail) const;
+    GeologyPoint3D geology_in_column(double x, double y, double z, const ContinuousSurfaceSample& surf,
+                                     const WaterMomentState* water) const;
     double lake_path_ridge(const ContinuousLake& lake, const SpatialBucket& bucket, double x, double z,
                           double* terrain_crest = nullptr,
                           double endpoint_bed = std::numeric_limits<double>::quiet_NaN(),

@@ -699,75 +699,14 @@ GeologicalCrossSection IslandBody3D::sample_cross_section(double x0, double z0, 
         const double f = (sec.nx > 1) ? double(i) / double(sec.nx - 1) : 0.0;
         const double x = x0 + f * (x1 - x0);
         const double z = z0 + f * (z1 - z0);
-        const SpatialBucket* bkt = nullptr;
-        if (!buckets.empty()) {
-            const int bc = std::clamp(int(std::floor((x - x0_m) / CHUNK_SIZE_M)), 0, bucket_cols - 1);
-            const int br = std::clamp(int(std::floor((z - z0_m) / CHUNK_SIZE_M)), 0, bucket_rows - 1);
-            bkt = &buckets[size_t(br) * bucket_cols + bc];
-        }
-
         for (int j = 0; j < sec.ny; ++j) {
             const double fy = (sec.ny > 1) ? double(j) / double(sec.ny - 1) : 0.0;
             const double y = y_hi - fy * (y_hi - y_lo);
             if (y > surf.ground_y || y < surf.bottom_y) continue;
             const size_t idx = size_t(j) * sec.nx + i;
-            bool sat = (y <= surf.water_table_y);
-            uint8_t mat = SUB_AIR;
-            bool hit_cavity = false;
-
-            if (bkt) {
-                for (int32_t cid : bkt->cavity_ids) {
-                    const auto& cv = cavities[cid];
-                    for (size_t k = 0; k + 1 < cv.nodes.size(); ++k) {
-                        const auto& a = cv.nodes[k];
-                        const auto& b = cv.nodes[k + 1];
-                        const double vx = b.x - a.x, vy = b.y - a.y, vz = b.z - a.z;
-                        const double l2 = vx * vx + vy * vy + vz * vz;
-                        const double t = l2 > 1e-9 ? std::clamp(((x - a.x) * vx + (y - a.y) * vy + (z - a.z) * vz) / l2, 0.0, 1.0) : 0.0;
-                        const double cx = a.x + t * vx, cy = a.y + t * vy, cz = a.z + t * vz;
-                        const double rx = std::max(0.5, a.rx_m + t * (b.rx_m - a.rx_m));
-                        const double ry = std::max(0.5, a.ry_m + t * (b.ry_m - a.ry_m));
-                        if (cv.kind == 1) {
-                            if (y >= surf.rock_y - 2.0 || y <= surf.skel_top_y + 4.0) continue;
-                            const double sr = cv.strike_deg * kPi / 180.0, dr = cv.dip_deg * kPi / 180.0;
-                            const double hn = -(x - cx) * std::sin(sr) + (z - cz) * std::cos(sr);
-                            const double pd = std::abs(hn * std::sin(dr) + (y - cy) * std::cos(dr));
-                            if (pd <= rx && std::abs(y - cy) <= ry) {
-                                mat = (pd < 0.28 * rx && std::sin(0.08 * x + 0.07 * y - 0.06 * z) > 0.78)
-                                          ? (sat ? SUB_CAVE_WATER : SUB_CAVE_AIR)
-                                          : SUB_ORE_VEIN;
-                                hit_cavity = true;
-                                break;
-                            }
-                        } else {
-                            const double rough = 1.0 + 0.14 * std::sin(0.19 * x + 0.13 * z) * std::cos(0.23 * y);
-                            const double dh2 = ((x - cx) * (x - cx) + (z - cz) * (z - cz)) / (rx * rx * rough * rough);
-                            const double dy = (y - cy) / (y >= cy ? ry * rough : 0.72 * ry);
-                            if (dh2 + dy * dy <= 1.0) {
-                                const double wd = a.water_depth_m + t * (b.water_depth_m - a.water_depth_m);
-                                const bool in_s = (wd > 0.02 && y <= (cy - 0.72 * ry) + wd);
-                                mat = (in_s || (cv.kind == 0 && y < surf.water_table_y - 3.0)) ? SUB_CAVE_WATER : SUB_CAVE_AIR;
-                                sat = (mat == SUB_CAVE_WATER);
-                                hit_cavity = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (hit_cavity) break;
-                }
-            }
-            if (!hit_cavity) {
-                if (y > surf.rock_y) {
-                    if (surf.alluvium_m > 0.05 && y <= surf.rock_y + surf.alluvium_m) mat = SUB_ALLUVIUM;
-                    else if (surf.talus_m > 0.1 && surf.slope_deg > 24.0) mat = SUB_TALUS;
-                    else mat = SUB_REGOLITH;
-                } else {
-                    const uint8_t li = lith_at(y, surf.strat_top_y, surf.skel_top_y, strat);
-                    mat = (li == LI_LIME) ? SUB_LIMESTONE : (li == LI_MARL) ? SUB_MARL :
-                          (li == LI_GABBRO) ? SUB_GABBRO : (li == LI_SERP) ? SUB_SERPENTINITE : SUB_PUMICE;
-                }
-            }
-            sec.mat_grid[idx] = mat;
+            const auto pt=geology_in_column(x,y,z,surf,water);
+            const bool sat=pt.saturated;
+            sec.mat_grid[idx]=pt.mat;
             sec.sat_grid[idx] = sat ? 1 : 0;
         }
     }

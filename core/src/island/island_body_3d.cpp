@@ -3996,8 +3996,12 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
 }
 
 GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) const {
+    return geology_in_column(x,y,z,sample_surface(x,z),nullptr);
+}
+
+GeologyPoint3D IslandBody3D::geology_in_column(double x, double y, double z,
+        const ContinuousSurfaceSample& surf, const WaterMomentState* water) const {
     GeologyPoint3D pt;
-    const auto surf = sample_surface(x, z);
     pt.ground_y = surf.ground_y;
     pt.rock_y = surf.rock_y;
     pt.water_table_y = surf.water_table_y;
@@ -4021,6 +4025,7 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
             const auto& cv = cavities[cid];
             for (size_t path_index=0; path_index<=cv.branches.size(); ++path_index) {
               const auto& path = path_index ? cv.branches[path_index-1] : cv.nodes;
+              if (subsurface_network && cv.kind==2 && y>=surf.skel_top_y) continue;
               for (size_t i = 0; i + 1 < path.size(); ++i) {
                 const auto& a = path[i];
                 const auto& b = path[i + 1];
@@ -4069,9 +4074,13 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
                     const double dy = (y - cy) / (y >= cy ? ry * rough : 0.72 * ry);
                     if (dh2 + dy * dy <= 1.0) {
                         const double floor_y = cy - 0.72 * ry;
-                        const double wd = a.water_depth_m + t * (b.water_depth_m - a.water_depth_m);
-                        const bool in_stream = (wd > 0.02 && y <= floor_y + wd);
-                        pt.mat = (in_stream || (cv.kind == 0 && y < surf.water_table_y - 3.0)) ? SUB_CAVE_WATER : SUB_CAVE_AIR;
+                        double wd = a.water_depth_m + t * (b.water_depth_m - a.water_depth_m);
+                        if (subsurface_network && water && cv.kind==0 && size_t(cid)<water->cavity_flow_m3s.size())
+                            wd *= std::pow(water->cavity_flow_m3s[cid]/cv.flow_mean_m3s,.6);
+                        const bool in_stream = wd > .001 && y <= floor_y + wd;
+                        // 有出口的岩溶通道按洞底水带及返泉水头判断壅水，避免整洞被区域潜水面涂满。
+                        const double head = subsurface_network ? cv.nodes.back().y : surf.water_table_y-3.;
+                        pt.mat = (in_stream || (cv.kind==0 && y<head)) ? SUB_CAVE_WATER : SUB_CAVE_AIR;
                         pt.saturated = (pt.mat == SUB_CAVE_WATER);
                         pt.cavity_id = cv.id;
                         pt.ksat_m_day = subsurface_mat_ksat_m_day(pt.mat);

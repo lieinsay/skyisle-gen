@@ -1,5 +1,6 @@
 #include "skyisle/island/island_body_3d.hpp"
 #include "wet_triangle.hpp"
+#include "island_body_network_mesh.hpp"
 #include "skyisle/island/island_body_survey.hpp"
 
 #include <algorithm>
@@ -846,6 +847,18 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                     prev_id = cid;
                 }
             }
+            // 实际落水漏斗及返泉潭用环形采样保留坑壁，瓦片边界仍沿用共同点集。
+            if (subsurface_network) for (const auto& cv : cavities) {
+                if (cv.kind!=0) continue;
+                for (const auto* n : {&cv.nodes.front(),&cv.nodes.back()}) {
+                    if (n->x<west-22 || n->x>east+22 || n->z<north-22 || n->z>south+22) continue;
+                    for (int k=0; k<7; ++k) for (int j=0; j<std::max(1,k*8); ++j) {
+                        const double phi=2.*kPi*j/std::max(1,k*8);
+                        const double x=n->x+k*.5*n->rx_m*std::cos(phi), z=n->z+k*.5*n->rx_m*std::sin(phi);
+                        if (x>west && x<east && z>north && z<south) add_pt(x,z,0,n->rx_m*.21);
+                    }
+                }
+            }
             // 先放 4 m 格，再在遗漏的空圆内补点。候选间距 0.5 m，覆盖半径不超过
             // 3.25+sqrt(2)/4 m。由正弦定理，细区空圆面边长 < 8 m、最小角 > 25°。
             bool any_fine = false;
@@ -1483,6 +1496,8 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
             else if (lf == LF_CHANNEL_BED && sa.reach_id >= 0) score = reaches[sa.reach_id].stations.front().w_bf_m + (sa.soil_m * 2.0);
             else if (lf == LF_LAKE_BASIN && sa.lake_id >= 0) score = lakes[sa.lake_id].max_area_m2 * 1e-4;
             else if (lf == LF_GENTLE_PLATEAU && sa.coast_dist_m > 600.0) score = 20.0 - face_slope_deg;
+            else if (lf == LF_COASTAL_RIM) score = std::max(0.,38.-sa.coast_dist_m)+face_slope_deg;
+            else if (lf == LF_REGOLITH_SLOPE) score = mean_soil*face_slope_deg;
             if (score > 12.0) {
                 hot_cands.push_back({lf, score, (ax + bx + cx) / 3.0, (ay + by + cy) / 3.0, (az + bz + cz) / 3.0});
             }
@@ -1765,6 +1780,18 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
         sum.mean_burial_m = burial_acc / double(cv.nodes.size());
         const auto& mid_nd = cv.nodes[cv.nodes.size() / 2];
         sum.center = {mid_nd.x, mid_nd.y, mid_nd.z};
+        if (subsurface_network) {
+            underground::draw_network(*this,cv,base,push_cav_v,sum);
+            base.cavity_summaries.push_back(sum);
+            continue;
+        }
+        if (cv.kind==1) {
+            sum.max_span_m=0.;
+            for (const auto& n : cv.nodes) {
+                sum.max_span_m=std::max(sum.max_span_m,2.*n.rx_m);
+                sum.vertical_extent_m=std::max(sum.vertical_extent_m,2.*n.ry_m*std::sin(cv.dip_deg*kPi/180.));
+            }
+        }
         base.cavity_summaries.push_back(sum);
 
         const uint32_t wall_meta = uint32_t(cv.id & 0xFFFF) | (uint32_t(cv.kind & 0x0F) << 16);
