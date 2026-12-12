@@ -495,6 +495,9 @@ function createGPU() {
   layout(location=2) in vec3 aNorm;
   layout(location=3) in uint aMeta;
   layout(location=4) in vec4 aBlend;
+  layout(location=5) in vec4 aBank;
+  out vec4 vBank;
+  out vec3 vTangent;
 
   uniform vec3 uEye, uRight, uUp, uBack;
   uniform vec2 uLens, uClip;
@@ -536,6 +539,9 @@ function createGPU() {
     uint lith = uPass == 1 ? aMeta : (aMeta >> 8u) & 15u;
     vWallRock = vec4(uMatColors[int(min(lith,11u))],float(lith==9u));
     vBlend = aBlend;
+    vBank = aBank;
+    vec2 slope = -aNorm.xz / max(0.35, aNorm.y);
+    vTangent = vec3(slope, dot(slope, aPos.xz));
     vMeta = aMeta;
     vec3 d = p - uEye;
     float z = -dot(uBack, d);
@@ -572,6 +578,8 @@ function createGPU() {
   in float vHardHint;
   in vec4 vWallRock;
   in vec4 vBlend;
+  in vec4 vBank;
+  in vec3 vTangent;
   flat in uint vMeta;
   out vec4 fragColor;
 
@@ -691,6 +699,11 @@ function createGPU() {
 
     bool muted = (uint(uClassMask) & (1u << uint(domLf))) == 0u;
 
+    // 纯色、遮罩与钻孔保留原值；仅连续着色使用一环支撑的岸带权重。
+    if (uSolidClasses == 0) {
+      chanW = vBank.x;
+      lakeW = vBank.y;
+    }
     vec3 albedo;
     if (uTheme == 0) {
       if (uSolidClasses == 1) {
@@ -699,11 +712,11 @@ function createGPU() {
         vec3 c = mix(uLandformColors[5], uLandformColors[4], smoothstep(6.2, 8.8, macroSlope));
         c = mix(c, uLandformColors[2], (1.0 - smoothstep(0.055, 0.135, vSoil)) * ridgePromW);
         c = mix(c, uLandformColors[3], smoothstep(0.32, 0.68, talusW));
-        c = mix(c, uLandformColors[6], smoothstep(0.20, 0.50, chanW));
+        c = mix(c, uLandformColors[6], smoothstep(0.10, 0.64, chanW));
         c = mix(c, uLandformColors[0], coastRimW);
         c = mix(c, uLandformColors[1], cliff);
-        c = mix(c, uLandformColors[7], smoothstep(0.92, 1.08, chanW));
-        c = mix(c, uLandformColors[8], smoothstep(0.88, 1.12, lakeW));
+        c = mix(c, uLandformColors[7], smoothstep(0.65, 1.35, chanW));
+        c = mix(c, uLandformColors[8], smoothstep(0.65, 1.35, lakeW));
         albedo = c;
       }
     } else if (uTheme == 1) {
@@ -743,18 +756,29 @@ function createGPU() {
       return;
     }
 
+    if (uTheme == 0) {
+      vec3 bankN = vec3(vBank.z, sqrt(max(0., 1. - dot(vBank.zw,vBank.zw))), vBank.w);
+      N = normalize(mix(N, bankN, smoothstep(.1,1.,chanW)));
+    }
     float sun = max(0.0, dot(N, normalize(vec3(-0.50, 0.76, -0.41))));
     float sky = 0.5 + 0.5 * N.y;
     float shade = 0.38 + 0.64 * sun + 0.14 * sky;
+    // 河床填色避免把沟壁背光误读为第二类地貌，保留真实坡度专题的明暗。
+    if (uTheme == 0) shade = mix(shade, 1., .55 * smoothstep(.65, 1.35, chanW));
 
     float iso = 0.0;
     if (uShowContours == 1) {
-      float v = (vOrigY + uOriginY) / uContourStep;
+      // 三顶点切平面的二次修正消去平面内插的折线。顶点、共边一致，
+      // 限幅在一条等高距的 1/20，剥土后不再使用原地表梯度。
+      float correction = .5 * (dot(vTangent.xy, vPos.xz) - vTangent.z);
+      float limit = uContourStep * .05;
+      float y = vOrigY + (1. - uSoilPeel) * (1. - smoothstep(.0,.5,chanW)) * limit * tanh(correction / limit);
+      float v = (y + uOriginY) / uContourStep;
       float w = fwidth(v);
       float dist = abs(fract(v + 0.5) - 0.5);
-      float scale = smoothstep(70., 300., uDistance);
+      float scale = smoothstep(300., 1400., uDistance);
       float width = max(w * mix(1.5, 1.15, scale), mix(.0004, .004, scale));
-      iso = (1. - smoothstep(0., width, dist)) * (1. - smoothstep(.24, .68, w)) * mix(.42, 1., scale);
+      iso = (1. - smoothstep(0., width, dist)) * (1. - smoothstep(.24, .68, w)) * mix(.26, 1., scale);
     }
     fragColor = vec4(albedo * shade * (1.0 - 0.24 * iso), uOpacity * windowAlpha);
   }`;
@@ -993,6 +1017,39 @@ function createGPU() {
     gl.useProgram(progSolid);
   }
 
+  // 只为连续色层重建相邻顶点的显示权重。按水平距离衰减，超过细区上限
+  // 的长边没有贡献，避免窄岸带经背景大三角形向外拖出色刺。
+  function bankFootprint(normals) {
+    const n = vertexMeta.length, out = new Float32Array(4*n);
+    const weight = new Float32Array(n);
+    for (let i=0; i<n; i++) {
+      weight[i] = 1;
+      out[4*i] = vertexBlend[4*i+2];
+      out[4*i+1] = Math.max(0,vertexBlend[4*i+3]);
+      out[4*i+2] = normals[3*i];
+      out[4*i+3] = normals[3*i+2];
+    }
+    // 三角形绕序一致，每条内部有向边仅访问一次。
+    for (let t=0; t<triangles.length; t+=3) {
+      for (let c=0; c<3; c++) {
+        const i=triangles[t+c], j=triangles[t+(c+1)%3];
+        const dx=positions[3*i]-positions[3*j], dz=positions[3*i+2]-positions[3*j+2];
+        const r2=(dx*dx+dz*dz)/64;
+        if (r2>=1 || vertexBlend[4*i+1]>0) continue;
+        const w=(1-r2)**2;
+        weight[i]+=w;
+        out[4*i]+=w*vertexBlend[4*j+2];
+        out[4*i+1]+=w*Math.max(0,vertexBlend[4*j+3]);
+        out[4*i+2]+=w*normals[3*j];
+        out[4*i+3]+=w*normals[3*j+2];
+      }
+    }
+    for (let i=0; i<n; i++) {
+      for (let j=0; j<4; j++) out[4*i+j]/=weight[i];
+    }
+    return out;
+  }
+
   function loadSurface(buffer) {
     const n = scene.points, t = scene.triangles, ec = scene.coast_edges, eh = scene.channel_edges;
     const expected = (12 + 8 + 12 + 4 + 16) * n + 12 * t + 8 * (ec + eh);
@@ -1049,6 +1106,11 @@ function createGPU() {
     gl.bindBuffer(gl.ARRAY_BUFFER, blendBuf);
     gl.enableVertexAttribArray(4);
     gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, bankFootprint(normals), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 0, 0);
 
     const triBuf = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, triBuf);

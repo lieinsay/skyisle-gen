@@ -344,11 +344,12 @@ function createGPU() {
     'layout(location=0) in vec3 position; layout(location=1) in float sourceDepth; layout(location=2) in uint cellClass; layout(location=3) in float belowSpill;',
     'layout(location=4) in uint catchmentTag; uniform highp uint activeBasin; uniform highp usampler2D basinStates; uniform int otherAreas;',
     'layout(location=5) in vec4 waterNormal; out vec4 waterN;',
-    'layout(location=6) in vec3 terrainNormal; out vec3 vTerrainN;',
+    'layout(location=6) in vec3 terrainNormal; out vec3 vTerrainN, vTangent;',
     'uniform highp usampler2D marked; uniform int layer, rowSize;',
     'uniform vec3 eye, rightAxis, upAxis, backAxis; uniform vec2 lens, clip;',
     'out vec3 pos; centroid out vec3 membership; centroid out float depth, lakeDepth; flat out uint emphasis, kind, regionTag, tier;',
     'void main(){pos=position; waterN=waterNormal; vTerrainN=terrainNormal; depth=sourceDepth; lakeDepth=belowSpill; kind=cellClass%16u; emphasis=0u;',
+    'vec2 slope=-terrainNormal.xz/max(.35,terrainNormal.y); vTangent=vec3(slope,dot(slope,pos.xz));',
     'uint region=catchmentTag/8u; int rid=int(region); uint state=texelFetch(basinStates,ivec2(rid%rowSize,rid/rowSize),0).r;',
     'regionTag=catchmentTag; tier=state; membership=vec3(0.);',
     'membership[layer==1 ? gl_VertexID%3 : 0]=(otherAreas==1 ? state==0u : region==activeBasin) ? 1. : -1.;',
@@ -358,7 +359,7 @@ function createGPU() {
   const fragment = [
     '#version 300 es', 'precision highp float; precision highp int;',
     'in vec3 pos; centroid in vec3 membership; centroid in float depth, lakeDepth; flat in uint emphasis, kind, regionTag, tier; out vec4 color; uniform int classMask, colorBasins, otherAreas, showMinor; uniform highp uint activeBasin;',
-    'in vec3 vTerrainN; in vec4 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
+    'in vec3 vTerrainN, vTangent; in vec4 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
     'void main(){float change=fwidth(depth);vec3 face=cross(dFdx(pos),dFdy(pos));vec3 n=dot(vTerrainN,vTerrainN)>0.?normalize(vTerrainN):normalize(face);vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || dot(delta,cutDirection)>focusRadius*.07))discard;',
     'bool filtered=activeBasin!=0u || otherAreas==1; if(layer==2){if(filtered && membership.x<0.)discard; color=vec4(.84,.82,.56,.58);return;}',
     'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
@@ -376,12 +377,14 @@ function createGPU() {
     'if(n.y<0.) n=-n;',
     'float h=clamp((pos.y-elevation.x)/max(elevation.y-elevation.x,1.),0.,1.);',
     'vec3 albedo=mix(vec3(.43,.53,.46),vec3(.85,.84,.69),h); float shade=.52+.67*max(0.,dot(n,normalize(vec3(-.48,.77,-.42))));',
-    'float v=(pos.y+originY)/contour;float width=fwidth(v);float dist=abs(fract(v+.5)-.5);',
+    // 与地形台一样，用顶点切平面修正等高线的线性内插误差，旧缓存无梯度时为零。
+    'float corr=.5*(dot(vTangent.xy,pos.xz)-vTangent.z);',
+    'float v=(pos.y+originY)/contour+.05*tanh(corr/(.05*contour));float width=fwidth(v);float dist=abs(fract(v+.5)-.5);',
     'float iso=(1.-smoothstep(.0,max(width*1.15,.004),dist))*(1.-smoothstep(.23,.65,width));',
     'const vec3 palette[8]=vec3[8](vec3(.77,.59,.32),vec3(.47,.65,.40),vec3(.64,.47,.63),vec3(.76,.47,.34),vec3(.42,.62,.57),vec3(.62,.61,.39),vec3(.58,.52,.71),vec3(.69,.55,.48));',
     'float a=opacity;if(filtered){if(membership.x>0.){vec3 tint=tier==3u?vec3(.98,.68,.29):tier==1u?vec3(.63,.84,.51):vec3(.76,.72,.65);albedo=mix(albedo,tint,.68);a=max(a,.52);}else{if(a==0.)discard;albedo=vec3(dot(albedo,vec3(.30,.59,.11))*.68);a*=.64;}}',
     'else if(colorBasins==1 && (tier==3u || (tier==1u && showMinor==1)))albedo=mix(albedo,palette[int(regionTag%8u)],tier==3u?.77:.46);',
-    'color=vec4(albedo*shade*(bankView==1 ? 1. : 1.-mix(.08,.25,smoothstep(200.,500.,length(eye-pos)))*iso),a);}'
+    'color=vec4(albedo*shade*(bankView==1 ? 1. : 1.-mix(.08,.25,smoothstep(300.,1400.,length(eye-pos)))*iso),a);}'
   ].join('\n');
   function shader(type, src) {
     const s = gl.createShader(type);
