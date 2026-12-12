@@ -626,7 +626,8 @@ ChunkSurfaceMesh IslandBody3D::build_window_mesh(double west, double north, doub
 
 GeologicalCrossSection IslandBody3D::sample_cross_section(double x0, double z0, double x1, double z1,
                                                           int nx, int ny,
-                                                          const WaterMomentState* water) const {
+                                                          const WaterMomentState* water,
+                                                          double y_min, double y_max) const {
     const double t0 = now_ms();
     GeologicalCrossSection sec;
     sec.x0 = x0; sec.z0 = z0; sec.x1 = x1; sec.z1 = z1;
@@ -679,7 +680,10 @@ GeologicalCrossSection IslandBody3D::sample_cross_section(double x0, double z0, 
         }
     }
 
-    if (y_lo >= y_hi) {
+    if (y_min < y_max && std::isfinite(y_min) && std::isfinite(y_max)) {
+        y_lo = y_min;
+        y_hi = y_max;
+    } else if (y_lo >= y_hi) {
         y_lo = rim_m - 400.0;
         y_hi = rim_m + 400.0;
     } else {

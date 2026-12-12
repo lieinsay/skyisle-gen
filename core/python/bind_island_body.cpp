@@ -686,11 +686,11 @@ void bind_island_body(nb::module_& m) {
             return d;
         }, "center_x"_a, "center_z"_a, "span_xz_m"_a = 256.0, "voxel_m"_a = 4.0, "max_ny"_a = 112, "threads"_a = 8)
         .def("sample_cross_section", [](const IslandBody3D& self, double x0, double z0, double x1, double z1,
-                                        int nx, int ny, const WaterMomentState* water) {
+                                        int nx, int ny, const WaterMomentState* water, double y_min, double y_max) {
             GeologicalCrossSection sec;
             {
                 nb::gil_scoped_release rel;
-                sec = self.sample_cross_section(x0, z0, x1, z1, nx, ny, water);
+                sec = self.sample_cross_section(x0, z0, x1, z1, nx, ny, water, y_min, y_max);
             }
             nb::dict d;
             d["line"] = std::array<double, 4>{sec.x0, sec.z0, sec.x1, sec.z1};
@@ -713,7 +713,8 @@ void bind_island_body(nb::module_& m) {
             d["mat_grid"] = to_np(std::move(sec.mat_grid), {uny, unx});
             d["sat_grid"] = to_np(std::move(sec.sat_grid), {uny, unx});
             return d;
-        }, "x0"_a, "z0"_a, "x1"_a, "z1"_a, "nx"_a = 320, "ny"_a = 180, "water"_a = nb::none())
+        }, "x0"_a, "z0"_a, "x1"_a, "z1"_a, "nx"_a = 320, "ny"_a = 180, "water"_a = nb::none(),
+           "y_min"_a = 0., "y_max"_a = 0.)
         .def("sample_overview_raster", [](const IslandBody3D& self, double west, double north, double east, double south,
                                           int width, int height, const WaterMomentState* water) {
             OverviewRaster ras;

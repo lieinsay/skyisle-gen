@@ -636,7 +636,8 @@ public:
     // 交互式三维地质剖面仪采样、MC 式三维实心方块地质体素采样与全岛高清鸟瞰采样
     GeologicalCrossSection sample_cross_section(double x0, double z0, double x1, double z1,
                                                 int nx = 320, int ny = 180,
-                                                const WaterMomentState* water = nullptr) const;
+                                                const WaterMomentState* water = nullptr,
+                                                double y_min = 0., double y_max = 0.) const;
     VoxelGeologyVolume sample_voxel_geology(double center_x, double center_z,
                                             double span_xz_m = 256.0, double voxel_m = 4.0,
                                             int max_ny = 112, int threads = 8) const;

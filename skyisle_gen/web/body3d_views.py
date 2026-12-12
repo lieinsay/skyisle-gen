@@ -1,6 +1,6 @@
 """整岛三维连续底子（ZIB1 / IslandBody3D）的正式三维透视服务后端：
 1. 为「岛屿水系 3D 透视」（water.html, VIEW_FORMAT=8）提供无缝贴线床面、亚三角形连续湿边、真实 Strahler 流域、逐日/任意年份水情与岩溶暗河通路；
-2. 为「岛屿地形与地下 3D 透视」（terrain3d.html）提供九类成因地貌、表层/下伏岩性、松土剥离、空岛浮石底壳、27 处三维地下溶洞/暗河/矿脉、潜水面、实时三维剖切墙与钻孔柱状取样。
+2. 为「岛屿地形与地下 3D 透视」（terrain3d.html）提供九类成因地貌、表层/下伏岩性、松土剥离、空岛浮石底壳、三维地下溶洞/暗河/矿脉、潜水面、实时三维剖切墙与钻孔柱状取样。
 """
 from __future__ import annotations
 
@@ -751,7 +751,13 @@ class Terrain3DViews:
         ny = max(64, min(600, int(q.get("ny", 260))))
         wm, _, method = water_at_date(ctx, zinfo, body, node, int(q.get("year", 0)), int(q.get("day", 85)),
                                       float(q.get("seconds", 27000)))
-        sec = body.sample_cross_section(x0, z0, x1, z1, nx, ny, wm)
+        bounds = {}
+        if "y_min" in q or "y_max" in q:
+            lo, hi = float(q["y_min"]), float(q["y_max"])
+            if not np.isfinite([lo, hi]).all() or hi - lo < 0.01:
+                raise ValueError("剖面高程范围无效")
+            bounds = dict(y_min=lo, y_max=hi)
+        sec = body.sample_cross_section(x0, z0, x1, z1, nx, ny, wm, **bounds)
         sw = sec["surface_water_y"]
         return {
             "source": method, "calendar_day": wm.day, "seconds": wm.seconds,
