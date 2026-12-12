@@ -1587,6 +1587,15 @@ int main() try {
         CHECK(std::is_sorted(line.rbegin(), line.rend()));
         CHECK(line[0] > bay.lake_stage_m[0]);
         for (size_t i = 3; i < line.size(); ++i) CHECK(line[i] == bay.lake_stage_m[0]);
+        // 在湖面以上的平坦三角洲，槽深归零不等于断流。展宽后同流量下水深应下降。
+        auto& front = body.reaches.front().stations.front();
+        front.d_bf_m = front.d_max_m = 0.;
+        front.z_thalweg = front.z_sill = front.z_orig;
+        const auto sheet = body.solve_water_moment(weather, 0, 0.);
+        front.w_fp_m *= 2.;
+        const auto wider = body.solve_water_moment(weather, 0, 0.);
+        CHECK(wider.reach_flow_m3s[0][0] > 0. && wider.reach_wet_width_m[0][0] == front.w_fp_m);
+        CHECK(wider.reach_stage_m[0][0] > front.z_orig && wider.reach_stage_m[0][0] < sheet.reach_stage_m[0][0]);
     }
     {
         using namespace island;
@@ -1828,6 +1837,18 @@ int main() try {
         catch (const std::invalid_argument&) { rejected = true; }
         CHECK(rejected);
         const auto restored = IslandBody3D::deserialize_zib1(zib.data(), zib.size());
+        // 取整后的 Hermite 弧内也须满足弯曲半径，不能只量相邻弦的夹角。
+        for (const auto& r : restored.reaches) {
+            for (size_t i = 1; i < r.stations.size(); ++i) {
+                const auto& a = r.stations[i-1];
+                const auto& b = r.stations[i];
+                for (int j = 0; j <= 16; ++j) {
+                    const double t = j / 16.;
+                    const double width = a.w_bf_m + t * (b.w_bf_m - a.w_bf_m);
+                    CHECK(2.2 * width * std::abs(river_curve(a,b,t).curvature()) <= 1.);
+                }
+            }
+        }
         const double cx = body.x0_m + 0.5 * body.cols * body.spacing_m;
         const double cz = body.z0_m + 0.5 * body.rows * body.spacing_m;
         const auto s0 = body.sample_surface(cx, cz);

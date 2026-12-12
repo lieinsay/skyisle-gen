@@ -405,7 +405,7 @@ void spline_tangents(std::vector<RiverStation>& st) {
 }
 
 // 局部转角不能超过弧长 / 最小半径。投影只动超限弯，保留端点、出口鞍点和汇流位置。
-// 两侧弧长不等时按弦长分配校正，避免把短弦折回长弦上。
+// 同时均衡相邻弦长，避免锐角被压成相距数厘米的两个站。
 void relax_river_bends(std::vector<RiverStation>& points, int crest) {
     const int n = int(points.size());
     for (int pass = 0; pass < 256; ++pass) {
@@ -423,7 +423,6 @@ void relax_river_bends(std::vector<RiverStation>& points, int crest) {
             const bool bunched = std::max(la, lb) > 1.4 * std::min(la, lb);
             if (!bunched && angle <= limit + 1.e-5) continue;
             changed = true;
-            // 同时均衡弦长，避免锐角被压成相距数厘米的两个站。
             const double k = bunched ? 0.5 : std::min(0.5, 1.0 - 0.9 * limit / angle);
             const double dx = 0.5 * k * (bx - ax);
             const double dz = 0.5 * k * (bz - az);
@@ -450,6 +449,57 @@ void relax_river_bends(std::vector<RiverStation>& points, int crest) {
         b.s_m = a.s_m + std::hypot(b.x - a.x, b.z - a.z);
     }
     spline_tangents(points);
+}
+
+// 三点外接圆会低估相邻反弯处的样条曲率。按最终宽度与 v1 实际坐标精度检查弧内，
+// 只放松超限处，保留两端口、汇站索引和出湖鞍点。
+void constrain_spline_radius(std::vector<RiverStation>& st, int crest) {
+    auto axis = st;
+    std::vector<double> excess(st.size());
+    for (int pass = 0; pass < 16; ++pass) {
+        for (size_t i = 0; i < st.size(); ++i) {
+            auto& p = axis[i];
+            p.x = std::round(st[i].x * 100.) / 100.;
+            p.z = std::round(st[i].z * 100.) / 100.;
+            p.w_bf_m = std::round(st[i].w_bf_m * 100.) / 100.;
+            if (i) p.s_m = axis[i-1].s_m + std::hypot(p.x-axis[i-1].x, p.z-axis[i-1].z);
+        }
+        spline_tangents(axis);
+        std::fill(excess.begin(), excess.end(), 0.);
+        for (size_t i = 1; i < axis.size(); ++i) {
+            const auto& a = axis[i-1];
+            const auto& b = axis[i];
+            for (int k = 0; k <= 16; ++k) {
+                const double t = k / 16.;
+                const double width = a.w_bf_m + t * (b.w_bf_m - a.w_bf_m);
+                const double demand = 2.2 * width * std::abs(river_curve(a, b, t).curvature());
+                const size_t j = k < 8 ? i-1 : i;
+                excess[j] = std::max(excess[j], demand - 1.);
+            }
+        }
+        bool changed = false;
+        for (size_t i = 1; i + 1 < st.size(); ++i) {
+            if (excess[i] <= 0.) continue;
+            const auto& a = axis[i-1];
+            const auto& p = axis[i];
+            const auto& b = axis[i+1];
+            const double t = (p.s_m - a.s_m) / std::max(1.e-6, b.s_m - a.s_m);
+            const double x = a.x + t * (b.x - a.x) - p.x;
+            const double z = a.z + t * (b.z - a.z) - p.z;
+            const double f = std::min(.5, excess[i] / (1. + excess[i]) + .01 / std::max(.01, std::hypot(x,z)));
+            if (int(i) == crest) {
+                if (i > 1) { st[i-1].x -= f*x; st[i-1].z -= f*z; }
+                if (i+2 < st.size()) { st[i+1].x -= f*x; st[i+1].z -= f*z; }
+            } else {
+                st[i].x += f*x; st[i].z += f*z;
+            }
+            changed = true;
+        }
+        if (!changed) break;
+    }
+    for (size_t i = 1; i < st.size(); ++i)
+        st[i].s_m = st[i-1].s_m + std::hypot(st[i].x-st[i-1].x, st[i].z-st[i-1].z);
+    spline_tangents(st);
 }
 
 double bankfull_width(double q_bf, double confinement) {
@@ -505,6 +555,11 @@ void propagate_lake_mean_flow(IslandBody3D& body, const std::vector<double>& lak
 
 // 对三次平滑坡度积分，坡脚与坡顶的一、二阶导数均为零。中段为等坡，
 // 松土没有分段幂函数的硬折肩，基岩凹岸允许更集中的坡面。
+double bank_ramp(double width, double mean_depth) {
+    // 坡脚和坡顶在一个水深的尺度内转平；窄侧仍留出连续的中段。
+    return std::clamp(mean_depth / std::max(0.01, width), 0.01, 0.20);
+}
+
 double bank_shape(double u, double ramp) {
     const auto foot = [ramp](double t) {
         const double v = t / ramp;
@@ -538,11 +593,7 @@ void recover_channel_hydraulics(ContinuousReach& r) {
         p.slope = std::clamp(((a.z_thalweg + a.d_max_m) - (b.z_thalweg + b.d_max_m)) / ds, 0.00085, 0.11);
         p.d_bf_m = std::min(p.d_bf_m, p.d_max_m);
         p.q_bf_m3s = r.is_ephemeral ? p.q_mean_m3s * kBankfullMult : bankfull_capacity(p);
-        if (i && i + 1 < st.size()) {
-            const double ax = p.x - a.x, az = p.z - a.z, bx = b.x - p.x, bz = b.z - p.z;
-            p.curvature = 2.0 * (ax*bz - az*bx) /
-                std::max(1.e-9, std::hypot(ax, az) * std::hypot(bx, bz) * std::hypot(b.x - a.x, b.z - a.z));
-        }
+        p.curvature = i + 1 < st.size() ? river_curve(p, b, 0.).curvature() : 0.;
     }
 }
 
@@ -576,11 +627,15 @@ void evaluate_channel_cross_profile(const RiverStation& st, double n_m,
         const double side_width = half_w + (n_m < n_thal ? n_thal : -n_thal);
         const double u = std::clamp(std::abs(n_m - n_thal) / std::max(0.01, side_width), 0.0, 1.0);
         const double point_bar = (1.0 - hard) * smoothstep5(-n_m * asymmetry / 0.18);
-        const double shape = bank_shape(u, 0.20 + 0.16 * hard);
+        const double ramp = bank_ramp(side_width, st.d_bf_m);
+        const double shape = bank_shape(u, ramp);
         bed_y_out = st.z_thalweg + st.d_max_m * shape;
         const double cover = std::max(0.0, st.z_thalweg - st.z_rock_bed);
-        const double sed_thick = cover + (0.42 - 0.37 * hard - cover) * shape +
-                                 0.38 * point_bar * st.d_bf_m * shape * (1.0 - shape);
+        const double deposit = cover + (0.42 - cover) * shape +
+                               0.38 * point_bar * st.d_bf_m * shape * (1.0 - shape);
+        // 凹岸侵蚀后只保留薄覆盖，槽底与凸岸保留沉积。原生岩面低于冲刷面的地方不抬高岩面。
+        const double outer = n_m > n_thal ? hard_left : hard_right;
+        const double sed_thick = deposit + outer * smoothstep5(u / ramp) * (0.05 - deposit);
         rock_bed_y_out = bed_y_out - sed_thick;
         weight_out = 1.0;
         alluvium_add_out = sed_thick;
@@ -2128,8 +2183,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
 
             const double sign_k = (st.curvature >= 0.0) ? -1.0 : 1.0;
             st.asymmetry = sign_k * 0.46 * bend_scour;
-            st.hard_left = hard_rock && (st.asymmetry >= -0.05);
-            st.hard_right = hard_rock && (st.asymmetry <= 0.05);
+            st.hard_left = hard_rock && st.asymmetry > 0.05;
+            st.hard_right = hard_rock && st.asymmetry < -0.05;
 
             const double tau = 1000.0 * 9.81 * st.d_bf_m * st.slope;
             st.d50_mm = std::clamp(tau / (0.047 * 1650.0 * 9.81) * 1000.0, 2.0, 180.0);
@@ -2145,10 +2200,14 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         for (int i = 0; i < eff_sta; ++i) {
             auto& st = reach.stations[i];
             st.d_max_m = raw_dmax[i];
-            if (!reach.is_ephemeral && !(st.asymmetry > 0. ? st.hard_left : st.hard_right)) {
-                // 松土岸最大坡度为 d_max / ((1-ramp) * 短侧宽度)。
-                const double width = 0.5 * st.w_bf_m * (1.0 - 0.56 * std::abs(st.asymmetry));
-                st.d_max_m = std::min(st.d_max_m, width * 0.8 * std::tan(22.0 * kPi / 180.0));
+            if (!reach.is_ephemeral) {
+                // 偏心的深泓有两个不同岸宽。硬岩只放开凹岸，凸岸仍要按松土最大坡度约束。
+                const double half = 0.5 * st.w_bf_m, offset = 0.56 * half * st.asymmetry;
+                const auto stable_depth = [&](double width) {
+                    return width * (1.0 - bank_ramp(width, st.d_bf_m)) * std::tan(22.0 * kPi / 180.0);
+                };
+                if (!st.hard_left) st.d_max_m = std::min(st.d_max_m, stable_depth(half - offset));
+                if (!st.hard_right) st.d_max_m = std::min(st.d_max_m, stable_depth(half + offset));
             }
             st.z_thalweg = bankfull_profile[i] - st.d_max_m;
             const double u = (st.x - body.x0_m) / body.spacing_m;
@@ -2914,6 +2973,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
                 }
             }
         }
+        constrain_spline_radius(r.stations, crest);
         for (auto& st : r.stations) st.z_orig = eval_macro_ground(st.x, st.z);
         r.length_m = r.stations.back().s_m;
     }
@@ -4118,6 +4178,7 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
             // 只从河口连续向上辨认湖湾。越过第一道天然河岸后，局部低洼不能重置边界。
             bay = bay && dam < 0 && (size_t(i + 1) == ns || st.z_orig <= receiving_stage + 0.05);
             double stage_local;
+            double sheet_fraction = 0.0;
             if (bay) {
                 stage_local = receiving_stage;
             } else if (q <= 1e-4) {
@@ -4147,17 +4208,24 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                 const double ds = rc.stations[i + 1].s_m - st.s_m;
                 const double h = std::max(0.05, down_stage - st.z_thalweg);
                 const double width = std::max(0.1, st.w_bf_m);
-                const double k = channel_conveyance(width, h, st.slope);
-                const double sf = (q / k) * (q / k);
                 const double critical = std::cbrt(q * q / (9.81 * width * width));
-                const double confined = smoothstep5((st.z_orig - receiving_stage - 0.05) /
-                                                     std::max(critical, st.d_bf_m));
-                const double m1 = down_stage + ds * std::min(st.slope, sf);
-                const double normal = std::max(st.z_thalweg, down_stage + confined * (stage_local - down_stage));
                 // 临界水深超过可束水槽深时，浅滩没有足够侧壁支持窄槽正常流水头。
                 const double channel = smoothstep5(st.d_bf_m / std::max(0.05, critical) - 1.0);
-                const double recovery = channel * smoothstep5((stage_local - down_stage) / std::max(0.05, critical));
-                stage = std::max(st.z_thalweg, m1 + recovery * (normal - m1));
+                sheet_fraction = 1.0 - channel;
+                const double wet_width = width + (1.0 - channel) * std::max(0., st.w_fp_m - width);
+                const double k = channel_conveyance(wet_width, h, st.slope);
+                const double sf = (q / k) * (q / k);
+                const double m1 = down_stage + ds * std::min(st.slope, sf);
+                if (channel < 1.0) {
+                    // 退水后裸露的无槽浅滩仍有来水。宽浅漫流 Rh ≈ h，用漫滩宽度解曼宁正常水深。
+                    const double sheet = std::pow(q * channel_roughness(st.slope) /
+                                                  (wet_width * std::sqrt(st.slope)), 0.60);
+                    const double release = smoothstep5((st.z_orig - receiving_stage) / std::max(critical, sheet));
+                    const double overbank = st.z_thalweg + release * sheet;
+                    stage_local = overbank + channel * (stage_local - overbank);
+                }
+                const double recovery = smoothstep5((stage_local - down_stage) / std::max(0.05, critical));
+                stage = std::max(st.z_thalweg, m1 + recovery * (stage_local - m1));
             } else if (rc.into_lake < 0 && receiving_stage > -1e8 && (q > 1e-4 || !rc.is_ephemeral)) {
                 const double mix = smoothstep3(tail / 20.0);
                 stage = receiving_stage + mix * (stage - receiving_stage);
@@ -4216,6 +4284,7 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                 double w_wet = (bankfull_ratio <= 1.0)
                                          ? (st.w_bf_m * std::pow(bankfull_ratio, 0.46))
                                          : std::min(st.w_fp_m, st.w_bf_m + (st.w_fp_m - st.w_bf_m) * std::min(1.0, (bankfull_ratio - 1.0) / 0.65));
+                w_wet += sheet_fraction * (st.w_fp_m - w_wet);
                 if (dam >= 0) {
                     const double overbank_h = std::max(0.0, stage - (st.z_thalweg + st.d_max_m));
                     if (overbank_h > 0.05) {
@@ -4244,7 +4313,7 @@ WaterMomentState IslandBody3D::solve_water_moment(const LocalWaterForcing& weath
                         w_wet = connected_width;
                     }
                 }
-                const double area_wet = std::max(0.05, 0.64 * w_wet * d_max);
+                const double area_wet = std::max(0.05, (0.64 + 0.36 * sheet_fraction) * w_wet * d_max);
                 state.reach_wet_width_m[r][i] = w_wet;
                 state.reach_velocity_ms[r][i] = bay ? 0.0 : q / area_wet;
                 if (!bay) state.total_surface_water_m3 += area_wet * step_s;
@@ -4501,11 +4570,10 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
             // 连通静水域以湖面为零余头边界。陆侧横向、纵向同时收敛，
             // 湿侧不再把一条窄槽的水面插在湖面与实床之间。
             const double level = water.lake_stage_m[connected_lake];
-            const double bank_y = sa.z_orig + c.t * (sb.z_orig - sa.z_orig);
-            const double d_bf = sa.d_bf_m + c.t * (sb.d_bf_m - sa.d_bf_m);
-            const double confined = smoothstep5((std::min(bank_y - 0.05, ground) - level) / std::max(0.05, d_bf));
-            if (ground <= level || ground >= stg) return;
-            const double surface = ground + edge * confined * (stg - ground);
+            if (ground <= level || ground >= stg || max_ridge >= stg) return;
+            const double exposed = smoothstep5((ground - level) / (stg - level));
+            const double lateral = smoothstep5((max_r - std::abs(c.n)) / std::max(0.5, max_r - 0.75*hw_bf));
+            const double surface = ground + lateral * exposed * std::min(stg - ground, 2.0 * (stg - max_ridge));
             if (surface > best_stage) {
                 best_stage = surface;
                 best_signed_depth = surface - ground;

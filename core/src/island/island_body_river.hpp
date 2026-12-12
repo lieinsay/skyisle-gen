@@ -25,6 +25,11 @@ inline double bankfull_capacity(const RiverStation& st) {
 // 三次 Hermite 的位置、一次与二次导数，参数范围为 [0,1]。
 struct RiverCurvePoint {
     double x, z, dx, dz, ddx, ddz;
+
+    double curvature() const {
+        const double v2 = dx*dx + dz*dz;
+        return (dx*ddz - dz*ddx) / std::max(1.e-12, v2 * std::sqrt(v2));
+    }
 };
 
 inline RiverCurvePoint river_curve(const RiverStation& a, const RiverStation& b, double t) {
