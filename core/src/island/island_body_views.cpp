@@ -2354,8 +2354,27 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
     }
     for (uint32_t v = 0; v < nv; ++v) {
         if (adjacent[v] == nv) continue;
-        const double diff = veval[adjacent[v]].stage_m - base.xyz[3*v+1];
-        if (diff < 0.) veval[v].signed_depth_m = diff;
+        const auto u = adjacent[v];
+        const double diff = veval[u].stage_m - base.xyz[3*v+1];
+        if (diff < 0.) {
+            veval[v].signed_depth_m = diff;
+            continue;
+        }
+        // 背水低地明明低于邻水位却被分水脊隔断。-25 是无水源哨兵，
+        // 直接插值会把岸线吸到第一排湿顶点。沿最近共边找连续水域的边界，
+        // 反解供网格裁切的负值；所有共面共用，保留干湿符号和原始湿点水深。
+        double dry = 0., wet = 1.;
+        const double length = std::sqrt(distance_sq(v, u));
+        while ((wet - dry) * length > .001) {
+            const double t = (dry + wet) * .5;
+            const double x = base.xyz[3*v] + t * (base.xyz[3*u] - base.xyz[3*v]);
+            const double z = base.xyz[3*v+2] + t * (base.xyz[3*u+2] - base.xyz[3*v+2]);
+            const auto surf = sample_hydraulic_surface(x, z);
+            if (surf.land && evaluate_continuous_water(x, z, surf, water).second > 0.) wet = t;
+            else dry = t;
+        }
+        const double t = (dry + wet) * .5;
+        veval[v].signed_depth_m = -veval[u].signed_depth_m * t / (1. - t);
     }
 
     // 5. 只沿共享的正水深边合并。以整片连通水域的峰值深度判定是否保留，

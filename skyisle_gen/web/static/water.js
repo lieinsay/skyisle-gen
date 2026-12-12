@@ -302,8 +302,18 @@ function setAngle(mode) {
 // 各分块同一原生顶点只取一份面积加权法线，孤立湿边没有可用梯度时保持水平。
 function waterNormals(points, ids, vertices) {
   const sums = new Float32Array(3*points);
+  // 以最近干湿共边上真实的湿段比例估计一格内的覆盖率。原生点共用，
+  // 仅用于岸带光学抗锯齿，不改变几何、分类、选取和水深查询。
+  const coverage = new Float32Array(points).fill(1);
   for (let i=0; i<vertices.length; i+=18) {
-    if (Math.min(vertices[i+3],vertices[i+9],vertices[i+15])<=0) continue;
+    const low = Math.min(vertices[i+3],vertices[i+9],vertices[i+15]);
+    if (low<=0) {
+      for (let j=i/2; j<i/2+9; j+=3) {
+        const d = vertices[2*j+3], id = ids[j];
+        coverage[id] = d<=0 ? 0 : Math.min(coverage[id],d/(d-low));
+      }
+      continue;
+    }
     const h = vertices[i+1]+vertices[i+3];
     const ax = vertices[i+6]-vertices[i], az = vertices[i+8]-vertices[i+2], ay = vertices[i+7]+vertices[i+9]-h;
     const bx = vertices[i+12]-vertices[i], bz = vertices[i+14]-vertices[i+2], by = vertices[i+13]+vertices[i+15]-h;
@@ -314,9 +324,10 @@ function waterNormals(points, ids, vertices) {
       sums[v]+=x; sums[v+1]+=Math.abs(y); sums[v+2]+=z;
     }
   }
-  const normals = new Float32Array(vertices.length/2);
-  for (let i=0; i<normals.length; i+=3) {
-    const v=3*ids[i], x=sums[v], y=sums[v+1], z=sums[v+2];
+  const normals = new Float32Array(vertices.length/6*4);
+  for (let i=0; i<normals.length; i+=4) {
+    const id=ids[i/4*3], v=3*id, x=sums[v], y=sums[v+1], z=sums[v+2];
+    normals[i+3]=coverage[id];
     const len=Math.sqrt(x*x+y*y+z*z);
     if (len>0) {
       normals[i]=x/len; normals[i+1]=y/len; normals[i+2]=z/len;
@@ -332,7 +343,7 @@ function createGPU() {
     '#version 300 es', 'precision highp float; precision highp int;',
     'layout(location=0) in vec3 position; layout(location=1) in float sourceDepth; layout(location=2) in uint cellClass; layout(location=3) in float belowSpill;',
     'layout(location=4) in uint catchmentTag; uniform highp uint activeBasin; uniform highp usampler2D basinStates; uniform int otherAreas;',
-    'layout(location=5) in vec3 waterNormal; out vec3 waterN;',
+    'layout(location=5) in vec4 waterNormal; out vec4 waterN;',
     'layout(location=6) in vec3 terrainNormal; out vec3 vTerrainN;',
     'uniform highp usampler2D marked; uniform int layer, rowSize;',
     'uniform vec3 eye, rightAxis, upAxis, backAxis; uniform vec2 lens, clip;',
@@ -347,20 +358,21 @@ function createGPU() {
   const fragment = [
     '#version 300 es', 'precision highp float; precision highp int;',
     'in vec3 pos; centroid in vec3 membership; centroid in float depth, lakeDepth; flat in uint emphasis, kind, regionTag, tier; out vec4 color; uniform int classMask, colorBasins, otherAreas, showMinor; uniform highp uint activeBasin;',
-    'in vec3 vTerrainN; in vec3 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
+    'in vec3 vTerrainN; in vec4 waterN; uniform int layer, hasSelection, solidClasses, bankView; uniform float opacity, originY, contour, focusRadius; uniform vec2 elevation, focus, cutDirection; uniform vec3 eye;',
     'void main(){float change=fwidth(depth);vec3 face=cross(dFdx(pos),dFdy(pos));vec3 n=dot(vTerrainN,vTerrainN)>0.?normalize(vTerrainN):normalize(face);vec2 delta=pos.xz-focus;if(hasSelection==1 && (length(delta)>focusRadius || dot(delta,cutDirection)>focusRadius*.07))discard;',
     'bool filtered=activeBasin!=0u || otherAreas==1; if(layer==2){if(filtered && membership.x<0.)discard; color=vec4(.84,.82,.56,.58);return;}',
     'if(layer==1){uint k=lakeDepth>0.?((kind&8u)>0u?2u:4u):(kind&7u);if(depth<=0. || (uint(classMask)&(1u<<k))==0u)discard;',
     'vec3 w=abs(membership);int corner=w.x>=w.y && w.x>=w.z ? 0 : w.y>=w.z ? 1 : 2; if(filtered && membership[corner]<0.)discard;',
     'vec3 c=k==1u?vec3(.22,.87,.85):k==2u?vec3(.33,.56,.91):k==4u?vec3(.49,.61,.76):k==3u?vec3(.60,.74,.51):vec3(.70,.73,.74);',
-    'if(waterN.y>0.)n=normalize(waterN); vec3 ray=normalize(eye-pos); float path=depth/max(abs(ray.y),.001);',
+    'if(waterN.y>0.)n=normalize(waterN.xyz); vec3 ray=normalize(eye-pos); float path=depth/max(abs(ray.y),.001);',
     'float absorbed=1.-exp(-.42*path);',
     'float reflectance=.04+.96*pow(1.-clamp(abs(dot(ray,n)),0.,1.),5.);',
     'float a=k==3u ? absorbed : mix(reflectance,1.,absorbed);',
-    'if((k==1u || k==2u || k==4u) && change>0.)a=mix(a,1.,.65*(1.-smoothstep(0.,change,depth)));',
+    'if(waterN.y<=0. && (k==1u || k==2u || k==4u) && change>0.)a=mix(a,1.,.65*(1.-smoothstep(0.,change,depth)));',
     'if(solidClasses==1)a=k==3u?.36:k==0u?.50:.94;',
     'else if(bankView==1){c=mix(vec3(.32,.59,.59),vec3(.12,.35,.46),absorbed);c=mix(c,vec3(.61,.76,.84),reflectance);a=mix(reflectance,1.,absorbed);}',
-    'a*=smoothstep(0.,.02,depth);if(hasSelection==1){if(emphasis==0u)a*=.45;else c=mix(c,vec3(1.),.25);} color=vec4(c,a);return;}',
+    'if(solidClasses==0 && waterN.y>0.)a*=mix(smoothstep(0.,1.,waterN.w),1.,smoothstep(.4,1.2,depth));',
+    'a*=smoothstep(0.,clamp(change,.02,.15),depth);if(hasSelection==1){if(emphasis==0u)a*=.45;else c=mix(c,vec3(1.),.25);} color=vec4(c,a);return;}',
     'if(n.y<0.) n=-n;',
     'float h=clamp((pos.y-elevation.x)/max(elevation.y-elevation.x,1.),0.,1.);',
     'vec3 albedo=mix(vec3(.43,.53,.46),vec3(.85,.84,.69),h); float shade=.52+.67*max(0.,dot(n,normalize(vec3(-.48,.77,-.42))));',
@@ -369,7 +381,7 @@ function createGPU() {
     'const vec3 palette[8]=vec3[8](vec3(.77,.59,.32),vec3(.47,.65,.40),vec3(.64,.47,.63),vec3(.76,.47,.34),vec3(.42,.62,.57),vec3(.62,.61,.39),vec3(.58,.52,.71),vec3(.69,.55,.48));',
     'float a=opacity;if(filtered){if(membership.x>0.){vec3 tint=tier==3u?vec3(.98,.68,.29):tier==1u?vec3(.63,.84,.51):vec3(.76,.72,.65);albedo=mix(albedo,tint,.68);a=max(a,.52);}else{if(a==0.)discard;albedo=vec3(dot(albedo,vec3(.30,.59,.11))*.68);a*=.64;}}',
     'else if(colorBasins==1 && (tier==3u || (tier==1u && showMinor==1)))albedo=mix(albedo,palette[int(regionTag%8u)],tier==3u?.77:.46);',
-    'color=vec4(albedo*shade*(bankView==1 ? 1. : 1.-.25*iso),a);}'
+    'color=vec4(albedo*shade*(bankView==1 ? 1. : 1.-mix(.08,.25,smoothstep(200.,500.,length(eye-pos)))*iso),a);}'
   ].join('\n');
   function shader(type, src) {
     const s = gl.createShader(type);
@@ -531,7 +543,7 @@ function createGPU() {
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
       gl.bufferData(gl.ARRAY_BUFFER, waterNormals(scene.points, ids, vertices), gl.STATIC_DRAW);
       gl.enableVertexAttribArray(5);
-      gl.vertexAttribPointer(5, 3, gl.FLOAT, false, 12, 0);
+      gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 16, 0);
     }
     gl.bindVertexArray(null);
     waterLoaded = true;
