@@ -516,6 +516,8 @@ class IslandWaterCalendar;
 class IslandBody3D {
 public:
     static constexpr double CHUNK_SIZE_M = 256.0;
+    // ZIB1 v3 与 v2 共用压缩布局，按版本选择连续场；旧档不改变床面。
+    bool alluvial_banks = false;
 
     uint64_t seed = 42;
     int64_t node_id = 6068;
@@ -567,6 +569,9 @@ public:
     // 从行星与岛群输入正向构建整座三维岛体
     static IslandBody3D build_from_planet(const NodeInputs& inp, const PlanetView& pv, const Config& cfg,
                                           int target_island = 1, int threads = 4);
+
+    // 同一弧长处的深泓、左右岸脚、左右岸肩，顺序为正法向、负法向。
+    std::array<std::array<double,2>,5> bank_lines(int reach, double s) const;
 
     // 从已有未刻谷原始构造栅格构建（便于单测与快速迭代）
     static IslandBody3D build_from_structural_group(const Group& structural_group, const Group& hydro_survey,

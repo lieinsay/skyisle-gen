@@ -355,6 +355,8 @@ void bind_island_body(nb::module_& m) {
         .def_ro("ref_height_m", &IslandBody3D::ref_height_m)
         .def_ro("lapse_c_km", &IslandBody3D::lapse_c_km)
         .def_ro("peak_m", &IslandBody3D::peak_m)
+        .def_ro("alluvial_banks", &IslandBody3D::alluvial_banks)
+        .def("bank_lines", &IslandBody3D::bank_lines)
         .def_ro("cliff_m", &IslandBody3D::cliff_m)
         .def_ro("max_shore_m", &IslandBody3D::max_shore_m)
         .def_ro("build_seconds", &IslandBody3D::build_seconds)
@@ -768,6 +770,10 @@ void bind_island_body(nb::module_& m) {
                 for (const auto& s : r.stations)
                     sections.insert(sections.end(), {s.s_m, s.d_bf_m, s.w_fp_m, s.q_bf_m3s, s.curvature, s.asymmetry});
                 rd["sections"] = to_np(std::move(sections), {r.stations.size(), 6});
+                std::vector<double> sediment;
+                for (const auto& s:r.stations)
+                    sediment.insert(sediment.end(),{s.d50_mm,double(s.hard_left),double(s.hard_right)});
+                rd["bank_material"] = to_np(std::move(sediment), {r.stations.size(),3});
                 rlist.append(rd);
             }
             d["reaches"] = rlist;
@@ -822,6 +828,9 @@ void bind_island_body(nb::module_& m) {
                 blist.append(to_np(std::move(bpts), {bl.pts.size(), 3}));
             }
             d["breaklines"] = blist;
+            nb::list kinds;
+            for (const auto &bl:self.breaklines) kinds.append(int(bl.kind));
+            d["breakline_kinds"]=kinds;
             return d;
         });
 

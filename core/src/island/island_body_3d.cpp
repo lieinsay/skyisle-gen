@@ -17,6 +17,9 @@
 #include "skyisle/island/generate.hpp"
 #include "skyisle/rng.hpp"
 #include "island_body_river.hpp"
+#include "island_body_banks.hpp"
+#include "island_body_cliffs.hpp"
+#include "skyisle/island/island_body_survey.hpp"
 
 namespace skyisle::island {
 
@@ -131,7 +134,7 @@ inline void bspline_weights(double t, double w[4], double dw[4]) {
 struct SplinePatch {
     size_t row_offsets[4];
     int columns[4];
-    double wx[4], dwx[4], wz[4], dwz[4];
+    double wx[4], dwx[4], wz[4], dwz[4], ddx[4], ddz[4];
 
     SplinePatch(int nrows, int ncols, double u, double v) {
         const double uc = std::clamp(u, 1.0, std::max(1.0, double(ncols - 3) - 1e-7));
@@ -143,6 +146,20 @@ struct SplinePatch {
         }
         bspline_weights(uc - c, wx, dwx);
         bspline_weights(vc - r, wz, dwz);
+        auto second=[](double t,double *out) {
+            out[0]=1.-t;out[1]=3.*t-2.;out[2]=1.-3.*t;out[3]=t;
+        };
+        second(uc-c,ddx);second(vc-r,ddz);
+    }
+
+    // 坡度掩膜本身也随坐标变化，须使用母曲面的二阶导数。
+    std::array<double,3> hessian(const std::vector<float>& g,double step) const {
+        double xx=0.,xz=0.,zz=0.;
+        for (int i=0;i<4;++i) for (int j=0;j<4;++j) {
+            const double h=g[row_offsets[i]+columns[j]];
+            xx+=h*wz[i]*ddx[j];xz+=h*dwz[i]*dwx[j];zz+=h*dwz[i]*wx[j];
+        }
+        return {xx/(step*step),xz/(step*step),zz/(step*step)};
     }
 
     double eval(const std::vector<float>& grid, double spacing_m, double* dx = nullptr, double* dz = nullptr) const {
@@ -199,7 +216,8 @@ struct StructuralHarmonics {
         return h;
     }
 
-    double eval(double x, double z, double hard_weight, double* dx = nullptr, double* dz = nullptr) const {
+    double eval(double x, double z, double hard_weight, double* dx = nullptr, double* dz = nullptr, double* dw = nullptr) const {
+        if (dw) *dw=0.;
         if (hard_weight <= 1e-4) {
             if (dx) *dx = 0.0;
             if (dz) *dz = 0.0;
@@ -217,10 +235,12 @@ struct StructuralHarmonics {
                 const double val = (1.0 - r) * a * 1.45;
                 const double dr_darg = (c * s) / r;
                 sum += val;
+                if (dw) *dw+=1.45*amp[m]*(1.-r+hard_weight*.11/r);
                 gx += a * 1.45 * dr_darg * kx[m];
                 gz += a * 1.45 * dr_darg * kz[m];
             } else {
                 sum += a * s;
+                if (dw) *dw+=amp[m]*s;
                 gx += a * c * kx[m];
                 gz += a * c * kz[m];
             }
@@ -343,18 +363,25 @@ double smooth_limestone_fraction(double h, double top, double skel, const StratR
 }
 
 // 硬岩单斜层阶陡崖（在裸露山体斜坡上让硬海相石灰岩/辉长岩立出 38°~58° 有棱有角的单斜陡崖与岩台，缓坡河谷严格为 0）
-double structural_bedding_step(double h0, double top, double skel, const StratRec& s, double bare_rock_weight) {
+double structural_bedding_step(double h0, double top, double skel, const StratRec& s, double bare_rock_weight,double *dd=nullptr) {
+    if (dd) *dd=0.;
     if (!s.on || bare_rock_weight <= 0.03 || h0 <= skel + 10.0) return 0.0;
     const double d = (top - h0) / std::max(1e-6, s.scale);
     if (d < 0.0) return 0.0;
+    const auto derivative=[&](double phase,double period,double amplitude,double second,double third) {
+        if (dd) *dd=bare_rock_weight*amplitude*2.*kPi/period*
+            (std::cos(2.*kPi*phase)-2.*second*std::cos(4.*kPi*phase)+3.*third*std::cos(6.*kPi*phase));
+    };
     if (d >= s.t_sed) {
         const double u_gab = std::fmod(d - s.t_sed, 34.0) / 34.0;
         const double saw = std::sin(2.0 * kPi * u_gab) - 0.48 * std::sin(4.0 * kPi * u_gab) + 0.22 * std::sin(6.0 * kPi * u_gab);
+        derivative(u_gab,34.,6.8,.48,.22);
         return bare_rock_weight * 6.8 * saw;
     }
     if (d < s.t_cap) {
         const double u_cap = std::fmod(d, 28.0) / 28.0;
         const double saw = std::sin(2.0 * kPi * u_cap) - 0.45 * std::sin(4.0 * kPi * u_cap) + 0.20 * std::sin(6.0 * kPi * u_cap);
+        derivative(u_cap,28.,6.2,.45,.20);
         return bare_rock_weight * 6.2 * saw;
     }
     const double period = s.bed_lime + s.bed_marl;
@@ -363,6 +390,7 @@ double structural_bedding_step(double h0, double top, double skel, const StratRe
     if (phase < 0.0) phase += period;
     const double u = phase / period;
     const double step_wave = std::sin(2.0 * kPi * u) - 0.48 * std::sin(4.0 * kPi * u) + 0.22 * std::sin(6.0 * kPi * u);
+    derivative(u,period,std::clamp(.14*period,4.5,9.8),.48,.22);
     return bare_rock_weight * std::clamp(0.14 * period, 4.5, 9.8) * step_wave;
 }
 
@@ -1007,6 +1035,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
     const int c1 = std::min(g.W - 1, c_max + kPad);
 
     IslandBody3D body;
+    body.alluvial_banks = cfg.get("surface.alluvial_banks", 0.) > 0.;
     body.seed = g.inp.seed;
     body.node_id = g.inp.node;
     body.island_id = target_island;
@@ -3330,44 +3359,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
     std::sort(cliff_cands.begin(), cliff_cands.end(), [](const CliffCand& a, const CliffCand& b) {
         return a.slope > b.slope;
     });
-    for (const auto& cc : cliff_cands) {
-        if (body.breaklines.size() >= 220) break;
-        bool near_other = false;
-        for (const auto& bl : body.breaklines) {
-            if (!bl.pts.empty() && std::hypot(bl.pts[bl.pts.size() / 2][0] - cc.x, bl.pts[bl.pts.size() / 2][2] - cc.z) < 125.0) {
-                near_other = true;
-                break;
-            }
-        }
-        if (near_other) continue;
-        // 顺真实陡崖等高走向双向曲率追踪（绝不画直线切线尺印！）
-        auto trace_dir = [&](double dir_sign) {
-            std::vector<std::array<double, 3>> arm;
-            double cx = cc.x, cz = cc.z, ptx = cc.tx * dir_sign, ptz = cc.tz * dir_sign;
-            for (int step = 0; step < 3; ++step) {
-                const double nx = cx + 14.0 * ptx, nz = cz + 14.0 * ptz;
-                constexpr double dh = 2.0;
-                const double gx = (eval_macro_ground(nx + dh, nz) - eval_macro_ground(nx - dh, nz)) / (2.0 * dh);
-                const double gz = (eval_macro_ground(nx, nz + dh) - eval_macro_ground(nx, nz - dh)) / (2.0 * dh);
-                const double slp = std::hypot(gx, gz);
-                if (slp < 0.46) break;
-                double tx = -gz / slp, tz = gx / slp;
-                if (tx * ptx + tz * ptz < 0.0) { tx = -tx; tz = -tz; }
-                cx = nx; cz = nz; ptx = tx; ptz = tz;
-                arm.push_back({cx, eval_macro_ground(cx, cz), cz});
-            }
-            return arm;
-        };
-        auto back_arm = trace_dir(-1.0);
-        auto fwd_arm = trace_dir(1.0);
-        if (back_arm.size() + fwd_arm.size() < 2) continue;
-        HardBreakline bl;
-        bl.kind = 0;
-        for (auto it = back_arm.rbegin(); it != back_arm.rend(); ++it) bl.pts.push_back(*it);
-        bl.pts.push_back({cc.x, eval_macro_ground(cc.x, cc.z), cc.z});
-        for (const auto& p : fwd_arm) bl.pts.push_back(p);
-        body.breaklines.push_back(std::move(bl));
-    }
+    body.breaklines = trace_cliff_bands(cliff_cands,[&](double x,double z){return body.sample_surface(x,z);});
 
     body.rebuild_spatial_index();
     body.build_seconds = now_seconds() - t_start;
@@ -3579,6 +3571,28 @@ void IslandBody3D::rebuild_spatial_index(bool keep_lake_cache) {
     }
 }
 
+std::array<std::array<double,2>,5> IslandBody3D::bank_lines(int rid,double s) const {
+    const auto &reach=reaches.at(rid);
+    const auto axis=sample_river_axis(reach,s);
+    const auto &a=reach.stations[axis.next-1],&b=reach.stations[axis.next];
+    const int bay=receiving_bay(*this,reach);
+    const auto p=banks::profile(a,b,axis.fraction,1.,bay>=0 ? &lakes[bay] : nullptr,reach.into_lake>=0);
+    std::array<std::array<double,2>,5> lines{};
+    lines[0]={axis.x,axis.z};
+    for (int i=0;i<2;++i) {
+        auto side=p.side(i==0);
+        const double sign=i ? -1. : 1.;
+        const double width=(alluvial_banks ? side.shoulder.v : side.half.v)-sign*side.center.v;
+        const auto point=[&](double offset) {
+            return std::array<double,2>{axis.x+sign*axis.nx*offset,axis.z+sign*axis.nz*offset};
+        };
+        // 从平滑槽底过渡到常流岸坡的切点，受本地平均水深限制。
+        lines[1+i]=point(width*bank_ramp(width,p.mean.v));
+        lines[3+i]=point(width);
+    }
+    return lines;
+}
+
 ContinuousSurfaceSample IslandBody3D::sample_surface(double x, double z) const {
     return sample_surface_impl(x, z, SurfaceDetail::full);
 }
@@ -3635,17 +3649,61 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
     const double steep_w = smoothstep3((std::hypot(rgx, rgz) - 0.22) / 0.14);
     const double bare_w = std::exp(-soil_base / 0.18) * steep_w * coast_fade;
 
-    double hgx = 0.0, hgz = 0.0;
-    const double micro_struct = harm.eval(x, z, bare_w, &hgx, &hgz);
-    const double bed_step = structural_bedding_step(rock_base, out.strat_top_y, out.skel_top_y, strat, bare_w);
+    using banks::Field;
+    const Field world_x(x,1.,0.),world_z(z,0.,1.);
+    Field grade_x(rgx+sgx),grade_z(rgz+sgz),relief;
+    double hgx=0.,hgz=0.,dw=0.,dd=0.;
+    const double micro_struct=harm.eval(x,z,bare_w,&hgx,&hgz,alluvial_banks ? &dw : nullptr);
+    const double bed_step=structural_bedding_step(rock_base,out.strat_top_y,out.skel_top_y,strat,bare_w,
+                                                   alluvial_banks ? &dd : nullptr);
+    Field uncarved(rock_base+soil_base+micro_struct+bed_step,rgx+sgx+hgx,rgz+sgz+hgz);
+    if (alluvial_banks) {
+        const auto field=[&](const auto &grid) {
+            double dx,dz;
+            const double h=patch.eval(grid,spacing_m,&dx,&dz);
+            return Field(h,dx,dz);
+        };
+        const Field soil(soil_base,sgx,sgz),coast=field(ctrl_coast_m);
+        const auto rh=patch.hessian(ctrl_rock_m,spacing_m),sh=patch.hessian(ctrl_soil_m,spacing_m);
+        grade_x={rgx+sgx,rh[0]+sh[0],rh[1]+sh[1]};
+        grade_z={rgz+sgz,rh[1]+sh[1],rh[2]+sh[2]};
+        if (bare_w>0.) {
+            const auto slope=banks::length({rgx,rh[0],rh[1]},{rgz,rh[1],rh[2]});
+            const double e=std::exp(-soil_base/.18);
+            const Field bare=Field(e,-sgx*e/.18,-sgz*e/.18)*banks::smooth((slope-.22)/.14)*banks::smooth(coast/140.);
+            const auto top=field(ctrl_strat_top_m);
+            const double gain=dw+bed_step/bare_w;
+            uncarved.x+=gain*bare.x+dd*(top.x-rgx)/std::max(1.e-6,strat.scale);
+            uncarved.z+=gain*bare.z+dd*(top.z-rgz)/std::max(1.e-6,strat.scale);
+        }
+        if (soil_base>.12 && macro_grad<.39) {
+            relief=banks::terrace(world_x,world_z,soil,field(ctrl_alluvium_m),uncarved-field(ctrl_wt_m),
+                banks::length(grade_x,grade_z),coast,plate_axis_rad,harm.phase[0]);
+            // 常水位以下的湖床、咽喉和水下深泓由湖盆冲淤控制。漫滩微地形只在
+            // 消落上缘逐渐出现，按距湖框的外扩距离连续退出影响，避免切断湖心通路。
+            if (relief.v!=0. && !buckets.empty()) {
+                const int ix=std::clamp(int(std::floor((x-x0_m)/CHUNK_SIZE_M)),0,bucket_cols-1);
+                const int iz=std::clamp(int(std::floor((z-z0_m)/CHUNK_SIZE_M)),0,bucket_rows-1);
+                for (int id:buckets[size_t(iz)*bucket_cols+ix].lake_ids) {
+                    const auto &lk=lakes[id];
+                    const auto outside=banks::max(banks::max(lk.west-world_x,world_x-lk.east),
+                                                  banks::max(lk.north-world_z,world_z-lk.south));
+                    const auto exposure=banks::smooth((uncarved-lk.spill_m-.20)/
+                        std::max(.1,lk.level_curve_m.back()-lk.spill_m-.20));
+                    relief=relief*banks::max(exposure,banks::smooth(outside/96.));
+                }
+            }
+            uncarved=uncarved+relief;
+        }
+    }
     rock_base += micro_struct + bed_step;
     out.original_rock_y = rock_base;
 
-    double ground_y = rock_base + soil_base;
+    double ground_y = alluvial_banks ? uncarved.v : rock_base + soil_base;
     double rock_y = rock_base;
     double alluv_m = alluv_base;
-    double gx = rgx + sgx + hgx;
-    double gz = rgz + sgz + hgz;
+    double gx = uncarved.x;
+    double gz = uncarved.z;
     uint8_t zone = (soil_base < 0.14 && std::hypot(gx, gz) > 0.50) ? 4 : 0;
 
     // 真实成因崖脚崩积倒石堆裙带：仅在顺上坡 45~90 m 确有陡峭裸岩山崖供石的麓坡带连片发育（彻底告别随机山腰麻点！）
@@ -3714,6 +3772,26 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             const auto& a = reaches[bp.rid].stations[bp.sid];
             const auto& b = reaches[bp.rid].stations[bp.sid + 1];
             const double f = bp.t;
+            if (alluvial_banks) {
+                const auto &reach=reaches[bp.rid];
+                const int bay=receiving_bay(*this,reach);
+                double w=0.,alluv=0.,cv=0.;
+                uint8_t kind=0;
+                const auto h=banks::carve(reach,bp.sid,f,bp.n,axis,world_x,world_z,uncarved,grade_x,grade_z,
+                    bay>=0 ? &lakes[bay] : nullptr,relief,w,alluv,cv,kind);
+                if (w<=0.) continue;
+                if (h.v<ground_y) {
+                    ground_y=h.v;gx=h.x;gz=h.z;
+                    rock_y=std::min(rock_y,h.v-alluv);
+                }
+                alluv_m=std::max(alluv_m,w*alluv);
+                out.chan_valley_w=std::max(out.chan_valley_w,cv);
+                if (std::abs(bp.n)<best_dist && kind) {
+                    best_dist=std::abs(bp.n);zone=kind;
+                    out.reach_id=bp.rid;out.reach_s_m=a.s_m+f*(b.s_m-a.s_m);out.reach_n_m=bp.n;
+                }
+                continue;
+            }
             RiverStation interp = a;
             interp.s_m = a.s_m + f * (b.s_m - a.s_m);
             interp.x = axis.x;
@@ -3800,7 +3878,12 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
                 const double r_p = std::max(18.0, portal.rx_m * 3.2);
                 if (d < r_p) {
                     const double f = 1.0 - smoothstep5(d / r_p);
-                    ground_y -= f * std::min(2.8, std::max(0.8, 0.35 * (ground_y - portal.y)));
+                    if (alluvial_banks) {
+                        const Field surface(ground_y,gx,gz);
+                        const auto h=surface-(1.-banks::smoother(banks::length(world_x-portal.x,world_z-portal.z)/r_p))*
+                            banks::clamp(.35*(surface-portal.y),.8,2.8);
+                        ground_y=h.v;gx=h.x;gz=h.z;
+                    } else ground_y -= f * std::min(2.8, std::max(0.8, 0.35 * (ground_y - portal.y)));
                     rock_y = std::min(rock_y, ground_y);
                     zone = 5;
                 }
@@ -3846,8 +3929,8 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
     out.water_table_y = std::clamp(out.water_table_y, out.skel_top_y + 1.0, out.ground_y);
     out.bedrock_lith = lith_at(out.rock_y - 0.05, out.strat_top_y, out.skel_top_y, strat);
 
-    // 全域统一 0.75 m 中心差分法线（彻底消除河谷外缘 zone 切换边界的微小阴影过渡点，同时精确捕捉单斜岩阶硬折棱！）
-    if (out.land) {
+    // 旧档保留原有的法线。v3 的梯度随上面各段连续场解析传播。
+    if (out.land && !alluvial_banks) {
         constexpr double h = 0.75;
         const auto quick_y = [&](double qx, double qz) {
             return sample_surface_impl(qx, qz, SurfaceDetail::bed).ground_y;
@@ -4937,7 +5020,7 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
     std::vector<uint8_t> archive;
     archive.reserve(compressed.size() + 16);
     archive.push_back('Z'); archive.push_back('I'); archive.push_back('B'); archive.push_back('1');
-    const uint32_t version = 2;
+    const uint32_t version = alluvial_banks ? 3 : 2;
     pod_write(archive, version);
     const uint32_t comp_len = uint32_t(compressed.size());
     pod_write(archive, comp_len);
@@ -4953,7 +5036,7 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
     if (std::memcmp(data, "ZIB1", 4) != 0) throw std::invalid_argument("ZIB1: invalid magic header");
     size_t hpos = 4;
     const uint32_t version = pod_read<uint32_t>(data, size, hpos);
-    if (version != 1 && version != 2) throw std::invalid_argument("ZIB1: unsupported format version");
+    if (version < 1 || version > 3) throw std::invalid_argument("ZIB1: unsupported format version");
     const uint32_t comp_len = pod_read<uint32_t>(data, size, hpos);
     const uint32_t expected_crc = pod_read<uint32_t>(data, size, hpos);
     if (size != 16 + size_t(comp_len)) throw std::invalid_argument("ZIB1: payload length mismatch");
@@ -4961,13 +5044,14 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
         throw std::invalid_argument("ZIB1: CRC32 checksum verification failed");
     }
 
-    const auto payload = lzss_decompress(data + 16, comp_len, version == 2);
+    const auto payload = lzss_decompress(data + 16, comp_len, version >= 2);
     if (validate_payload) validate_payload(payload);
     const uint8_t* p = payload.data();
     const size_t n = payload.size();
     size_t pos = 0;
 
     IslandBody3D body;
+    body.alluvial_banks = version == 3;
     body.seed = pod_read<uint64_t>(p, n, pos);
     body.node_id = pod_read<int64_t>(p, n, pos);
     body.island_id = int(pod_read<int32_t>(p, n, pos));
