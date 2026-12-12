@@ -564,6 +564,7 @@ class Terrain3DViews:
                     scene = {
                         "format": TERRAIN3D_FORMAT,
                         "subsurface_network": getattr(body, "subsurface_network", False),
+                        "sediment_beds_m": getattr(body, "sediment_beds_m", None),
                         "run": rid,
                         "seed": ctx.seed,
                         "node": node,

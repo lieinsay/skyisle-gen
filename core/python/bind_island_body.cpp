@@ -359,6 +359,10 @@ void bind_island_body(nb::module_& m) {
         .def_ro("peak_m", &IslandBody3D::peak_m)
         .def_ro("alluvial_banks", &IslandBody3D::alluvial_banks)
         .def_ro("subsurface_network", &IslandBody3D::subsurface_network)
+        .def_prop_ro("sediment_beds_m", [](const IslandBody3D& b) {
+            const auto& s=b.strat;
+            return std::array<double,4>{s.t_cap*s.scale,s.bed_lime*s.scale,s.bed_marl*s.scale,s.bed_phase*s.scale};
+        })
         .def("bank_lines", &IslandBody3D::bank_lines)
         .def_ro("cliff_m", &IslandBody3D::cliff_m)
         .def_ro("max_shore_m", &IslandBody3D::max_shore_m)

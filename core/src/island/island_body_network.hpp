@@ -84,7 +84,9 @@ inline bool conduit(IslandBody3D& b, ContinuousReach& r, int a, int z) {
         const double first = col.strat_top_y-(s.t_cap-s.bed_phase)*s.scale-.5*bed;
         double y = first+period*std::round((grade-first)/period);
         if (grade>col.strat_top_y-s.t_cap*s.scale) y=grade;
-        y=std::clamp(y,base+radius,roof-radius);
+        // 层间竖井不能越过上游供水水头，出泉端允许受压上涌。
+        if (base+radius>grade+radius) return false;
+        y=std::clamp(std::min(y,grade+radius),base+radius,roof-radius);
         // 层面错动处溶蚀扩大，洞跨同时受顶、底板剩余厚度约束。
         const double jump = std::abs(y-cv.nodes.back().y);
         const double joint = std::min(1.,jump/bed+.25*std::abs(y-grade)/period)*std::sin(t*180.*rad);
@@ -94,6 +96,15 @@ inline bool conduit(IslandBody3D& b, ContinuousReach& r, int a, int z) {
         cv.nodes.push_back({x,y,w,width,h,water});
     }
     portal(to,end.ground_y,false);
+    // 交汇点的两向溶蚀和顶板失稳使洞厅扩展。保留实床与沉积层下界的安全距离。
+    for (int i=std::max(2,chamber-2); i<=std::min(steps-1,chamber+2); ++i) {
+        auto& n=cv.nodes[i];
+        const auto col=b.sample_surface(n.x,n.z);
+        const double base=std::max(col.skel_top_y,col.strat_top_y-s.t_sed*s.scale);
+        const double spread=std::exp(-.62*(i-chamber)*(i-chamber));
+        n.ry_m=std::min({n.ry_m+radius*spread,col.rock_y-n.y-radius,n.y-base});
+        n.rx_m=std::min(n.rx_m+radius*spread,1.9*n.ry_m);
+    }
     const auto junction = cv.nodes[chamber];
     const double junction_top = b.sample_surface(junction.x,junction.z).strat_top_y;
     Path arm{junction};
@@ -129,6 +140,7 @@ inline void vein(IslandBody3D& b, Rng& rng, double x, double z) {
     const double reach=std::min(rng.uniform(450.,950.),.68*center.coast_dist_m);
     const int count=int(std::ceil(reach/25.));
     const double aperture=rng.uniform(4.5,8.5);
+    const double skew=rng.uniform(-.18,.18);
     auto grow = [&](Path& path,double angle,double len,int steps,bool fork) {
         const double tx=std::cos(angle),tz=std::sin(angle);
         double bend=0.;
@@ -141,9 +153,14 @@ inline void vein(IslandBody3D& b, Rng& rng, double x, double z) {
             if (hi-lo<40. || col.coast_dist_m<180.) break;
             const double cross=(b.sample_surface(px-tz*20.,pz+tx*20.).strat_top_y-
                                 b.sample_surface(px+tz*20.,pz-tx*20.).strat_top_y)/40.;
-            bend += (len/steps)*std::clamp(1.5*cross,-.35,.35);
+            // 薄上覆岩处卸荷，张裂隙向覆岩较小的一侧偏转。
+            const double unloading=(b.sample_surface(px-tz*40.,pz+tx*40.).rock_y-
+                                    b.sample_surface(px+tz*40.,pz-tx*40.).rock_y)/80.;
+            bend += (len/steps)*std::clamp(1.5*cross-.75*unloading+skew*(1.-2.*t),-.40,.40);
             const double taper=std::sqrt(1.-.999*t*t)*(fork?.56:1.);
-            path.push_back({px,(lo+hi)*.5,pz,aperture*taper*(1.+std::abs(cross)),.33*(hi-lo)*taper,0.});
+            const double dilation=std::clamp(1.+std::abs(cross)-.75*unloading,.45,1.50);
+            path.push_back({px,lo+(hi-lo)*(.5+.08*(dilation-1.)),pz,aperture*taper*dilation,
+                            .33*(hi-lo)*taper*std::sqrt(dilation),0.});
         }
     };
     const double lo=std::max(center.skel_top_y,center.strat_top_y-(b.strat.t_sed+b.strat.t_gab)*b.strat.scale);
@@ -159,6 +176,36 @@ inline void vein(IslandBody3D& b, Rng& rng, double x, double z) {
     grow(fork,strike+rng.uniform(.35,.75),reach*.56,count/2,true);
     if (fork.size()>2) cv.branches.push_back(std::move(fork));
     b.cavities.push_back(std::move(cv));
+}
+
+// 以气室极大截面和颈部极小截面为节点。两者之间的半径一阶连续，
+// 盲端向末室外收束。把过渡点写入源路径，让剖面、点查和三维网格使用同一条曲线。
+inline void round_vesicles(Path& path,bool trunk) {
+    Path out;
+    auto cap=[&](const SubsurfaceNode& n,const SubsurfaceNode& next,int k) {
+        const double phase=k*rad*14.;
+        const double t=.6*n.rx_m*std::sin(phase)/std::hypot(n.x-next.x,n.y-next.y,n.z-next.z);
+        out.push_back({n.x+t*(n.x-next.x),n.y+t*(n.y-next.y),n.z+t*(n.z-next.z),
+                       n.rx_m*std::cos(phase),n.ry_m*std::cos(phase),0.});
+    };
+    if (trunk) for (int k=6; k>=1; --k) cap(path.front(),path[1],k);
+    for (size_t i=1; i<path.size(); ++i) {
+        const auto& a=path[i-1];
+        const auto& z=path[i];
+        const auto& prev=path[i>=2 ? i-2 : 0];
+        const auto& next=path[std::min(i+1,path.size()-1)];
+        for (int k=0; k<6; ++k) {
+            const double t=double(k)/6., w=t*t*(3.-2.*t);
+            auto cubic=[&](double SubsurfaceNode::*f) {
+                return (1.-w)*(a.*f)+w*(z.*f)+.5*t*(1.-t)*((1.-t)*(z.*f-prev.*f)-t*(next.*f-a.*f));
+            };
+            out.push_back({cubic(&SubsurfaceNode::x),cubic(&SubsurfaceNode::y),cubic(&SubsurfaceNode::z),
+                           a.rx_m+w*(z.rx_m-a.rx_m),a.ry_m+w*(z.ry_m-a.ry_m),0.});
+        }
+    }
+    out.push_back(path.back());
+    for (int k=1;k<=6;++k) cap(path.back(),path[path.size()-2],k);
+    path=std::move(out);
 }
 
 inline void vesicles(IslandBody3D& b, Rng& rng, double x, double z) {
@@ -200,6 +247,8 @@ inline void vesicles(IslandBody3D& b, Rng& rng, double x, double z) {
         }
         if (side.size()>2) cv.branches.push_back(std::move(side));
     }
+    round_vesicles(cv.nodes,true);
+    for (auto& branch : cv.branches) round_vesicles(branch,false);
     b.cavities.push_back(std::move(cv));
 }
 

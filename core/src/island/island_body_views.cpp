@@ -855,7 +855,8 @@ WholeIslandBase3D IslandBody3D::build_whole_island_base(int threads, double tile
                     for (int k=0; k<7; ++k) for (int j=0; j<std::max(1,k*8); ++j) {
                         const double phi=2.*kPi*j/std::max(1,k*8);
                         const double x=n->x+k*.5*n->rx_m*std::cos(phi), z=n->z+k*.5*n->rx_m*std::sin(phi);
-                        if (x>west && x<east && z>north && z<south) add_pt(x,z,0,n->rx_m*.21);
+                        if (x>west && x<east && z>north && z<south)
+                            add_pt(x,z,0,refined(x,z) ? spacing : n->rx_m*.21);
                     }
                 }
             }

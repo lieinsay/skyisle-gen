@@ -20,6 +20,10 @@ void draw_network(const IslandBody3D& body, const SubsurfaceCavity& cv, WholeIsl
     const bool ore=cv.kind==1;
     const double dip=cv.dip_deg*tau/360.;
     info.branch_count=int(cv.branches.size());
+    if (cv.kind==0 && !cv.branches.empty()) {
+        const auto& hall=cv.branches.front().front();
+        info.center={hall.x,hall.y,hall.z};
+    }
     info.max_span_m=0.;
     info.min_y=1.e18;
     info.max_y=-1.e18;
@@ -44,7 +48,8 @@ void draw_network(const IslandBody3D& body, const SubsurfaceCavity& cv, WholeIsl
             info.max_span_m=std::max(info.max_span_m,2.*n.rx_m);
             for (int j=0; j<sides; ++j) {
                 const double phi=tau*j/sides, u=std::cos(phi),v=std::sin(phi);
-                const double rib=mouth||ore ? 1. : 1.+.08*std::sin(3.*phi+i*.53)+.04*std::sin(7.*phi-i*.31);
+                const double wave=(n.x+.33*n.z+n.y*.27)/(cv.kind==2 ? 37. : 12.);
+                const double rib=mouth||ore ? 1. : 1.+.08*std::sin(3.*phi+wave)+.04*std::sin(7.*phi-wave*.6);
                 const double half_y=mouth ? n.rx_m : (ore ? n.ry_m : rib*n.ry_m*(v<0. ? .72 : 1.));
                 const double lateral=ore ? (n.rx_m*u-half_y*v*std::cos(dip))/std::sin(dip) : n.rx_m*rib*u;
                 const double along=ore ? 0. : -sp*half_y*v;
