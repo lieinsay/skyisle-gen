@@ -76,6 +76,12 @@ struct Channel {
     double bar,bank;
 };
 
+inline Field scarp_width(const Bank &b,Field base,Field r) {
+    const Field grade=(1.-b.hard)*(.404+.221*b.grain)+b.hard*(1.+1.14*b.grain);
+    return clamp(base/max(.001,grade),r,1.);
+}
+inline Field bar_toe(Field r) {return clamp(.5+2.*r,.55,.72);}
+
 inline Channel channel(const Bank &b,Field n,Field floor,Field depth,Field mean,Field flood,Field open) {
     const bool positive=n.v>b.center.v;
     const Field side=max(.01,b.shoulder+(positive ? 0.-b.center : b.center));
@@ -90,8 +96,7 @@ inline Channel channel(const Bank &b,Field n,Field floor,Field depth,Field mean,
         // 两端保留连续坡脚与坡肩。中段坡度由落差、可用宽度和材料共同限制。
         const Field base=depth/(side*(1.-r));
         if (b.outside && depth.v>0.) {
-            const Field grade=(1.-b.hard)*(.404+.221*b.grain)+b.hard*(1.+1.14*b.grain);
-            const Field band=clamp(base/max(.001,grade),r,1.);
+            const Field band=scarp_width(b,base,r);
             const Field steep=shape(clamp(.5+(u-.5)/band),r);
             y=y+open*b.bend*(steep-y);
         } else if (base.v>0.) {
@@ -99,7 +104,7 @@ inline Channel channel(const Bank &b,Field n,Field floor,Field depth,Field mean,
             const Field target=.070+.106*b.grain;
             // 沙砾坝的上部坡降独立于槽深。把其余落差放入靠近槽底的水下坡，
             // 两段都在岸肩平滑转平，保留原深泓、平岸高和实际可用岸宽。
-            const Field toe=clamp(.5+2.*r,.55,.72);
+            const Field toe=bar_toe(r);
             const Field lower=shape(min(1.,u/toe),r);
             y=y+open*bar*clamp(1.-target/base)*(lower-y);
         }

@@ -3568,13 +3568,14 @@ void IslandBody3D::rebuild_spatial_index(bool keep_lake_cache) {
     }
 }
 
-std::array<std::array<double,2>,5> IslandBody3D::bank_lines(int rid,double s) const {
+IslandBody3D::BankProfile IslandBody3D::bank_profile(int rid,double s) const {
     const auto &reach=reaches.at(rid);
     const auto axis=sample_river_axis(reach,s);
     const auto &a=reach.stations[axis.next-1],&b=reach.stations[axis.next];
     const int bay=receiving_bay(*this,reach);
     const auto p=banks::profile(a,b,axis.fraction,1.,bay>=0 ? &lakes[bay] : nullptr,reach.into_lake>=0);
-    std::array<std::array<double,2>,5> lines{};
+    BankProfile out;
+    auto &lines=out.lines;
     lines[0]={axis.x,axis.z};
     for (int i=0;i<2;++i) {
         auto side=p.side(i==0);
@@ -3586,8 +3587,20 @@ std::array<std::array<double,2>,5> IslandBody3D::bank_lines(int rid,double s) co
         // 从平滑槽底过渡到常流岸坡的切点，受本地平均水深限制。
         lines[1+i]=point(width*bank_ramp(width,p.mean.v));
         lines[3+i]=point(width);
+        if (!alluvial_banks || width<=2. || side.bend.v<=.05 || p.depth.v<=0.) continue;
+        const double r=banks::ramp(width,p.mean).v;
+        const double base=p.depth.v/(width*(1.-r));
+        auto add=[&](double u){out.slopes[i][out.count[i]++]=point(width*u);};
+        if (side.outside) {
+            const double band=banks::scarp_width(side,base,r).v;
+            if (band>=.99) continue;
+            for (double k:{0.,r,.5,1.-r,1.}) add(.5+(k-.5)*band);
+        } else if (side.hard.v<1.) {
+            const double toe=banks::bar_toe(r).v;
+            for (double k:{toe*(1.-r),toe,1.-r}) add(k);
+        }
     }
-    return lines;
+    return out;
 }
 
 ContinuousSurfaceSample IslandBody3D::sample_surface(double x, double z) const {

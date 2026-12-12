@@ -579,7 +579,15 @@ public:
                                           int target_island = 1, int threads = 4);
 
     // 同一弧长处的深泓、左右岸脚、左右岸肩，顺序为正法向、负法向。
-    std::array<std::array<double,2>,5> bank_lines(int reach, double s) const;
+    using BankLines=std::array<std::array<double,2>,5>;
+    struct BankProfile {
+        BankLines lines{};
+        // 陡坎两端及上下坡折，或点坝上部缓坡转折。未发育的断面不加线。
+        std::array<BankLines,2> slopes{};
+        std::array<int,2> count{};
+    };
+    BankProfile bank_profile(int reach, double s) const;
+    BankLines bank_lines(int reach, double s) const {return bank_profile(reach,s).lines;}
 
     // 从已有未刻谷原始构造栅格构建（便于单测与快速迭代）
     static IslandBody3D build_from_structural_group(const Group& structural_group, const Group& hydro_survey,
