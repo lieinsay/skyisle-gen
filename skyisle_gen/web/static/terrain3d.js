@@ -645,7 +645,8 @@ function createGPU() {
       if (int(cavId) == uSelectedCav) {
         col += vec3(.08,.065,.04) * rim;
       }
-      fragColor = vec4(col, isWater == 1u ? 0.94 : 0.90);
+      // 观察窗只让围岩半透，实体背面不能通过前面的矿脉与洞壁叠印出分段条带。
+      fragColor = vec4(col, uWindow.x>0. ? 1. : (isWater == 1u ? .94 : .90));
       return;
     }
 
@@ -1766,7 +1767,7 @@ function draw() {
     $(id).setAttribute('aria-pressed', camera.mode === m);
   }
   $('peel-quick-btn').setAttribute('aria-pressed', strataState.preset === 'bedrock');
-  $('explode-btn').setAttribute('aria-pressed', strataState.explodeGap >= 100);
+  $('explode-btn').setAttribute('aria-pressed', strataState.preset === 'explode');
 }
 
 function resize() {
@@ -1927,6 +1928,8 @@ function syncStrataUI() {
 }
 
 function applyStrataPreset(presetKey, reframe = false) {
+  // 从洞内或剖面回到整岛图层时，恢复安全视距后再解除局部透视。
+  const leaveDetail=!!selectedCavity || !!cutState.mode || cutState.pickingAB || strataState.preset.startsWith('solo-');
   if (cutState.mode || cutState.pickingAB) {
     $('cut-mode').value='0';
     updateCutGeometry();
@@ -1950,7 +1953,7 @@ function applyStrataPreset(presetKey, reframe = false) {
     strataState.explodeGap = 3200;
     strataState.modes = [2, 2, 2, 2, 2];
   }
-  if (reframe && scene) {
+  if ((reframe || leaveDetail) && scene) {
     fitWholeIsland();
   }
   syncStrataUI();
@@ -1984,6 +1987,7 @@ function buildStrataLayerList() {
       b.textContent = txt;
       if (strataState.modes[L] === mVal) b.className = 'on-' + mVal;
       b.onclick = () => {
+        if (selectedCavity || cutState.mode || cutState.pickingAB) applyStrataPreset('intact');
         strataState.modes[L] = mVal;
         strataState.preset = 'custom';
         syncStrataUI();
@@ -2347,7 +2351,7 @@ $('peel-quick-btn').onclick = () => {
   }
 };
 $('explode-btn').onclick = () => {
-  if (strataState.explodeGap >= 100) {
+  if (strataState.preset==='explode') {
     applyStrataPreset('intact', true);
   } else {
     applyStrataPreset('explode', true);
@@ -2360,10 +2364,10 @@ $('preset-explode').onclick = () => applyStrataPreset('explode', true);
 $('explode-gap').oninput = () => {
   const prevHigh = strataState.explodeGap >= 80;
   const gap = Number($('explode-gap').value);
-  if (cutState.mode) applyStrataPreset('intact');
+  if (selectedCavity || cutState.mode || cutState.pickingAB) applyStrataPreset('intact');
   strataState.explodeGap = gap;
   if (strataState.explodeGap < 150) strataState.magnify = false;
-  strataState.preset = strataState.explodeGap === 0 && strataState.modes.every(m => m === 2) ? 'intact' : 'custom';
+  strataState.preset = strataState.modes.every(m => m === 2) ? (gap ? 'explode' : 'intact') : 'custom';
   if (!prevHigh && strataState.explodeGap >= 80 && camera.mode === '全岛') {
     fitWholeIsland();
   }
