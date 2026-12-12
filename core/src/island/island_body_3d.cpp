@@ -560,6 +560,16 @@ double bank_ramp(double width, double mean_depth) {
     return std::clamp(mean_depth / std::max(0.01, width), 0.01, 0.20);
 }
 
+// 偏心深泓两侧可用岸宽不同。按平滑断面中段的最大坡度约束松土，基岩凹岸可更陡。
+void limit_alluvial_depth(RiverStation& st) {
+    const double half = 0.5 * st.w_bf_m, offset = 0.56 * half * st.asymmetry;
+    const auto stable_depth = [&](double width) {
+        return width * (1.0 - bank_ramp(width, st.d_bf_m)) * std::tan(22.0 * kPi / 180.0);
+    };
+    if (!st.hard_left) st.d_max_m = std::min(st.d_max_m, stable_depth(half - offset));
+    if (!st.hard_right) st.d_max_m = std::min(st.d_max_m, stable_depth(half + offset));
+}
+
 double bank_shape(double u, double ramp) {
     const auto foot = [ramp](double t) {
         const double v = t / ramp;
@@ -2200,15 +2210,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         for (int i = 0; i < eff_sta; ++i) {
             auto& st = reach.stations[i];
             st.d_max_m = raw_dmax[i];
-            if (!reach.is_ephemeral) {
-                // 偏心的深泓有两个不同岸宽。硬岩只放开凹岸，凸岸仍要按松土最大坡度约束。
-                const double half = 0.5 * st.w_bf_m, offset = 0.56 * half * st.asymmetry;
-                const auto stable_depth = [&](double width) {
-                    return width * (1.0 - bank_ramp(width, st.d_bf_m)) * std::tan(22.0 * kPi / 180.0);
-                };
-                if (!st.hard_left) st.d_max_m = std::min(st.d_max_m, stable_depth(half - offset));
-                if (!st.hard_right) st.d_max_m = std::min(st.d_max_m, stable_depth(half + offset));
-            }
+            if (!reach.is_ephemeral) limit_alluvial_depth(st);
             st.z_thalweg = bankfull_profile[i] - st.d_max_m;
             const double u = (st.x - body.x0_m) / body.spacing_m;
             const double v = (st.z - body.z0_m) / body.spacing_m;
@@ -3021,6 +3023,14 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             st.d_max_m += w * dd;
             st.z_sill += w * (join.z_sill - end.z_sill);
             st.asymmetry *= 1.0 - w;
+            // 合流处两条深泓接平。窄支流两岸进入主河过水断面后随之降低，
+            // 不能在支流自身的宽度内强行维持主河的整个切深。
+            if (!r.is_ephemeral && w > 0.) {
+                st.hard_left = st.hard_left && st.asymmetry > 0.05;
+                st.hard_right = st.hard_right && st.asymmetry < -0.05;
+                limit_alluvial_depth(st);
+                st.z_sill = std::min(st.z_sill, st.z_thalweg + 0.88 * st.d_max_m);
+            }
         }
     }
 
