@@ -35,6 +35,7 @@
 #include "../src/island/layout_footprint.hpp"
 #include "../src/island/territory_capacity.hpp"
 #include "../src/island/submerged_deposition.hpp"
+#include "../src/island/wet_triangle.hpp"
 #include "../src/island/inlet_delta.hpp"
 #include "../src/island/reach_base_history.hpp"
 #include "../src/island/shore_recharge.hpp"
@@ -1990,6 +1991,14 @@ int main() try {
         double lf_area_sum = 0.0;
         for (double a : whole.landform_area_m2) lf_area_sum += a;
         CHECK(lf_area_sum > 4.0e6);
+        // 一角湿与两角湿，门槛正好经过等深边及全平面。
+        const WetTriangle one(1., -1., -1.), two(1., -1., 1.);
+        CHECK(one.fraction_above(0.) == .25 && two.fraction_above(0.) == .75);
+        CHECK(one.mean_positive_depth() == 1./12. && two.mean_positive_depth() == 5./12.);
+        CHECK(WetTriangle(4., 2., 2.).fraction_above(3.) == .25);
+        CHECK(WetTriangle(3., 3., 3.).fraction_above(3.) == 0.);
+        CHECK(WetTriangle(3., 3., 4.).fraction_above(3.) == 1.);
+        CHECK(WetTriangle(-2., -1., 0.).mean_positive_depth() == 0.);
         const auto wframe = restored.evaluate_water_view_frame(whole, wm, 55.0);
         CHECK(wframe.cell_count >= 1 && wframe.water_vertices > 0 && (wframe.water_vertices % 3) == 0);
         CHECK(wframe.surface_payload.size() == 12u * (size_t(wframe.water_vertices) + size_t(wframe.split_shores)));

@@ -15,6 +15,7 @@
 
 #include "bind_util.hpp"
 #include "skyisle/island/island_body_3d.hpp"
+#include "skyisle/island/island_body_survey.hpp"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -388,6 +389,41 @@ void bind_island_body(nb::module_& m) {
             }
             return nb::make_tuple(std::move(st), ms);
         }, "weather"_a, "day"_a, "seconds"_a = 27000.0)
+        .def("survey_rivers", [](const IslandBody3D& self, const WaterMomentState& water, double x, double z) {
+            RiverSurvey survey;
+            {
+                nb::gil_scoped_release rel;
+                survey = survey_island_rivers(self, water, x, z);
+            }
+            nb::dict result;
+            nb::list rivers;
+            for (const auto& line : survey.sections) {
+                nb::list sections;
+                for (const auto& s : line) {
+                    nb::dict item;
+                    item["along_m"] = s.along_m;
+                    item["width_m"] = s.width_m;
+                    item["max_depth_m"] = s.max_depth_m;
+                    sections.append(item);
+                }
+                nb::dict river;
+                river["reach"] = line.front().reach;
+                river["stations"] = sections;
+                rivers.append(river);
+            }
+            result["rivers"] = rivers;
+            if (std::isfinite(x) && std::isfinite(z)) {
+                const auto& p = survey.pool;
+                nb::dict pool;
+                pool["continuous_3m_len_m"] = p.max_continuous_len_m;
+                pool["mid_width_m"] = p.mid_wet_width_m;
+                pool["peak_depth_m"] = p.peak_depth_m;
+                pool["flow_m3s"] = p.inflow_m3s;
+                pool["outflow_m3s"] = p.outflow_m3s;
+                result["deep_pool"] = pool;
+            }
+            return result;
+        }, "water"_a, "x"_a, "z"_a)
         .def("measure_deep_reaches", [](const IslandBody3D& self, const WaterMomentState& water, double threshold_m) {
             std::vector<DeepReachMetric> metrics;
             {

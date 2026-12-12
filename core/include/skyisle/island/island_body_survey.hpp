@@ -1,0 +1,21 @@
+#pragma once
+
+#include "skyisle/island/island_body_3d.hpp"
+
+namespace skyisle::island {
+
+// 对天然水面点查，不以水力断面的估算宽度代替岸线。
+struct RiverSectionReading {
+    int reach = -1;
+    double along_m = 0., width_m = 0., max_depth_m = 0.;
+};
+
+struct RiverSurvey {
+    std::vector<std::array<RiverSectionReading, 3>> sections;
+    DeepReachMetric pool;
+};
+
+RiverSurvey survey_island_rivers(const IslandBody3D& body, const WaterMomentState& water,
+                                 double anchor_x, double anchor_z);
+
+} // namespace skyisle::island

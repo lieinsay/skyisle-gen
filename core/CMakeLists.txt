@@ -74,6 +74,7 @@ add_library(skyisle_core STATIC
     src/island/island_body_3d.cpp
     src/island/island_body_lake.cpp
     src/island/island_body_mesh.cpp
+    src/island/island_body_survey.cpp
     src/island/island_body_views.cpp
     src/island/local_facet_flow.cpp
     src/island/inlet_delta.cpp

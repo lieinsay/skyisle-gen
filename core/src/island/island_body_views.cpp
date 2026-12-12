@@ -1,4 +1,5 @@
 #include "skyisle/island/island_body_3d.hpp"
+#include "wet_triangle.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1986,10 +1987,6 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
         for (size_t i = 0; i < ns; ++i) {
             const uint32_t cid = reach_cell_base[r] + uint32_t(i);
             const double q = water.reach_flow_m3s[r][i];
-            const double w = water.reach_wet_width_m[r][i];
-            const double d = water.reach_max_depth_m[r][i];
-            const double ds = (i > 0) ? std::max(1.0, rc.stations[i].s_m - rc.stations[i - 1].s_m) : 12.0;
-            cells[cid].volume_m3 = 0.64 * w * d * ds;
             cells[cid].inflow_m3s = (i > 0) ? water.reach_flow_m3s[r][i - 1] : q;
             cells[cid].outflow_m3s = q;
             if (i > 0 && water.reach_flow_m3s[r][i - 1] > 1e-4) station_in_cnt[cid]++;
@@ -2037,7 +2034,7 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
     struct VertexWaterEval {
         double stage_m = -1e9;
         double signed_depth_m = -25.0;
-        uint8_t kind = 0;          // 0 其他地表水, 1 河道流水, 2 湖盆>=8ha, 3 坡面径流, 4 小型洼地蓄水
+        uint8_t kind = 0;          // 0 其他地表水, 1 河道流水, 2 湖盆>=8ha, 3 暴雨山溪, 4 小型洼地蓄水
         int32_t body_id = -1;
         int32_t lake_id = -1;
         uint32_t cell_id = 0;
@@ -2083,12 +2080,11 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                     ev.cell_id = lake_cell_base + uint32_t(wet_lake);
                 } else if (surf.reach_id >= 0 && size_t(surf.reach_id) < reaches.size()) {
                     const auto& rc = reaches[surf.reach_id];
-                    int best_si = 0;
-                    double best_ds = 1e18;
-                    for (size_t si = 0; si < rc.stations.size(); ++si) {
-                        const double d = std::abs(rc.stations[si].s_m - surf.reach_s_m);
-                        if (d < best_ds) { best_ds = d; best_si = int(si); }
-                    }
+                    const auto next = std::lower_bound(rc.stations.begin(), rc.stations.end(), surf.reach_s_m,
+                        [](const RiverStation& station, double along) { return station.s_m < along; });
+                    size_t best_si = size_t(next - rc.stations.begin());
+                    if (best_si && (next == rc.stations.end() || surf.reach_s_m - (next - 1)->s_m <= next->s_m - surf.reach_s_m))
+                        --best_si;
                     ev.cell_id = reach_cell_base[surf.reach_id] + uint32_t(best_si);
                     const double q = water.reach_flow_m3s[surf.reach_id][best_si];
                     const double ww = water.reach_wet_width_m[surf.reach_id][best_si];
@@ -2123,7 +2119,35 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
         }
     }
 
-    // 4. 按 256 个地理瓦片顺序构建官方 VIEW_FORMAT=8 surface.gz 载荷（双精度高差转 float32，亚三角形水边光滑零锯齿！）
+    // 4. 高岸可能在水位查询时被提前排除。只对没有水源的干顶点借相邻湿点的水面
+    // 求负高差。先在全岛共边选最近湿点，再逐面导出，避免两面各自外推导致岸线开裂。
+    constexpr double mesh_depth_m = 0.08;
+    std::vector<uint32_t> adjacent(nv, nv);
+    const auto distance_sq = [&](uint32_t a, uint32_t b) {
+        const double dx = base.xyz[3*a] - base.xyz[3*b], dz = base.xyz[3*a+2] - base.xyz[3*b+2];
+        return dx*dx + dz*dz;
+    };
+    for (size_t t = 0; t < size_t(nt)*3; t += 3) {
+        const auto* tri = base.triangles.data() + t;
+        for (int j = 0; j < 3; ++j) {
+            const auto v = tri[j];
+            if (veval[v].signed_depth_m != -25.) continue;
+            auto& nearest = adjacent[v];
+            for (int k = 1; k <= 2; ++k) {
+                const auto u = tri[(j+k)%3];
+                if (veval[u].signed_depth_m <= 0.) continue;
+                if (nearest == nv || std::pair{distance_sq(v, u), u} < std::pair{distance_sq(v, nearest), nearest})
+                    nearest = u;
+            }
+        }
+    }
+    for (uint32_t v = 0; v < nv; ++v) {
+        if (adjacent[v] == nv) continue;
+        const double diff = veval[adjacent[v]].stage_m - base.xyz[3*v+1];
+        if (diff < 0.) veval[v].signed_depth_m = diff;
+    }
+
+    // 5. 与游戏一致。至少一角达到实体水深才建面，岸边沿零水深线收口。
     struct WetCornerEntry {
         uint32_t vertex;
         float depth;
@@ -2147,64 +2171,36 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                 base.triangles[size_t(t) * 3 + 2]
             };
             const VertexWaterEval* ev[3] = {&veval[vs[0]], &veval[vs[1]], &veval[vs[2]]};
-            if (ev[0]->signed_depth_m <= 0.0 && ev[1]->signed_depth_m <= 0.0 && ev[2]->signed_depth_m <= 0.0) {
-                continue;
-            }
-
-            // 取本湿三角面内主控湿角点的水位与水体分类，干角点使用真实双精度 (local_stage - bed_y) 保持水平水面无爬坡无闪烁！
             int best_c = 0;
             for (int c = 1; c < 3; ++c) {
                 if (ev[c]->signed_depth_m > ev[best_c]->signed_depth_m) best_c = c;
             }
-            double wet_stage_sum = 0.0, wet_w_sum = 0.0;
-            for (int c = 0; c < 3; ++c) {
-                if (ev[c]->signed_depth_m > 0.0) {
-                    const double w = ev[c]->signed_depth_m + 0.05;
-                    wet_stage_sum += w * ev[c]->stage_m;
-                    wet_w_sum += w;
-                }
-            }
-            const double local_stage = wet_w_sum > 0.0 ? (wet_stage_sum / wet_w_sum) : ev[best_c]->stage_m;
-
+            if (ev[best_c]->signed_depth_m < mesh_depth_m) continue;
             float d_corner[3];
             for (int c = 0; c < 3; ++c) {
-                const double bed_y = base.xyz[size_t(vs[c]) * 3 + 1];
-                if (ev[c]->signed_depth_m > 0.0) {
-                    d_corner[c] = float(ev[c]->signed_depth_m);
-                    frame.chunk_max_y[chunk_id] = std::max(frame.chunk_max_y[chunk_id], bed_y + ev[c]->signed_depth_m);
-                } else {
-                    const double plane_diff = local_stage - bed_y;
-                    // 若干岸角点高于水面，精确负高差使插值水面严格水平并在零点贴地；若隔着窄埂低于水面则封锁为负值防越埂漫水
-                    d_corner[c] = float(plane_diff <= -1e-4 ? std::max(plane_diff, -12.0) : std::min(ev[c]->signed_depth_m, -0.025));
-                }
+                d_corner[c] = float(ev[c]->signed_depth_m);
+                if (d_corner[c] > 0.)
+                    frame.chunk_max_y[chunk_id] = std::max(frame.chunk_max_y[chunk_id], ev[c]->stage_m);
             }
-
-            // 估算本三角面内的真实湿覆盖比例以累计湿面面积与主河深水面积
-            int wet_cnt = 0;
-            double pos_sum = 0.0, neg_sum = 0.0, max_d = 0.0;
-            for (int c = 0; c < 3; ++c) {
-                if (d_corner[c] > 0.0f) { wet_cnt++; pos_sum += d_corner[c]; max_d = std::max<double>(max_d, d_corner[c]); }
-                else neg_sum += -d_corner[c];
-            }
+            const WetTriangle wet(d_corner[0], d_corner[1], d_corner[2]);
             const double ax = base.xyz[size_t(vs[0]) * 3], az = base.xyz[size_t(vs[0]) * 3 + 2];
             const double bx = base.xyz[size_t(vs[1]) * 3], bz = base.xyz[size_t(vs[1]) * 3 + 2];
             const double cx = base.xyz[size_t(vs[2]) * 3], cz = base.xyz[size_t(vs[2]) * 3 + 2];
             const double tri_area = 0.5 * std::abs((bx - ax) * (cz - az) - (bz - az) * (cx - ax));
-            const double wet_frac = (wet_cnt == 3) ? 1.0 :
-                                    std::clamp((pos_sum / std::max(1e-4, pos_sum + neg_sum)) * (wet_cnt / 2.2), 0.05, 0.98);
-            const double wet_area = tri_area * wet_frac;
+            const double wet_area = tri_area * wet.fraction_above(0.);
 
             const uint8_t kind = ev[best_c]->kind;
             const int32_t body_id = ev[best_c]->body_id;
             const uint32_t cell_id = ev[best_c]->cell_id;
-            if (cell_id == 0) cells[0].volume_m3 += wet_area * (pos_sum / std::max(1, wet_cnt));
+            // 湖泊保留源库容。河道和漫滩只统计可见湿面内的水柱，不能重复记到湖里。
+            if (cell_id < lake_cell_base) cells[cell_id].volume_m3 += tri_area * wet.mean_positive_depth();
 
             const uint32_t cat_id = base.vertex_catchment[vs[best_c]];
             if (cat_id >= 1 && cat_id <= n_cats) frame.catchment_wet_area_m2[cat_id - 1] += wet_area;
             if (kind == 1) {
-                if (max_d > 0.01) frame.river_area_gt_1cm_m2 += wet_area;
-                if (max_d > 1.00) frame.river_area_gt_1m_m2 += wet_area * (max_d > 1.35 ? 1.0 : 0.65);
-                if (max_d > 3.00) frame.river_area_gt_3m_m2 += wet_area * 0.72;
+                frame.river_area_gt_1cm_m2 += tri_area * wet.fraction_above(.01);
+                frame.river_area_gt_1m_m2 += tri_area * wet.fraction_above(1.);
+                frame.river_area_gt_3m_m2 += tri_area * wet.fraction_above(3.);
             }
 
             const uint32_t lake_bit = (body_id >= 0 && body_is_large[body_id]) ? 8u : 0u;
@@ -2251,7 +2247,7 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
         cp += 28;
     }
 
-    // 5. 构建地下暗河/岩溶连通管道记录（直供 water.html 地下通路面板、流量追踪与侧视剖切！）
+    // 6. 构建地下暗河/岩溶连通管道记录
     auto nearest_mesh_vertex = [&](double tx, double tz) -> uint32_t {
         uint32_t best = 0;
         double bd2 = 1e18;
