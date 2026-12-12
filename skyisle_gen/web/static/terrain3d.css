@@ -404,9 +404,7 @@ input {
   gap: 6px;
   cursor: pointer;
   min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
 }
 
 .lf-stats {
@@ -621,15 +619,29 @@ input[type=range] {
   border-color: #7ad8c5;
 }
 
-.preset-grid button.mini.accent {
-  border-color: #c89d58;
-  color: #ffe3ae;
+.scale-switch, #calendar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.scale-switch button { flex: 1; }
+.scale-switch [aria-pressed=true], .view-tools .active, .strata-modes .solo[aria-pressed=true] {
+  background: #285351; border-color: #86d8c7; color: #fff;
 }
-
-.preset-grid button.mini.accent.active {
-  background: #6c4f24;
-  border-color: #f4c675;
-  color: #fff8ea;
+#calendar input {
+  color-scheme: dark; border: 1px solid #456366; border-radius: 4px;
+  padding: 3px; font: inherit; font-variant-numeric: tabular-nums; color: var(--ink); background: var(--panel-deep);
+}
+#calendar input[type=number] { width: 55px; }
+#scale-mode, .section-key { color: #f4ce91; font-size: 12px; }
+#vertical { display: inline-block; width: auto; padding: 3px 8px; }
+#date-error { color: #ffb69b; display: block; text-align: center; }
+#section-preview { cursor: zoom-in; }
+#section-preview.large { position: fixed; inset: 0; margin: auto; width: min(90vw, 1300px); height: auto;
+  z-index: 10; box-shadow: 0 0 0 100vmax #061016ac; cursor: zoom-out; }
+.strata-modes { flex-shrink: 0; }
+.strata-sub { flex-wrap: wrap; }
+.strata-sub .lf-stats { color: #bddad5; }
+.titlebar, .header-links { flex-wrap: wrap; }
+@media (max-width: 1100px) {
+  header { height: auto; flex-wrap: wrap; padding-block: 8px; }
+  .header-links { margin-left: 0; gap: 8px; }
 }
 
 .strata-list {
@@ -664,9 +676,8 @@ input[type=range] {
 }
 
 .strata-name span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .strata-modes {
@@ -738,9 +749,7 @@ input[type=range] {
 .vc-head strong {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 [hidden] {

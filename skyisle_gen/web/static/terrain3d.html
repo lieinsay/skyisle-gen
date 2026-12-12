@@ -12,9 +12,16 @@
   <span class="divider"></span>
   <span id="place"></span>
   <div class="header-links">
+    <form id="calendar">
+      <label>岛历 <input id="year" type="number" min="0" required> 年</label>
+      <label><input id="day" type="number" min="0" required> 天</label>
+      <input id="clock" type="time" step="1" required aria-label="岛历时刻">
+      <button class="mini">换日</button>
+    </form>
     <a id="water-review" href="/water.html">岛屿水系 3D 透视 ↗</a>
   </div>
 </header>
+<output id="date-error" hidden></output>
 <main>
   <div class="titlebar">
     <h1>岛屿地形与地下 <span>3D 透视</span></h1>
@@ -43,25 +50,30 @@
         <span><i class="dot plateau"></i>缓坡台地</span>
         <span><i class="dot valley"></i>冲积河谷/河槽</span>
         <span><i class="dot cave"></i>地下溶洞/矿脉</span>
+        <strong id="scale-mode"></strong>
       </div>
       <div id="load" role="status">正在读取整岛三维贴线三角网与五层实心地质体…</div>
       <div class="stage-foot">
         <span id="scale"></span>
         <span id="cutaway-badge" hidden>实心三维地质剖切生效 · 切口封口映射褶皱地层与溶洞矿脉</span>
-        <span>左键旋转 · 右键平移 · 滚轮缩放 · 悬停或单击岛体查整柱地层</span>
+        <span>左键旋转 · 中键或右键平移 · 滚轮缩放 · 悬停看层厚 · 单击钻孔</span>
       </div>
     </section>
 
     <aside>
       <section id="strata-sec" class="strata-sec">
         <h2>整岛地下三维地层结构（五层实心体）</h2>
-        <p class="muted">无需切小块即可从整体审视全岛五套三维地层叠置、尖灭天窗与层内溶洞矿脉：可垂直爆炸拉开或像剥洋葱一样逐层揭开。</p>
+        <div class="scale-switch">
+          <button id="true-scale" class="mini" aria-pressed="true">真实厚度 1∶1</button>
+          <button id="structure" class="mini" aria-pressed="false">结构放大</button>
+        </div>
+        <p class="muted" id="thickness-note">层厚取真实岩柱。点“单看”可对准该层最厚处。</p>
 
         <div class="preset-grid">
           <button id="preset-intact" class="mini active">完整原位岛体</button>
           <button id="preset-bedrock" class="mini">整岛剥土看基岩</button>
           <button id="preset-xray" class="mini">透视岩层看暗河矿脉</button>
-          <button id="preset-explode" class="mini accent">五层垂直爆炸全貌</button>
+          <button id="preset-explode" class="mini">五层垂直爆炸全貌</button>
         </div>
 
         <label class="range-row" for="explode-gap">
@@ -97,7 +109,7 @@
 
         <div class="check-row">
           <label><input id="solid-classes" type="checkbox"> 用实色检查分类</label>
-          <label><input id="peel-soil" type="checkbox"> 地表剥土直看基岩色</label>
+          <label><input id="peel-soil" type="checkbox"> 整岛剥土看基岩</label>
         </div>
         <div class="check-row">
           <label><input id="show-contours" type="checkbox" checked> 自适应等高线</label>
@@ -155,7 +167,7 @@
               <button id="cut-pick-ab" class="mini" hidden>重新点选 A-B</button>
               <span id="cut-status" class="muted"></span>
             </div>
-            <canvas id="section-preview" width="320" height="148" aria-label="同步二维地质剖面图"></canvas>
+            <canvas id="section-preview" width="900" height="360" aria-label="同步二维地质剖面图"></canvas>
           </div>
         </div>
       </section>
@@ -184,10 +196,16 @@
           <div class="pipe-title"><h3 id="cav-title"></h3><span id="cav-kind" class="tag-pill"></span></div>
           <dl class="metrics">
             <div><dt>空间延伸长度</dt><dd id="cav-len"></dd></div>
-            <div><dt>最大洞跨 / 脉宽</dt><dd id="cav-span"></dd></div>
+            <div><dt id="span-name">最大洞跨</dt><dd id="cav-span"></dd></div>
+            <div><dt>最大断面垂向延深</dt><dd id="cav-height"></dd></div>
+            <div><dt>分支数</dt><dd id="cav-forks"></dd></div>
             <div><dt>距地表平均埋深</dt><dd id="cav-burial"></dd></div>
-            <div><dt>暗河流量 / 积水</dt><dd id="cav-flow"></dd></div>
+            <div><dt id="flow-name">当刻分流与返泉</dt><dd id="cav-flow"></dd></div>
           </dl>
+          <div class="cut-actions">
+            <button class="mini" id="go-sink">落水漏斗</button>
+            <button class="mini" id="go-spring">返泉潭</button>
+          </div>
           <p id="cav-note" class="muted"></p>
         </div>
       </section>

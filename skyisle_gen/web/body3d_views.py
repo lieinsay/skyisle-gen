@@ -481,7 +481,7 @@ class Terrain3DViews:
         from .. import _core
         zib_info = find_zib_entry(ctx, self.catalog, node, island)
         ident_parts = [
-            "terrain3d-v3", rid, ctx.seed, node, island,
+            "terrain3d-network-v4", rid, ctx.seed, node, island,
             str(Path(_core.__file__).resolve()), Path(_core.__file__).stat().st_mtime_ns,
         ]
         if zib_info:
@@ -555,7 +555,7 @@ class Terrain3DViews:
                         li = st_item["index"]
                         strata_layers.append(dict(
                             **st_item,
-                            mean_thick_m=round(float(s_mean[li]), 2),
+                            mean_thick_m=round(float(s_mean[li]), 5),
                             max_thick_m=round(float(s_max[li]), 1),
                             volume_km3=round(float(s_vol[li]), 3),
                         ))
@@ -563,6 +563,7 @@ class Terrain3DViews:
                     zib_bytes = zpath.stat().st_size if zpath.is_file() else 0
                     scene = {
                         "format": TERRAIN3D_FORMAT,
+                        "subsurface_network": getattr(body, "subsurface_network", False),
                         "run": rid,
                         "seed": ctx.seed,
                         "node": node,
@@ -734,11 +735,19 @@ class Terrain3DViews:
                     rock=np.round(values[:, 0], 4).tolist(), bed=np.round(values[:, 1], 4).tolist(),
                     stages=stages, labels=labels)
 
+    def underground_flow(self, q: dict) -> dict:
+        """地下体和地形网格跨日共享，真实流量独立按岛历查询。"""
+        ctx, body, _, _, info, node = self._resolve_body(q)
+        year, day = int(q.get("year", 0)), int(q.get("day", 85))
+        wm, _, method = water_at_date(ctx, info, body, node, year, day, float(q.get("seconds", 27000)))
+        return dict(year=year, day=day, seconds=wm.seconds, method=method, flow_m3s=wm.cavity_flow_m3s,
+                    coupled=getattr(body, "subsurface_network", False))
+
     def section(self, q: dict) -> dict:
         ctx, body, _base, _meta, zinfo, node = self._resolve_body(q)
         x0, z0, x1, z1 = (float(q[k]) for k in ("x0", "z0", "x1", "z1"))
-        nx = max(64, min(640, int(q.get("nx", 512))))
-        ny = max(64, min(320, int(q.get("ny", 260))))
+        nx = max(64, min(1200, int(q.get("nx", 512))))
+        ny = max(64, min(600, int(q.get("ny", 260))))
         wm, _, method = water_at_date(ctx, zinfo, body, node, int(q.get("year", 0)), int(q.get("day", 85)),
                                       float(q.get("seconds", 27000)))
         sec = body.sample_cross_section(x0, z0, x1, z1, nx, ny, wm)

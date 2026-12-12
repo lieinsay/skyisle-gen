@@ -45,12 +45,19 @@ const strataState = {
   explodeGap: 0,
   modes: [2, 2, 2, 2, 2],
   preset: 'intact',
+  magnify: false,
+  anchors: Array.from({length: 5}, () => []),
+  peaks: Array(5).fill(null),
 };
+
+function meanThickness(st) {
+  return st.mean_thick_m < .1 ? fmt(st.mean_thick_m*1000, 2) + ' mm' : fmt(st.mean_thick_m, 2) + ' m';
+}
 
 function layerIsPresent(L) {
   const st = scene?.strata_layers?.[L];
   if (!st) return true;
-  return st.mean_thick_m >= 0.05;
+  return st.max_thick_m > 0 || st.mean_thick_m > 0;
 }
 
 function layerShiftMultipliers() {
@@ -110,7 +117,16 @@ function updateBasis() {
   const right = [cy, 0, -sy];
   const up = [-sy * sp, cp, -cy * sp];
   const back = [sy * cp, sp, cy * cp];
-  basis = {right, up, back, eye: add(camera.target, mul(back, camera.distance)), focal: height / (2 * tangent)};
+  // 以包围盒外的观察点配合变焦，避免从实心围岩内部看底壳背面。
+  let range = camera.distance;
+  if (selectedCavity && !cutState.mode && scene) {
+    const [lo,hi]=scene.full_bounds;
+    const toOutside = back.map((v,k) => Math.abs(v)<1e-6 ? Infinity :
+      ((v>0 ? hi[k] : lo[k])-camera.target[k])/v);
+    range = Math.max(range, Math.min(...toOutside)+80);
+  }
+  const lens = range / camera.distance;
+  basis = {right, up, back, range, lens, eye: add(camera.target, mul(back, range)), focal: height*lens/(2*tangent)};
 }
 
 function project(p) {
@@ -157,7 +173,7 @@ function fitWholeIsland() {
     [baseB[0][0], baseB[0][1] + maxDn, baseB[0][2]],
     [baseB[1][0], baseB[1][1] + maxUp, baseB[1][2]],
   ];
-  fitBounds(b, strataState.explodeGap > 150 ? 0.22 : 0.56, 0.50);
+  fitBounds(b, strataState.explodeGap > 150 ? .085 : .56, .50);
 }
 
 function landformMask() {
@@ -171,8 +187,12 @@ function landformMask() {
 }
 
 function cavityMask() {
+  if (strataState.preset.startsWith('solo-')) return 0;
   let m = 0;
-  for (let k = 0; k < 3; k++) if ($('show-cav-' + k).checked) m |= (1 << k);
+  for (let k=0; k<3; k++) {
+    const host = strataState.modes[[1,2,4][k]];
+    if ($('show-cav-'+k).checked && (!isStrataModeActive() || host===1)) m |= 1<<k;
+  }
   return m;
 }
 
@@ -385,6 +405,20 @@ function createGPU() {
     gl_Position = vec4(dot(uRight, d) * uLens.x, dot(uUp, d) * uLens.y, uClip.x * z + uClip.y, z);
   }`;
 
+  const pumice = `
+  float pore(vec3 p) {
+    vec3 h = fract(floor(p)*vec3(.1031,.11369,.13787));
+    h += dot(h,h.yzx+19.19);
+    vec3 q=fract(p)-.5+.48*(fract((h.xxy+h.yzz)*h.zyx)-.5);
+    float aa = max(.035,length(fwidth(p)));
+    return (1.-smoothstep(.17,.22+aa,length(q)))*(1.-smoothstep(.16,.78,aa));
+  }
+  float pumiceLight(vec3 p) {
+    float fold = p.y + 24.*sin(.009*p.x+.004*p.z) + 9.*cos(.019*p.z);
+    float ribs=sin(.037*fold)*(1.-smoothstep(.7,3.,fwidth(.037*fold)));
+    return 1.+.10*ribs-.28*pore(p/38.)-.32*pore(p/5.5)-.24*pore(p/.95);
+  }`;
+
   const fsSolid = `#version 300 es
   precision highp float;
   precision highp int;
@@ -402,6 +436,8 @@ function createGPU() {
   uniform float uOpacity, uSoilPeel, uOriginY, uContourStep;
   uniform vec2 uElevRange, uCutOrigin, uCutNormal;
   uniform vec3 uLandformColors[9];
+  uniform vec2 uWindow;
+  ${pumice}
   uniform vec3 uMatColors[12];
   uniform vec3 uEye;
 
@@ -410,6 +446,11 @@ function createGPU() {
       if (dot(vPos.xz - uCutOrigin, uCutNormal) > 0.0) discard;
     }
 
+    float windowAlpha = 1.;
+    if (uWindow.x>0.) {
+      vec2 r=(gl_FragCoord.xy-.5*uWindow)/uWindow;
+      windowAlpha=mix(.12,1.,smoothstep(.32,.52,length(r)));
+    }
     if (uPass == 4) {
       fragColor = vec4(0.32, 0.86, 0.90, 0.78);
       return;
@@ -435,6 +476,7 @@ function createGPU() {
       uint cavKind = (vMeta >> 16u) & 15u;
       uint isWater = (vMeta >> 20u) & 1u;
       if ((uint(uCavMask) & (1u << cavKind)) == 0u) discard;
+      if (uWindow.x>0. && int(cavId)!=uSelectedCav) discard;
 
       vec3 N = normalize(vNorm);
       vec3 V = normalize(uEye - vPos);
@@ -443,9 +485,10 @@ function createGPU() {
       vec3 baseCol = isWater == 1u ? vec3(0.18, 0.76, 0.96) :
                      (cavKind == 0u ? vec3(0.32, 0.85, 0.78) :
                       cavKind == 1u ? vec3(0.94, 0.56, 0.16) : vec3(0.68, 0.56, 0.88));
-      vec3 col = baseCol * lit + baseCol * rim * 0.48;
+      if (cavKind==2u) baseCol *= pumiceLight(vPos);
+      vec3 col = baseCol * lit + baseCol * rim * 0.36;
       if (int(cavId) == uSelectedCav) {
-        col = mix(col, vec3(1.0, 0.94, 0.62), 0.42) + vec3(0.35, 0.25, 0.08) * rim;
+        col += vec3(.08,.065,.04) * rim;
       }
       fragColor = vec4(col, isWater == 1u ? 0.94 : 0.90);
       return;
@@ -459,12 +502,13 @@ function createGPU() {
       float bounce = max(0.0, dot(N, normalize(vec3(0.35, -0.85, 0.38))));
       vec3 albedo = uMatColors[int(matId)];
       float shade = 0.40 + 0.52 * sun + 0.28 * bounce;
-      fragColor = vec4(albedo * shade, 1.0);
+      if (matId == 9u) albedo *= pumiceLight(vPos);
+      fragColor = vec4(albedo * shade, windowAlpha);
       return;
     }
 
     // 爆炸视图下第 ① 层（表土与冲积松散层）在无土裸岩陡崖/山脊处自然尖灭镂空，露出下伏基岩天窗！
-    if (uExplodedTop == 1 && vSoil < 0.08) discard;
+    if (uExplodedTop == 1 && vSoil <= 0.0) discard;
 
     uint rockMat = (vMeta >> 8u) & 15u;
 
@@ -489,7 +533,7 @@ function createGPU() {
     if (chanW >= 1.0) domLf = 7;
     if (lakeW >= 1.0) domLf = 8;
 
-    if (uTheme == 0 && (uint(uClassMask) & (1u << uint(domLf))) == 0u) discard;
+    bool muted = (uint(uClassMask) & (1u << uint(domLf))) == 0u;
 
     vec3 albedo;
     if (uTheme == 0) {
@@ -532,9 +576,13 @@ function createGPU() {
       albedo = mix(vec3(0.54, 0.58, 0.53), vec3(0.87, 0.85, 0.77), h);
     }
 
+    if (muted) {
+      float gray = dot(albedo, vec3(.213,.715,.072));
+      albedo = mix(albedo, vec3(gray * .66), .91);
+    }
     if (uSolidClasses == 1 && (uTheme == 0 || uTheme == 1 || uTheme == 3)) {
       float lightFlat = 0.80 + 0.25 * max(0.0, dot(N, normalize(vec3(-0.48, 0.78, -0.40))));
-      fragColor = vec4(albedo * lightFlat, uOpacity);
+      fragColor = vec4(albedo * lightFlat, uOpacity * windowAlpha);
       return;
     }
 
@@ -549,7 +597,7 @@ function createGPU() {
       float dist = abs(fract(v + 0.5) - 0.5);
       iso = (1.0 - smoothstep(0.0, max(w * 1.15, 0.004), dist)) * (1.0 - smoothstep(0.24, 0.68, w));
     }
-    fragColor = vec4(albedo * shade * (1.0 - 0.24 * iso), uOpacity);
+    fragColor = vec4(albedo * shade * (1.0 - 0.24 * iso), uOpacity * windowAlpha);
   }`;
 
   const vsWall = `#version 300 es
@@ -591,7 +639,7 @@ function createGPU() {
   uniform vec3 uEye, uRight, uUp, uBack;
   uniform vec2 uLens, uClip;
   uniform int uLayerIdx, uCapKind;
-  uniform float uShiftY, uExplodeGap;
+  uniform float uShiftY, uMinimum;
 
   out vec3 vPos;
   out float vOrigY;
@@ -604,9 +652,8 @@ function createGPU() {
     float hTop = hs[uLayerIdx];
     float hBot = hs[uLayerIdx + 1];
     float thick = max(0.0, hTop - hBot);
-    float visBot = (uLayerIdx == 0 && uExplodeGap > 25.0 && thick >= 0.08)
-                       ? min(hBot, hTop - min(95.0, 0.042 * uExplodeGap))
-                       : hBot;
+    // 只放大有实测厚度的柱，零厚度沿原来尖灭边收束。采样和统计始终读原高程。
+    float visBot = thick > 0.0 ? hTop - max(thick, uMinimum) : hTop;
     float origY = (uCapKind == 0) ? hTop :
                   (uCapKind == 1) ? visBot :
                   (aSideCorner < 1.5 ? hTop : visBot);
@@ -634,6 +681,7 @@ function createGPU() {
 
   uniform int uLayerIdx, uCapKind, uCutActive, uShowContours;
   uniform float uAlpha, uOriginY, uContourStep;
+  ${pumice}
   uniform vec2 uCutOrigin, uCutNormal;
   uniform vec3 uMatColors[12];
   uniform vec3 uEye;
@@ -642,8 +690,7 @@ function createGPU() {
     if (uCutActive == 1) {
       if (dot(vPos.xz - uCutOrigin, uCutNormal) > 0.0) discard;
     }
-    float minThick = (uLayerIdx == 0) ? 0.08 : 0.32;
-    if (vThick < minThick) discard;
+    if (vThick <= 0.0) discard;
 
     vec3 N = normalize(cross(dFdx(vPos), dFdy(vPos)));
     if (dot(N, uEye - vPos) < 0.0) N = -N;
@@ -667,7 +714,7 @@ function createGPU() {
       float fol = 0.93 + 0.07 * sin((vPos.x + vPos.z) * 0.011 + vOrigY * 0.045);
       col = uMatColors[7] * fol;
     } else {
-      col = uMatColors[9];
+      col = uMatColors[9] * pumiceLight(vPos - vec3(0.,vPos.y-vOrigY,0.));
     }
 
     float sun = max(0.0, dot(N, normalize(vec3(-0.48, 0.78, -0.40))));
@@ -702,7 +749,7 @@ function createGPU() {
     'uPass', 'uTheme', 'uClassMask', 'uCavMask', 'uSolidClasses', 'uShowContours',
     'uCutActive', 'uSelectedCav', 'uExplodedTop',
     'uOpacity', 'uOriginY', 'uContourStep', 'uElevRange', 'uCutOrigin', 'uCutNormal',
-    'uLandformColors', 'uMatColors',
+    'uLandformColors', 'uMatColors', 'uWindow',
   ].map(k => [k, gl.getUniformLocation(progSolid, k)]));
 
   const uWall = Object.fromEntries([
@@ -711,7 +758,7 @@ function createGPU() {
 
   const uStrata = Object.fromEntries([
     'uEye', 'uRight', 'uUp', 'uBack', 'uLens', 'uClip',
-    'uLayerIdx', 'uCapKind', 'uShiftY', 'uExplodeGap', 'uCutActive', 'uShowContours',
+    'uLayerIdx', 'uCapKind', 'uShiftY', 'uMinimum', 'uCutActive', 'uShowContours',
     'uAlpha', 'uOriginY', 'uContourStep', 'uCutOrigin', 'uCutNormal', 'uMatColors',
   ].map(k => [k, gl.getUniformLocation(progStrata, k)]));
 
@@ -943,6 +990,17 @@ function createGPU() {
         const rmB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, rmB); gl.bufferData(gl.ARRAY_BUFFER, rMat, gl.STATIC_DRAW);
         gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, 0, 0);
       }
+      // 锚点和单层相机只使用该层实际存在的柱，避免局部薄透镜被全岛均值抹掉。
+      for (let i = 0; i < ns; ++i) for (let L = 0; L < 5; ++L) {
+        const y = strataY[6*i+L], thick = y - strataY[6*i+L+1];
+        if (thick <= 0) continue;
+        const peak = strataState.peaks[L];
+        const isPeak = !peak || thick > peak.thick;
+        if (!isPeak && i % 64 && L !== 3) continue;
+        const point = add(scene.origin, [strataXZ[2*i], y, strataXZ[2*i+1]]);
+        if (isPeak) strataState.peaks[L] = {point, thick};
+        strataState.anchors[L].push(point);
+      }
       strataReady = true;
     }
 
@@ -1048,10 +1106,11 @@ function createGPU() {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     if (!surfaceReady) return;
 
-    const near = Math.max(0.4, camera.distance * 0.0012);
-    const far = camera.distance + 3.5 * camera.far + strataState.explodeGap * 6.0;
+    const near = Math.max(0.4, basis.range * 0.0012);
+    const far = basis.range + 3.5 * camera.far + strataState.explodeGap * 6.0;
     const clipA = (far + near) / (far - near), clipB = (-2 * far * near) / (far - near);
-    const lensX = height / width / tangent, lensY = 1 / tangent;
+    const lensY = basis.lens / tangent, lensX = height / width * lensY;
+    const windowOpen = selectedCavity && !cutState.mode && !isStrataModeActive();
     const eyeRel = sub(basis.eye, scene.origin);
     const opacity = 1 - Number($('alpha').value) / 100;
     const peel = $('peel-soil').checked ? 1.0 : 0.0;
@@ -1084,6 +1143,7 @@ function createGPU() {
       gl.uniform2fv(uSolid.uCutNormal, cutState.normalXZ);
       gl.uniform1i(uSolid.uSelectedCav, selectedCavity ? selectedCavity.id : -1);
       gl.uniform1i(uSolid.uExplodedTop, (strataMode && strataState.explodeGap > 25) ? 1 : 0);
+      gl.uniform2f(uSolid.uWindow, windowOpen ? canvas.width : 0, canvas.height);
       gl.uniform1f(uSolid.uOpacity, opacity);
       gl.uniform1f(uSolid.uOriginY, scene.origin[1]);
       gl.uniform1f(uSolid.uContourStep, contourStep);
@@ -1106,7 +1166,7 @@ function createGPU() {
       gl.uniform3fv(uStrata.uBack, basis.back);
       gl.uniform2f(uStrata.uLens, lensX, lensY);
       gl.uniform2f(uStrata.uClip, clipA, clipB);
-      gl.uniform1f(uStrata.uExplodeGap, strataState.explodeGap);
+      gl.uniform1f(uStrata.uMinimum, strataState.magnify ? 120 : 0);
       gl.uniform1i(uStrata.uCutActive, cutState.mode !== 0 ? 1 : 0);
       gl.uniform2fv(uStrata.uCutOrigin, cutState.originXZ);
       gl.uniform2fv(uStrata.uCutNormal, cutState.normalXZ);
@@ -1118,16 +1178,21 @@ function createGPU() {
     if (!strataMode) {
       setupSolidUniforms();
 
-      if (subReady && ($('show-bottom').checked || cutState.mode !== 0) && scene.bottom_triangles > 0) {
-        gl.uniform1i(uSolid.uPass, 1);
-        gl.bindVertexArray(bottomVA);
-        gl.drawElements(gl.TRIANGLES, scene.bottom_triangles * 3, gl.UNSIGNED_INT, 0);
-      }
-
+      // 实体先入深度缓冲，只让最近一层围岩覆盖它，避免多层透明底壳叠成不透明。
       if (subReady && cavityMask() !== 0 && scene.cavity_triangles > 0) {
         gl.uniform1i(uSolid.uPass, 2);
         gl.bindVertexArray(cavityVA);
         gl.drawElements(gl.TRIANGLES, scene.cavity_triangles * 3, gl.UNSIGNED_INT, 0);
+      }
+      if (subReady && ($('show-bottom').checked || cutState.mode !== 0) && scene.bottom_triangles > 0) {
+        gl.uniform1i(uSolid.uPass, 1);
+        gl.bindVertexArray(bottomVA);
+        if (windowOpen) {
+          gl.colorMask(false,false,false,false);
+          gl.drawElements(gl.TRIANGLES,scene.bottom_triangles*3,gl.UNSIGNED_INT,0);
+          gl.colorMask(true,true,true,true);
+        }
+        gl.drawElements(gl.TRIANGLES, scene.bottom_triangles * 3, gl.UNSIGNED_INT, 0);
       }
 
       if (cutState.mode !== 0 && wallReady) {
@@ -1158,7 +1223,7 @@ function createGPU() {
       if (opacity > 0.01 && visChunks.length) {
         gl.uniform1i(uSolid.uPass, 0);
         gl.bindVertexArray(surfaceVA);
-        if (opacity < 0.995) {
+        if (windowOpen || opacity < 0.995) {
           gl.colorMask(false, false, false, false);
           for (const ck of visChunks) gl.drawElements(gl.TRIANGLES, ck.land[1], gl.UNSIGNED_INT, ck.land[0] * 4);
           gl.colorMask(true, true, true, true);
@@ -1186,39 +1251,10 @@ function createGPU() {
 
     // === 整岛五层实心地层分层剥离与垂直爆炸全貌渲染管线 ===
     // 1. 先绘制所有处于「实心 (mode === 2)」的地质层块
-    const visChunks = scene.chunks.filter(visible);
-    if (strataState.modes[0] === 2 && visChunks.length) {
-      setupSolidUniforms();
-      gl.uniform1f(uSolid.uOpacity, 1.0);
-      gl.uniform1i(uSolid.uPass, 0);
-      gl.bindVertexArray(surfaceVA);
-      for (const ck of visChunks) gl.drawElements(gl.TRIANGLES, ck.land[1], gl.UNSIGNED_INT, ck.land[0] * 4);
-      if ($('show-channels').checked && scene.channel_edges > 0) {
-        gl.uniform1i(uSolid.uPass, 4);
-        gl.bindVertexArray(channelVA);
-        gl.drawElements(gl.LINES, scene.channel_edges * 2, gl.UNSIGNED_INT, 0);
-      }
-      if (strataState.explodeGap > 25) {
-        setupStrataUniforms();
-        gl.uniform1i(uStrata.uLayerIdx, 0);
-        gl.uniform1f(uStrata.uShiftY, shifts[0]);
-        gl.uniform1f(uStrata.uAlpha, 1.0);
-        gl.vertexAttrib1f(5, 0.0);
-        gl.bindVertexArray(strataVA);
-        gl.uniform1i(uStrata.uCapKind, 1);
-        gl.drawElements(gl.TRIANGLES, scene.strata_triangles * 3, gl.UNSIGNED_INT, 0);
-        if (strataRimVertCount > 0) {
-          gl.bindVertexArray(strataRimVA);
-          gl.uniform1i(uStrata.uCapKind, 2);
-          gl.drawArrays(gl.TRIANGLES, 0, strataRimVertCount);
-        }
-      }
-    }
-
     setupStrataUniforms();
-    for (let L = 1; L < 5; L++) {
+    for (let L = 0; L < 5; L++) {
       if (strataState.modes[L] === 2) {
-        const needBot = strataState.explodeGap > 5 || L === 4 || strataState.modes[Math.min(4, L + 1)] !== 2;
+        const needBot = strataState.explodeGap > 0 || L === 4 || strataState.modes[L + 1] !== 2;
         drawSingleStratumSlab(L, shifts[L], 1.0, needBot);
       }
     }
@@ -1282,14 +1318,13 @@ function createGPU() {
       if (isStrataModeActive() && strataState.modes[L] === 0) continue;
       if (!isStrataModeActive() && L > 0) break;
       const sh = shifts[L];
-      const minT = L === 0 ? 0.08 : 0.32;
 
       for (let t = 0; t < strataTris.length; t += 3) {
         const ia = strataTris[t], ib = strataTris[t + 1], ic = strataTris[t + 2];
         const ta = strataY[ia * 6 + L] - strataY[ia * 6 + L + 1];
         const tb = strataY[ib * 6 + L] - strataY[ib * 6 + L + 1];
         const tc = strataY[ic * 6 + L] - strataY[ic * 6 + L + 1];
-        if ((ta + tb + tc) / 3 < minT) continue;
+        if (ta + tb + tc <= 0) continue;
 
         const ax0 = strataXZ[ia * 2], az0 = strataXZ[ia * 2 + 1], ay0 = strataY[ia * 6 + L] + sh;
         const bx0 = strataXZ[ib * 2], bz0 = strataXZ[ib * 2 + 1], by0 = strataY[ib * 6 + L] + sh;
@@ -1314,8 +1349,9 @@ function createGPU() {
           const dx = hitRel[0] - cutState.originXZ[0], dz = hitRel[2] - cutState.originXZ[1];
           if (dx * cutState.normalXZ[0] + dz * cutState.normalXZ[1] > 0) continue;
         }
-        nearest = distT;
         const w0 = 1 - u - v;
+        if (w0*ta + u*tb + v*tc <= 0) continue;
+        nearest = distT;
         const hs = [0, 1, 2, 3, 4, 5].map(k =>
           (w0 * strataY[ia * 6 + k] + u * strataY[ib * 6 + k] + v * strataY[ic * 6 + k]) + scene.origin[1]
         );
@@ -1335,16 +1371,10 @@ function createGPU() {
     if (!surfaceReady) return null;
     if (isStrataModeActive()) {
       const sh = raycastStrataColumn(px, py);
-      if (sh) {
-        return {
-          world: sh.world,
-          visualWorld: sh.visualWorld,
-          landform: sh.layerIdx === 0 ? 5 : 2,
-          hardFace: false,
-          onCutWall: false,
-          strataHit: sh,
-        };
-      }
+      return sh ? {
+        world: sh.world, visualWorld: sh.visualWorld, landform: sh.layerIdx === 0 ? 5 : 2,
+        hardFace: false, onCutWall: false, strataHit: sh,
+      } : null;
     }
 
     const eye = sub(basis.eye, scene.origin);
@@ -1354,8 +1384,6 @@ function createGPU() {
     );
     const [rx, ry, rz] = ray;
     const peel = $('peel-soil').checked ? 1.0 : 0.0;
-    const mask = landformMask();
-    const theme = Number($('theme-mode').value);
     let nearest = Infinity, hit = null;
 
     for (const chunk of scene.chunks) {
@@ -1376,7 +1404,6 @@ function createGPU() {
       for (let i = start, end = start + count; i < end; i += 3) {
         const ia = triangles[i], ib = triangles[i + 1], ic = triangles[i + 2];
         const lf = vertexMeta[ic] & 15;
-        if (theme === 0 && !(mask & (1 << lf))) continue;
 
         const a3 = ia * 3, b3 = ib * 3, c3 = ic * 3;
         const ay = positions[a3 + 1] - peel * soilWt[ia * 2];
@@ -1476,6 +1503,42 @@ function drawBadge(p, label, color, above = true) {
   ink.fillText(label, left + w / 2, top + 16);
 }
 
+// 引线起点随实测顶盖投影，文字限在右侧一列。仰视时按屏幕顺序重新排列。
+function drawLayerLabels(shifts) {
+  const rows = [];
+  for (const st of scene.strata_layers) {
+    const L = st.index;
+    if (!strataState.modes[L] || !layerIsPresent(L)) continue;
+    let best = null;
+    for (const p of strataState.anchors[L]) {
+      const h = project([p[0], p[1]+shifts[L], p[2]]);
+      if (h[2] > 0 && h[1] >= 0 && h[1] < height && h[0] >= 0 && h[0] < width &&
+          (!best || h[0]>best[0])) best=h;
+    }
+    if (best) rows.push({st, anchor: best});
+  }
+  rows.sort((a,b) => a.anchor[1]-b.anchor[1]);
+  const left = width - (width < 800 ? 133 : 185), top = Math.max(72,$('explode-btn').parentNode.offsetHeight+30);
+  const stride = Math.min(33, (height-top-60)/Math.max(1,rows.length-1));
+  let last = top-stride;
+  ink.save();
+  ink.font='12px "Microsoft YaHei",sans-serif';
+  ink.textBaseline='middle';
+  rows.forEach(({st,anchor:[x,y]},i) => {
+    const cy = clamp(y, last+stride, height-60-(rows.length-i-1)*stride);
+    last=cy;
+    const title=['① 表土','② 海相沉积','③ 辉长岩','④ 蛇纹岩','⑤ 浮石'][st.index];
+    ink.strokeStyle=st.color;
+    ink.lineWidth=1.5;
+    ink.beginPath(); ink.moveTo(x,y); ink.lineTo(left-22-i*4,y); ink.lineTo(left-8,cy); ink.lineTo(left,cy); ink.stroke();
+    ink.fillStyle=st.color; ink.beginPath(); ink.arc(x,y,3,0,2*Math.PI); ink.fill();
+    ink.fillStyle='#0d1d23ef'; ink.fillRect(left,cy-12,width-left-8,24);
+    ink.fillStyle='#e5f1ed';
+    ink.fillText(title + (width<800 ? ' ' : ' · 均厚 ') + meanThickness(st),left+6,cy,width-left-18);
+  });
+  ink.restore();
+}
+
 function draw() {
   frameReq = 0;
   if (!scene || !gpu) return;
@@ -1488,30 +1551,7 @@ function draw() {
 
   const shifts = isStrataModeActive() ? currentLayerShifts() : [0, 0, 0, 0, 0];
 
-  // 垂直爆炸全貌模式下在各实存悬浮岛层侧边绘制不重叠的三维层序标签！
-  if (strataState.explodeGap >= 200 && scene.strata_layers?.length === 5) {
-    const [lo, hi] = scene.surface_bounds;
-    const edgeX = hi[0] - 0.10 * (hi[0] - lo[0]);
-    const edgeZ = 0.52 * (lo[2] + hi[2]);
-    const baseHeights = [
-      scene.rim_m + 140,
-      scene.rim_m + 20,
-      scene.rim_m - 220,
-      scene.rim_m - 520,
-      scene.rim_m - 760,
-    ];
-    let prevBadgeY = -1e9;
-    for (let L = 0; L < 5; L++) {
-      if (strataState.modes[L] === 0 || !layerIsPresent(L)) continue;
-      const st = scene.strata_layers[L];
-      const pt = project([edgeX, baseHeights[L] + shifts[L], edgeZ]);
-      if (pt[2] > 0.1) {
-        pt[1] = Math.max(pt[1], prevBadgeY + 32);
-        prevBadgeY = pt[1];
-        drawBadge(pt, `${st.name}（均厚 ${fmt(st.mean_thick_m, 1)}m）`, st.color, true);
-      }
-    }
-  }
+  if (strataState.explodeGap >= 200 && scene.strata_layers) drawLayerLabels(shifts);
 
   if (selectedCavity) {
     const sY = selectedCavity.kind === 0 ? shifts[1] : (selectedCavity.kind === 1 ? shifts[2] : shifts[4]);
@@ -1528,16 +1568,16 @@ function draw() {
     if (cutState.ptB) drawBadge(project([cutState.ptB[0], scene.origin[1], cutState.ptB[1]]), '剖面终点 B', '#ffbe6b', false);
   }
 
-  const metres = 95 * camera.distance / basis.focal;
+  const metres = 95 * basis.range / basis.focal;
   const base10 = 10 ** Math.floor(Math.log10(Math.max(1, metres)));
   const unit = ([5, 2, 1].find(x => x * base10 <= metres) ?? 1) * base10;
-  $('scale').style.width = (unit * basis.focal / camera.distance) + 'px';
+  $('scale').style.width = (unit * basis.focal / basis.range) + 'px';
   $('scale').textContent = unit >= 1000 ? fmt(unit / 1000, 1) + ' km' : fmt(unit, 0) + ' m';
 
   for (const [id, m] of [['fit', '全岛'], ['top', '俯视'], ['side', '侧视'], ['under', '仰视岛底']]) {
     $(id).setAttribute('aria-pressed', camera.mode === m);
   }
-  $('peel-quick-btn').setAttribute('aria-pressed', strataState.modes[0] === 0 && strataState.explodeGap === 0);
+  $('peel-quick-btn').setAttribute('aria-pressed', strataState.preset === 'bedrock');
   $('explode-btn').setAttribute('aria-pressed', strataState.explodeGap >= 100);
 }
 
@@ -1594,6 +1634,11 @@ function focusLandformHotspot(lfId) {
 
 function selectCavity(id, fly = true) {
   if (!scene) return;
+  if (fly && id!=='' && id!=null) {
+    applyStrataPreset('intact');
+    activeStation=-1;
+    syncCrossLinks();
+  }
   selectedCavity = id == null || id === '' ? null : (scene.cavities.find(c => c.id === Number(id)) ?? null);
   $('cavity-select').value = selectedCavity ? String(selectedCavity.id) : '';
   $('cavity-detail').hidden = !selectedCavity;
@@ -1603,37 +1648,53 @@ function selectCavity(id, fly = true) {
   }
   const cv = selectedCavity;
   $('show-cav-' + cv.kind).checked = true;
-  // 若当前处于完整原位不透明状态，自动将该空腔所属宿主岩层与上覆层切为半透/剥离，从全岛直接透视该空腔！
-  if (!isStrataModeActive() && Number($('alpha').value) < 40 && cutState.mode === 0) {
-    $('alpha').value = '56';
-    $('alpha-value').textContent = '56%';
-  }
-  $('cav-title').textContent = `地下空间 #${cv.id}`;
+  $('show-bottom').checked = true;
+  $('cav-title').textContent = '地下空间 #' + cv.id;
   $('cav-kind').textContent = cv.kind_name;
-  $('cav-len').textContent = fmt(cv.length_m, 0) + ' m';
+  $('cav-len').textContent = fmt(cv.length_m, 1) + ' m';
+  $('span-name').textContent = cv.kind === 1 ? '最大脉宽（法向）' : '最大洞跨';
   $('cav-span').textContent = fmt(cv.max_span_m, 1) + ' m';
+  $('cav-height').textContent = cv.vertical_extent_m ? fmt(cv.vertical_extent_m,1)+' m' : '旧档未记录';
+  $('cav-forks').textContent = String(cv.branch_count ?? 0);
   $('cav-burial').textContent = fmt(cv.mean_burial_m, 1) + ' m';
-  $('cav-flow').textContent = cv.kind === 0
-      ? `${fmt(cv.flow_mean_m3s, 3)} m³/s`
-      : (cv.water_volume_m3 > 1 ? `${fmt(cv.water_volume_m3, 0)} m³` : '干腔 / 矿脉');
-  const portals = [];
-  if (cv.open_inlet) portals.push('上端通地表落水洞');
-  if (cv.open_outlet) portals.push('下端出露返泉口/天窗');
-  $('cav-note').textContent = `顶底高程 ${fmt(cv.min_y, 1)} ～ ${fmt(cv.max_y, 1)} m` +
-      (portals.length ? ` · ${portals.join('，')}` : ' · 全封闭地下深部空间（真三维挖掘可达）');
-
+  $('go-sink').hidden = !cv.open_inlet;
+  $('go-spring').hidden = !cv.open_outlet;
+  $('flow-name').textContent = cv.kind ? '类型' : scene.subsurface_network ? '当刻分流与返泉' : '旧档参考流量';
+  $('cav-flow').textContent = cv.kind ? (cv.kind===1 ? '热液矿脉' : '闭孔空腔') :
+    (scene.subsurface_network && !currentFlow ? '等待水情' : fmt(currentFlow?.flow_m3s[cv.id] ?? cv.flow_mean_m3s,4)+' m³/s');
+  $('cav-note').textContent = '高程 ' + fmt(cv.min_y,1)+' ～ '+fmt(cv.max_y,1)+' m · 总长含分支。' +
+    (cutState.mode ? '当前剖面穿过所选实体。' : '局部围岩半透，滚轮可查看全长。');
   if (fly) {
-    const shifts = isStrataModeActive() ? currentLayerShifts() : [0, 0, 0, 0, 0];
-    const sY = cv.kind === 0 ? shifts[1] : (cv.kind === 1 ? shifts[2] : shifts[4]);
-    camera.target = [cv.center[0], cv.center[1] + sY, cv.center[2]];
-    camera.pitch = 0.28;
-    camera.distance = Math.max(240, cv.length_m * 1.45);
+    camera.target = [...cv.center];
+    camera.pitch = cv.kind === 2 ? -.92 : .68;
+    camera.yaw = cv.kind === 2 ? .38 : Math.atan2(cv.outlet[2]-cv.inlet[2],cv.inlet[0]-cv.outlet[0]);
+    camera.distance = cv.kind===0 ? Math.max(155,cv.max_span_m*16) :
+      cv.kind===1 ? Math.max(450,cv.length_m*1.06) : Math.max(280,cv.length_m*.94);
     camera.mode = '地下空间';
   }
   redraw();
 }
 
+function focusPortal(key) {
+  if (!selectedCavity) return;
+  const point = selectedCavity[key];
+  camera.target = [...point];
+  camera.pitch = .94;
+  camera.distance = 66;
+  camera.mode = key==='inlet' ? '落水洞' : '返泉口';
+  redraw();
+}
+
 function syncStrataUI() {
+  const expanded = strataState.magnify;
+  $('true-scale').setAttribute('aria-pressed', !expanded);
+  $('structure').setAttribute('aria-pressed', expanded);
+  $('scale-mode').textContent = expanded ? '结构放大 · 有岩层处最小显示厚度 120 m'
+    : '真实厚度 1∶1';
+  $('thickness-note').textContent = expanded
+    ? '结构放大仅改变显示厚度。均厚、最大厚度和钻孔仍按实际地层。'
+    : '层厚取真实岩柱。点“单看”可对准该层最厚处。';
+  $('peel-soil').checked = strataState.preset === 'bedrock';
   $('explode-gap').value = String(strataState.explodeGap);
   $('explode-gap-val').textContent = strataState.explodeGap > 0
       ? `层间拉开 ${strataState.explodeGap} m`
@@ -1652,6 +1713,15 @@ function syncStrataUI() {
 }
 
 function applyStrataPreset(presetKey, reframe = false) {
+  if (cutState.mode) {
+    $('cut-mode').value='0';
+    updateCutGeometry();
+  }
+  selectCavity(null, false);
+  probeMarker = null;
+  $('alpha').value = '0';
+  $('alpha-value').textContent = '0%';
+  if (presetKey !== 'explode') strataState.magnify = false;
   strataState.preset = presetKey;
   if (presetKey === 'intact') {
     strataState.explodeGap = 0;
@@ -1661,9 +1731,9 @@ function applyStrataPreset(presetKey, reframe = false) {
     strataState.modes = [0, 2, 2, 2, 2];
   } else if (presetKey === 'xray') {
     strataState.explodeGap = 0;
-    strataState.modes = [0, 1, 1, 2, 2];
+    strataState.modes = [0, 1, 1, 1, 1];
   } else if (presetKey === 'explode') {
-    strataState.explodeGap = 2400;
+    strataState.explodeGap = 3200;
     strataState.modes = [2, 2, 2, 2, 2];
   }
   if (reframe && scene) {
@@ -1706,6 +1776,13 @@ function buildStrataLayerList() {
       };
       btnGroup.append(b);
     }
+    const solo = document.createElement('button');
+    solo.className = 'solo';
+    solo.textContent = '单看';
+    solo.disabled = !layerIsPresent(L);
+    solo.setAttribute('aria-pressed', strataState.preset === 'solo-'+L);
+    solo.onclick = () => isolateLayer(L);
+    btnGroup.append(solo);
     top.append(nm, btnGroup);
 
     const subRow = document.createElement('div');
@@ -1715,13 +1792,44 @@ function buildStrataLayerList() {
     const stat = document.createElement('span');
     stat.className = 'lf-stats';
     stat.textContent = layerIsPresent(L)
-        ? `均厚 ${fmt(st.mean_thick_m, 1)}m · ${fmt(st.volume_km3, 1)} km³`
-        : (st.max_thick_m >= 0.5 ? `深部薄透镜（最厚 ${fmt(st.max_thick_m, 1)}m）` : '本岛深部薄尖灭 (<0.1m)');
+        ? '实测均厚 ' + meanThickness(st) + ' · 最厚 ' + fmt(st.max_thick_m,1) + ' m · ' + fmt(st.volume_km3,3) + ' km³'
+        : '本岛无该层出露或留存';
     subRow.append(desc, stat);
 
     item.append(top, subRow);
     return item;
   }));
+}
+
+function isolateLayer(L) {
+  const peak = strataState.peaks[L];
+  if (!peak) return;
+  const expanded = strataState.magnify;
+  applyStrataPreset('intact');
+  strataState.magnify = expanded;
+  strataState.modes = [0,1,2,3,4].map(k => k === L ? 2 : 0);
+  strataState.preset = 'solo-'+L;
+  const thickness = Math.max(expanded ? 120 : 0,peak.thick);
+  camera.target = add(peak.point,[0,-thickness/2,0]);
+  camera.pitch = .44;
+  camera.distance = Math.max(L===3 ? 900 : 2200, thickness*5);
+  if (L===3) {
+    const pts=strataState.anchors[L];
+    const lo=[0,1,2].map(k=>Math.min(...pts.map(p=>p[k])));
+    const hi=[0,1,2].map(k=>Math.max(...pts.map(p=>p[k])));
+    lo[1]-=thickness;
+    fitBounds([lo,hi],.32,.4);
+  }
+  camera.mode = '单层';
+  syncStrataUI();
+}
+
+function setMagnify(on) {
+  if (!scene) return;
+  strataState.magnify = on;
+  if (strataState.preset.startsWith('solo-')) isolateLayer(strataState.modes.indexOf(2));
+  else if (on && strataState.explodeGap < 150) applyStrataPreset('explode',true);
+  else syncStrataUI();
 }
 
 function updateStrataHoverCard(sh) {
@@ -1851,6 +1959,7 @@ function buildSidebarLists() {
     loc.className = 'mini';
     loc.textContent = '定位';
     loc.disabled = !hasHotspot.has(lf.id);
+    if (loc.disabled) loc.title = '本岛没有该分类的有效定位点';
     loc.onclick = () => focusLandformHotspot(lf.id);
 
     row.append(lbl, st, loc);
@@ -1896,7 +2005,7 @@ const pointers = new Map();
 let dragStart = null, moved = false, panDrag = false, lastHoverTime = 0;
 function pan(dx, dy) {
   updateBasis();
-  const m = camera.distance / basis.focal;
+  const m = basis.range / basis.focal;
   camera.target = add(camera.target, add(mul(basis.right, -dx * m), mul(basis.up, dy * m)));
   camera.mode = '自由';
   redraw();
@@ -1912,6 +2021,7 @@ canvas.addEventListener('pointerdown', e => {
   if (pointers.size === 1) {
     dragStart = [e.clientX, e.clientY];
     panDrag = e.button !== 0 || e.shiftKey;
+    if (e.button === 1) panDrag = 'middle';
     moved = false;
   } else {
     moved = true;
@@ -1942,7 +2052,8 @@ canvas.addEventListener('pointermove', e => {
   if (Math.hypot(p[0] - dragStart[0], p[1] - dragStart[1]) > 3.5) moved = true;
   if (moved) {
     if (panDrag) {
-      pan(p[0] - last[0], p[1] - last[1]);
+      const gain = panDrag === 'middle' ? 1.6 : 1.;
+      pan((p[0]-last[0])*gain, (p[1]-last[1])*gain);
       return;
     }
     camera.yaw -= (p[0] - last[0]) * 0.007;
@@ -1985,9 +2096,11 @@ canvas.addEventListener('wheel', e => {
   zoom(Math.exp(clamp(e.deltaY, -250, 250) * 0.0017));
 }, {passive: false});
 
-$('fit').onclick = () => { selectedCavity = null; fitWholeIsland(); redraw(); };
+$('fit').onclick = () => { selectCavity(null,false); fitWholeIsland(); redraw(); };
+$('go-sink').onclick = () => focusPortal('inlet');
+$('go-spring').onclick = () => focusPortal('outlet');
 $('top').onclick = () => { camera.pitch = Math.PI / 2 - 0.005; camera.mode = '俯视'; redraw(); };
-$('side').onclick = () => { camera.pitch = 0.19; camera.mode = '侧视'; redraw(); };
+$('side').onclick = () => { camera.pitch = Math.PI/24; camera.mode = '侧视'; redraw(); };
 $('under').onclick = () => {
   $('show-bottom').checked = true;
   camera.pitch = -0.52;
@@ -1999,7 +2112,7 @@ $('farther').onclick = () => zoom(1.33);
 
 // 顶栏与侧栏五层整岛地层快捷切换
 $('peel-quick-btn').onclick = () => {
-  if (strataState.modes[0] === 0 && strataState.explodeGap === 0) {
+  if (strataState.preset === 'bedrock') {
     applyStrataPreset('intact', false);
   } else {
     applyStrataPreset('bedrock', false);
@@ -2018,7 +2131,10 @@ $('preset-xray').onclick = () => applyStrataPreset('xray', false);
 $('preset-explode').onclick = () => applyStrataPreset('explode', true);
 $('explode-gap').oninput = () => {
   const prevHigh = strataState.explodeGap >= 80;
-  strataState.explodeGap = Number($('explode-gap').value);
+  const gap = Number($('explode-gap').value);
+  if (cutState.mode) applyStrataPreset('intact');
+  strataState.explodeGap = gap;
+  if (strataState.explodeGap < 150) strataState.magnify = false;
   strataState.preset = strataState.explodeGap === 0 && strataState.modes.every(m => m === 2) ? 'intact' : 'custom';
   if (!prevHigh && strataState.explodeGap >= 80 && camera.mode === '全岛') {
     fitWholeIsland();
@@ -2028,7 +2144,9 @@ $('explode-gap').oninput = () => {
 
 $('theme-mode').onchange = redraw;
 $('solid-classes').onchange = redraw;
-$('peel-soil').onchange = redraw;
+$('peel-soil').onchange = () => applyStrataPreset($('peel-soil').checked ? 'bedrock' : 'intact');
+$('structure').onclick = () => setMagnify(true);
+$('true-scale').onclick = () => setMagnify(false);
 $('show-contours').onchange = redraw;
 $('show-breaklines').onchange = redraw;
 $('show-channels').onchange = redraw;
@@ -2075,7 +2193,52 @@ async function request(url) {
   return res;
 }
 
+let currentFlow=null, flowSeq=0;
+function fillCalendar() {
+  $('year').value=query.get('year');
+  $('day').value=query.get('day');
+  const s=Number(query.get('seconds'));
+  $('clock').value=[Math.floor(s/3600),Math.floor(s/60)%60,Math.floor(s)%60].map(v=>String(v).padStart(2,'0')).join(':');
+}
+
+async function setDate(next) {
+  const seq=++flowSeq;
+  const q=new URLSearchParams(next);
+  q.set('view',sceneToken);
+  try {
+    const flow=await (await request('/api/island/terrain3d/flow?'+q)).json();
+    if (seq!==flowSeq) return;
+    currentFlow=flow;
+    for (const k of ['year','day','seconds']) query.set(k,next.get(k));
+    const url=new URL(location.href);
+    for (const [k,value] of query) url.searchParams.set(k,value);
+    history.replaceState(null,'',url);
+    $('date-error').hidden=true;
+    $('calendar').title=flow.method;
+    fillCalendar();
+    if (selectedCavity) selectCavity(selectedCavity.id,false);
+    if (cutState.mode) updateCutGeometry(true);
+    syncCrossLinks();
+  } catch (e) {
+    if (seq!==flowSeq) return;
+    fillCalendar();
+    $('date-error').textContent='未切换岛历 · '+e.message;
+    $('date-error').hidden=false;
+  }
+}
+
+$('calendar').onsubmit=e=>{
+  e.preventDefault();
+  if (!sceneToken) return;
+  const next=new URLSearchParams(query);
+  next.set('year',$('year').value);
+  next.set('day',$('day').value);
+  next.set('seconds',String($('clock').valueAsNumber/1000));
+  setDate(next);
+};
+
 async function start() {
+  fillCalendar();
   $('place').textContent = `${query.get('run')}  /  群 ${query.get('node')}  /  岛 ${query.get('island')}`;
   syncCrossLinks();
   gpu = createGPU();
@@ -2091,12 +2254,14 @@ async function start() {
   }
   sceneToken = res.headers.get('X-Water-View');
   scene = await res.json();
+  if (scene.subsurface_network) await setDate(query);
   scene.chunks.forEach(c => {
     c.center = mul(add(c.min, c.max), 0.5);
     c.radius = norm(sub(c.max, c.min)) * 0.5;
   });
   camera.far = Math.max(500, norm(sub(scene.full_bounds[1], scene.full_bounds[0])));
   buildSidebarLists();
+  syncStrataUI();
 
   $('load').textContent = '正在上传整岛三维贴线三角网与五层实心地质体至 GPU…';
   const [surfBuf, subBuf] = await Promise.all([
@@ -2114,6 +2279,11 @@ async function start() {
   }
   if (params.get('explode') === '1') {
     applyStrataPreset('explode', true);
+  }
+  if (params.get('structure')==='1') setMagnify(true);
+  if (params.has('layer')) isolateLayer(Number(params.get('layer'))-1);
+  if (params.has('cavity')) {
+    selectCavity(params.get('cavity'));
   }
   redraw();
 }

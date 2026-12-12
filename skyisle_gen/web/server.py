@@ -193,6 +193,8 @@ class Handler(BaseHTTPRequestHandler):
             elif p == "/api/island/terrain3d/asset":
                 path = self.app.terrain3d.asset(q["view"], q["part"])
                 self._water_file(path, "application/octet-stream", compressed=True)
+            elif p == "/api/island/terrain3d/flow":
+                self._json(self.app.terrain3d.underground_flow(q))
             elif p == "/api/island/terrain3d/section":
                 self._json(self.app.terrain3d.section(q))
             elif p == "/api/island/terrain3d/probe":
