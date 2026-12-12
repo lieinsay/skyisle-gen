@@ -310,6 +310,8 @@ void bind_island_body(nb::module_& m) {
                 cd["open_outlet"] = cv.open_outlet;
                 cd["length_m"] = cv.length_m;
                 cd["max_span_m"] = cv.max_span_m;
+                cd["vertical_extent_m"] = cv.vertical_extent_m;
+                cd["branch_count"] = cv.branch_count;
                 cd["min_y"] = cv.min_y;
                 cd["max_y"] = cv.max_y;
                 cd["mean_burial_m"] = cv.mean_burial_m;
@@ -356,6 +358,7 @@ void bind_island_body(nb::module_& m) {
         .def_ro("lapse_c_km", &IslandBody3D::lapse_c_km)
         .def_ro("peak_m", &IslandBody3D::peak_m)
         .def_ro("alluvial_banks", &IslandBody3D::alluvial_banks)
+        .def_ro("subsurface_network", &IslandBody3D::subsurface_network)
         .def("bank_lines", &IslandBody3D::bank_lines)
         .def_ro("cliff_m", &IslandBody3D::cliff_m)
         .def_ro("max_shore_m", &IslandBody3D::max_shore_m)
@@ -754,6 +757,10 @@ void bind_island_body(nb::module_& m) {
                 rd["length_m"] = r.length_m;
                 rd["into_lake"] = r.into_lake;
                 rd["from_lake"] = r.from_lake;
+                rd["into_cavity"] = r.into_cavity;
+                rd["from_cavity"] = r.from_cavity;
+                rd["sink_station"] = r.sink_station;
+                rd["spring_station"] = r.spring_station;
                 rd["down_reach"] = r.down_reach;
                 rd["down_station"] = r.down_station;
                 std::vector<double> pts, ground;
@@ -816,6 +823,14 @@ void bind_island_body(nb::module_& m) {
                     nds.insert(nds.end(), {n.x, n.y, n.z, n.rx_m, n.ry_m, n.water_depth_m});
                 }
                 cd["nodes"] = to_np(std::move(nds), {cv.nodes.size(), 6});
+                nb::list branches;
+                for (const auto& branch : cv.branches) {
+                    std::vector<double> xyz;
+                    for (const auto& a : branch)
+                        xyz.insert(xyz.end(), {a.x,a.y,a.z,a.rx_m,a.ry_m,a.water_depth_m});
+                    branches.append(to_np(std::move(xyz), {branch.size(),6}));
+                }
+                cd["branches"] = branches;
                 clist.append(cd);
             }
             d["cavities"] = clist;

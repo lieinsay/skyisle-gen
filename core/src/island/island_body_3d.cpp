@@ -19,6 +19,7 @@
 #include "island_body_river.hpp"
 #include "island_body_banks.hpp"
 #include "island_body_cliffs.hpp"
+#include "island_body_network.hpp"
 #include "skyisle/island/island_body_survey.hpp"
 
 namespace skyisle::island {
@@ -1032,7 +1033,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
     const int c1 = std::min(g.W - 1, c_max + kPad);
 
     IslandBody3D body;
-    body.alluvial_banks = cfg.get("surface.alluvial_banks", 0.) > 0.;
+    body.subsurface_network = cfg.get("surface.subsurface_network", 0.) > 0.;
+    body.alluvial_banks = body.subsurface_network || cfg.get("surface.alluvial_banks", 0.) > 0.;
     body.seed = g.inp.seed;
     body.node_id = g.inp.node;
     body.island_id = target_island;
@@ -3192,6 +3194,11 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
     Rng ug_rng = entity_rng(body.seed, ISLAND_STREAM,
                             "island:" + std::to_string(body.node_id) + ":subsurface:" + std::to_string(body.island_id));
 
+    if (body.subsurface_network) {
+        // 先取得成槽后的实床和围岩柱。洞口塑形后在步骤 8 末重建受影响的连通场。
+        body.rebuild_spatial_index();
+        underground::build(body, ug_rng, west_m, east_m, north_m, south_m);
+    } else {
     // 7a. 石灰岩层内的岩溶溶洞与地下暗河（连接石灰岩接触带上游支流/洼地与下游深切河谷返泉口，纯成因驱动，无硬编码特判坐标）
     for (size_t r_idx = 0; r_idx < body.reaches.size() && body.cavities.size() < 14; ++r_idx) {
         const auto& up_r = body.reaches[r_idx];
@@ -3327,6 +3334,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         body.cavities.push_back(std::move(pvoid));
     }
 
+    } // v1～v3 成形路径
     // 8. 全岛按实际细部岩阶坡度搜寻并提取裸露硬岩山崖与尖锐岩脊特征折线（供贴线网格对齐与硬边法线断开，立住山崖真棱角）
     struct CliffCand {
         double slope = 0.0, x = 0.0, z = 0.0, rk = 0.0, tx = 1.0, tz = 0.0;
@@ -3408,11 +3416,13 @@ void IslandBody3D::rebuild_spatial_index(bool keep_lake_cache) {
         const auto& cv = cavities[c];
         if (cv.nodes.empty()) continue;
         double xlo = 1e18, xhi = -1e18, zlo = 1e18, zhi = -1e18;
-        for (const auto& nd : cv.nodes) {
-            const double r = nd.rx_m + 20.0;
+        cv.each_path([&](const auto& path) {
+          for (const auto& nd : path) {
+            const double r = nd.rx_m + 20.0 + (cv.kind == 1 ? nd.ry_m : 0.);
             xlo = std::min(xlo, nd.x - r); xhi = std::max(xhi, nd.x + r);
             zlo = std::min(zlo, nd.z - r); zhi = std::max(zhi, nd.z + r);
-        }
+          }
+        });
         visit_box(xlo, zlo, xhi, zhi, [&](SpatialBucket& b) { b.cavity_ids.push_back(int32_t(c)); });
     }
     for (size_t bi = 0; bi < breaklines.size(); ++bi) {
@@ -3882,13 +3892,20 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
         for (int32_t cid : bkt.cavity_ids) {
             const auto& cv = cavities[cid];
             if (cv.kind != 0 || cv.nodes.empty()) continue;
-            auto apply_portal = [&](const SubsurfaceNode& portal, bool open) {
+            auto apply_portal = [&](const SubsurfaceNode& portal, bool open, bool sink) {
                 if (!open) return;
                 const double d = std::hypot(x - portal.x, z - portal.z);
                 const double r_p = std::max(18.0, portal.rx_m * 3.2);
                 if (d < r_p) {
                     const double f = 1.0 - smoothstep5(d / r_p);
-                    if (alluvial_banks) {
+                    if (subsurface_network) {
+                        const auto dist = banks::length(world_x-portal.x,world_z-portal.z);
+                        // 溶蚀塌陷形成内陡外缓的落水漏斗，出泉冲刷留下较宽的浅潭。
+                        const auto apron = 1.-banks::smoother(dist/r_p);
+                        const auto pit = 1.-banks::smoother(dist/(portal.rx_m*(sink ? 1.45 : 2.4)));
+                        const auto h = Field(ground_y,gx,gz) - portal.ry_m*(.35*apron+.65*pit);
+                        ground_y=h.v; gx=h.x; gz=h.z;
+                    } else if (alluvial_banks) {
                         const Field surface(ground_y,gx,gz);
                         const auto h=surface-(1.-banks::smoother(banks::length(world_x-portal.x,world_z-portal.z)/r_p))*
                             banks::clamp(.35*(surface-portal.y),.8,2.8);
@@ -3898,8 +3915,8 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
                     zone = 5;
                 }
             };
-            apply_portal(cv.nodes.front(), cv.open_inlet);
-            apply_portal(cv.nodes.back(), cv.open_outlet);
+            apply_portal(cv.nodes.front(), cv.open_inlet, true);
+            apply_portal(cv.nodes.back(), cv.open_outlet, false);
         }
 
         if (detail != SurfaceDetail::bed) {
@@ -4002,12 +4019,19 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
 
         for (int32_t cid : bkt.cavity_ids) {
             const auto& cv = cavities[cid];
-            for (size_t i = 0; i + 1 < cv.nodes.size(); ++i) {
-                const auto& a = cv.nodes[i];
-                const auto& b = cv.nodes[i + 1];
+            for (size_t path_index=0; path_index<=cv.branches.size(); ++path_index) {
+              const auto& path = path_index ? cv.branches[path_index-1] : cv.nodes;
+              for (size_t i = 0; i + 1 < path.size(); ++i) {
+                const auto& a = path[i];
+                const auto& b = path[i + 1];
                 const double vx = b.x - a.x, vy = b.y - a.y, vz = b.z - a.z;
                 const double l2 = vx * vx + vy * vy + vz * vz;
-                const double t = l2 > 1e-9 ? std::clamp(((x - a.x) * vx + (y - a.y) * vy + (z - a.z) * vz) / l2, 0.0, 1.0) : 0.0;
+                const double h2 = vx*vx+vz*vz;
+                const bool ore = subsurface_network && cv.kind == 1;
+                const double u = (x-a.x)*vx + (z-a.z)*vz;
+                if (ore && (u < 0. || u > h2)) continue;
+                const double t = ore ? u/std::max(1.e-9,h2) :
+                    (l2 > 1e-9 ? std::clamp((u+(y-a.y)*vy)/l2,0.,1.) : 0.);
                 const double cx = a.x + t * vx, cy = a.y + t * vy, cz = a.z + t * vz;
                 const double rx = std::max(0.5, a.rx_m + t * (b.rx_m - a.rx_m));
                 const double ry = std::max(0.5, a.ry_m + t * (b.ry_m - a.ry_m));
@@ -4015,12 +4039,13 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
                 if (cv.kind == 1) {
                     // 倾斜构造断层矿脉片：判断到倾斜断裂平面的法向距离
                     if (y >= surf.rock_y - 2.0 || y <= surf.skel_top_y + 4.0) continue;
-                    const double strike_rad = cv.strike_deg * kPi / 180.0;
+                    const double strike_rad = ore ? std::atan2(vz,vx) : cv.strike_deg * kPi / 180.0;
                     const double dip_rad = cv.dip_deg * kPi / 180.0;
                     const double horiz_n = -(x - cx) * std::sin(strike_rad) + (z - cz) * std::cos(strike_rad);
                     const double plane_dist = std::abs(horiz_n * std::sin(dip_rad) + (y - cy) * std::cos(dip_rad));
                     const double vertical_span = std::abs(y - cy) / ry;
-                    if (plane_dist <= rx && vertical_span <= 1.0) {
+                    if (plane_dist <= rx && vertical_span <= 1.0 &&
+                        (!ore || std::hypot(plane_dist/rx, vertical_span) <= 1.)) {
                         // 矿脉中心偶有小型张裂晶洞，其余为高硬度热液金属矿脉
                         const double vug = std::sin(0.08 * x + 0.07 * y - 0.06 * z);
                         if (plane_dist < 0.28 * rx && vug > 0.78) {
@@ -4029,6 +4054,7 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
                             pt.ksat_m_day = subsurface_mat_ksat_m_day(pt.mat);
                             return pt;
                         }
+                        if (ore) pt.cavity_id = cv.id;
                         pt.mat = SUB_ORE_VEIN;
                         pt.tensile_mpa = 14.5;
                         pt.repose_deg = 82.0;
@@ -4052,6 +4078,7 @@ GeologyPoint3D IslandBody3D::sample_geology_3d(double x, double y, double z) con
                         return pt;
                     }
                 }
+              }
             }
         }
     }
@@ -4307,7 +4334,7 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
     // 2. 地下暗河当刻流量
     state.cavity_flow_m3s.resize(cavities.size(), 0.0);
     for (size_t c = 0; c < cavities.size(); ++c) {
-        if (cavities[c].kind == 0) {
+        if (!subsurface_network && cavities[c].kind == 0) {
             state.cavity_flow_m3s[c] = cavities[c].flow_mean_m3s * (0.65 * state.baseflow_factor + 0.35 * state.runoff_factor);
         }
     }
@@ -4351,6 +4378,21 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
             const double net_local_q = std::max(0.0, st.q_mean_m3s - lake_mean_sub) * local_mult * local_release;
             const double q_now = std::max(0.0, lake_q_add + net_local_q);
             state.reach_flow_m3s[r][i] = q_now;
+        }
+    }
+
+    // 同河段并联分流。自然出流在返泉站合流，原有下游与入湖水量不变。
+    // 每段只允许一条干路，支洞为盲洞。不得在低水期从断面借水。
+    if (subsurface_network) {
+        for (size_t i=0; i<nr; ++i) {
+            const auto& r = reaches[i];
+            if (r.into_cavity < 0) continue;
+            auto& q = state.reach_flow_m3s[i];
+            const auto& sink = r.stations[r.sink_station];
+            const double fraction = cavities[r.into_cavity].flow_mean_m3s / sink.q_mean_m3s;
+            const double flow = fraction * *std::min_element(q.begin()+r.sink_station, q.begin()+r.spring_station);
+            state.cavity_flow_m3s[r.into_cavity] = flow;
+            for (int j=r.sink_station; j<r.spring_station; ++j) q[j] -= flow;
         }
     }
 
@@ -4912,6 +4954,12 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
         pod_write(payload, int32_t(r.down_station));
         pod_write(payload, int32_t(r.into_lake));
         pod_write(payload, int32_t(r.from_lake));
+        if (subsurface_network) {
+            pod_write(payload, int32_t(r.into_cavity));
+            pod_write(payload, int32_t(r.from_cavity));
+            pod_write(payload, int32_t(r.sink_station));
+            pod_write(payload, int32_t(r.spring_station));
+        }
         pod_write(payload, float(r.length_m));
         write_varint(payload, r.stations.size());
         // 沿程一阶定点差分编码断面站（毫米/厘米级无损几何精度，消除 double 随机尾数膨胀）
@@ -4985,6 +5033,13 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
         pod_write(payload, float(cv.dip_deg));
         write_varint(payload, cv.nodes.size());
         for (const auto& nd : cv.nodes) pod_write(payload, nd);
+        if (subsurface_network) {
+            write_varint(payload, cv.branches.size());
+            for (const auto& path : cv.branches) {
+                write_varint(payload, path.size());
+                for (const auto& nd : path) pod_write(payload, nd);
+            }
+        }
     }
 
     write_varint(payload, breaklines.size());
@@ -5039,7 +5094,7 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1() const {
     std::vector<uint8_t> archive;
     archive.reserve(compressed.size() + 16);
     archive.push_back('Z'); archive.push_back('I'); archive.push_back('B'); archive.push_back('1');
-    const uint32_t version = alluvial_banks ? 3 : 2;
+    const uint32_t version = subsurface_network ? 4 : (alluvial_banks ? 3 : 2);
     pod_write(archive, version);
     const uint32_t comp_len = uint32_t(compressed.size());
     pod_write(archive, comp_len);
@@ -5055,7 +5110,7 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
     if (std::memcmp(data, "ZIB1", 4) != 0) throw std::invalid_argument("ZIB1: invalid magic header");
     size_t hpos = 4;
     const uint32_t version = pod_read<uint32_t>(data, size, hpos);
-    if (version < 1 || version > 3) throw std::invalid_argument("ZIB1: unsupported format version");
+    if (version < 1 || version > 4) throw std::invalid_argument("ZIB1: unsupported format version");
     const uint32_t comp_len = pod_read<uint32_t>(data, size, hpos);
     const uint32_t expected_crc = pod_read<uint32_t>(data, size, hpos);
     if (size != 16 + size_t(comp_len)) throw std::invalid_argument("ZIB1: payload length mismatch");
@@ -5070,7 +5125,8 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
     size_t pos = 0;
 
     IslandBody3D body;
-    body.alluvial_banks = version == 3;
+    body.alluvial_banks = version >= 3;
+    body.subsurface_network = version >= 4;
     body.seed = pod_read<uint64_t>(p, n, pos);
     body.node_id = pod_read<int64_t>(p, n, pos);
     body.island_id = int(pod_read<int32_t>(p, n, pos));
@@ -5121,6 +5177,12 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
         r.down_station = int(pod_read<int32_t>(p, n, pos));
         r.into_lake = int(pod_read<int32_t>(p, n, pos));
         r.from_lake = int(pod_read<int32_t>(p, n, pos));
+        if (body.subsurface_network) {
+            r.into_cavity = pod_read<int32_t>(p,n,pos);
+            r.from_cavity = pod_read<int32_t>(p,n,pos);
+            r.sink_station = pod_read<int32_t>(p,n,pos);
+            r.spring_station = pod_read<int32_t>(p,n,pos);
+        }
         r.length_m = double(pod_read<float>(p, n, pos));
         const size_t ns = size_t(read_varint(p, n, pos));
         if (ns < 2) throw std::invalid_argument("ZIB1 河段断面数少于 2");
@@ -5181,6 +5243,7 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
     }
 
     const size_t nc = size_t(read_varint(p, n, pos));
+    if (nc > 65535 || nc > (n-pos)/19) throw std::invalid_argument("ZIB1 地下实体数越界");
     body.cavities.resize(nc);
     for (size_t i = 0; i < nc; ++i) {
         auto& cv = body.cavities[i];
@@ -5192,10 +5255,27 @@ IslandBody3D IslandBody3D::deserialize_zib1(const uint8_t* data, size_t size,
         cv.flow_mean_m3s = double(pod_read<float>(p, n, pos));
         cv.strike_deg = double(pod_read<float>(p, n, pos));
         cv.dip_deg = double(pod_read<float>(p, n, pos));
-        const size_t nn = size_t(read_varint(p, n, pos));
-        cv.nodes.resize(nn);
-        for (size_t j = 0; j < nn; ++j) cv.nodes[j] = pod_read<SubsurfaceNode>(p, n, pos);
+        auto read_path = [&](std::vector<SubsurfaceNode>& path) {
+            const auto count = read_varint(p,n,pos);
+            if (count < 2 || count > (n-pos)/sizeof(SubsurfaceNode))
+                throw std::invalid_argument("ZIB1 地下路径点数无效");
+            path.resize(size_t(count));
+            for (auto& nd : path) {
+                nd = pod_read<SubsurfaceNode>(p,n,pos);
+                if (!std::isfinite(nd.x+nd.y+nd.z+nd.rx_m+nd.ry_m+nd.water_depth_m)
+                    || nd.rx_m <= 0. || nd.ry_m <= 0. || nd.water_depth_m < 0.)
+                    throw std::invalid_argument("ZIB1 地下路径坐标或半径无效");
+            }
+        };
+        read_path(cv.nodes);
+        if (body.subsurface_network) {
+            const auto count = read_varint(p,n,pos);
+            if (count > (n-pos)/(2*sizeof(SubsurfaceNode))) throw std::invalid_argument("ZIB1 支洞数越界");
+            cv.branches.resize(size_t(count));
+            for (auto& branch : cv.branches) read_path(branch);
+        }
     }
+    if (body.subsurface_network) underground::validate(body);
 
     const size_t nb = size_t(read_varint(p, n, pos));
     body.breaklines.resize(nb);

@@ -124,6 +124,8 @@ struct ContinuousReach {
     int from_lake = -1;           // 若为湖盆溢口出流河段，记录源湖编号
     int into_cavity = -1;         // 若没入岩溶落水洞，记录地下溶洞编号
     int from_cavity = -1;         // 若由岩溶大泉补给，记录地下溶洞编号
+    // v4 的同河段旁路。返泉站从本站起恢复全量，两个下标均以原断面为准。
+    int sink_station = -1, spring_station = -1;
     double length_m = 0.0;
     std::vector<RiverStation> stations;
 };
@@ -203,6 +205,11 @@ struct SubsurfaceCavity {
     double strike_deg = 0.0;           // 主走向方位角（度）
     double dip_deg = 70.0;             // 断层/裂隙倾角（度，kind==1 用）
     std::vector<SubsurfaceNode> nodes;
+    std::vector<std::vector<SubsurfaceNode>> branches; // 第一节点与干路交汇，末端尖灭
+    template<class F> void each_path(F&& visit) const {
+        visit(nodes);
+        for (const auto& path : branches) visit(path);
+    }
 };
 
 // 硬岩山崖/岩脊特征折线（供贴线网格对齐与硬边法线断开）
@@ -378,6 +385,8 @@ struct SubsurfaceCavitySummary {
     bool open_outlet = false;
     double length_m = 0.0;
     double max_span_m = 0.0;
+    double vertical_extent_m = 0.0;
+    int branch_count = 0;
     double min_y = 0.0, max_y = 0.0;
     double mean_burial_m = 0.0;        // 平均埋深（距地表米数）
     double flow_mean_m3s = 0.0;
@@ -526,6 +535,7 @@ public:
     static constexpr double CHUNK_SIZE_M = 256.0;
     // ZIB1 v3 与 v2 共用压缩布局，按版本选择连续场；旧档不改变床面。
     bool alluvial_banks = false;
+    bool subsurface_network = false; // ZIB1 v4，仅独立样板显式开启
 
     uint64_t seed = 42;
     int64_t node_id = 6068;

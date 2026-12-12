@@ -1923,6 +1923,42 @@ int main() try {
         wf.temp_c = {9.0, 10.0, 8.5, 11.0};
         wf.reference_temp_c = wf.temp_c;
         const auto wm = restored.solve_water_moment(wf, 2, 27000.0);
+        {
+            auto branch = restored;
+            branch.subsurface_network = branch.alluvial_banks = true;
+            branch.cavities.clear();
+            auto& r = branch.reaches.front();
+            r.into_cavity = r.from_cavity = 0;
+            r.sink_station = 0;
+            r.spring_station = int(r.stations.size())-1;
+            for (auto& st : r.stations) st.q_mean_m3s=1.;
+            r.is_ephemeral=false;
+            r.from_lake=-1;
+            SubsurfaceCavity c;
+            c.open_inlet=c.open_outlet=true;
+            c.flow_mean_m3s=.25;
+            for (const auto& st : r.stations) c.nodes.push_back({st.x,st.z_thalweg,st.z,2.,2.,.1});
+            c.branches.push_back({c.nodes.front(),c.nodes.back()});
+            branch.cavities.push_back(c);
+            const auto raw=branch.serialize_zib1();
+            auto read=IslandBody3D::deserialize_zib1(raw.data(),raw.size());
+            CHECK(read.subsurface_network && read.cavities[0].branches.size()==1);
+            const auto flowing=read.solve_water_moment(wf,2,27000.);
+            read.reaches.front().into_cavity=read.reaches.front().from_cavity=-1;
+            const auto control=read.solve_water_moment(wf,2,27000.);
+            const double diverted=flowing.cavity_flow_m3s[0];
+            CHECK(diverted>0.);
+            for (int i=0; i<=r.spring_station; ++i) {
+                const double delta=control.reach_flow_m3s[0][i]-flowing.reach_flow_m3s[0][i];
+                CHECK(std::abs(delta-(i<r.spring_station ? diverted : 0.))<1.e-10);
+            }
+            r.spring_station=0;
+            const auto bad=branch.serialize_zib1();
+            bool invalid=false;
+            try { (void)IslandBody3D::deserialize_zib1(bad.data(),bad.size()); }
+            catch (const std::invalid_argument&) { invalid=true; }
+            CHECK(invalid);
+        }
         const auto chunk_a = restored.build_chunk_mesh(6, 6, &wm);
         const auto chunk_b = restored.build_chunk_mesh(7, 6, &wm);
         CHECK(!chunk_a.triangles.empty() && !chunk_b.triangles.empty());
