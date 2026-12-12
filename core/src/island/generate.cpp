@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "skyisle/island/build.hpp"
+#include "skyisle/island/body_group.hpp"
 #include "skyisle/island/climate.hpp"
 #include "skyisle/island/landforms.hpp"
 #include "skyisle/island/local_passages.hpp"
@@ -241,8 +242,8 @@ WatershedReplayOptions watershed_moment(const Config& config, int day, double se
     return replay;
 }
 
-GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& request) {
-    const GenerationOptions options = resolve_group_watershed(c, request);
+static GeneratedGroup generate_resolved(const NodeInputs& inp, const PlanetView& pv, const Config& c,
+                                         const GenerationOptions& options) {
     const int steps = options.steps;
     if (!options.lod_resolutions_m.empty() && steps < 2) throw std::invalid_argument("LOD requires the hydro stage");
     if (options.watershed_refinement != 0 && (options.watershed_refinement < 1 || options.watershed_refinement > 64 || steps < 2)) {
@@ -394,6 +395,38 @@ Group generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, int
     GeneratedGroup result = generate(inp, pv, c, options);
     if (lods) *lods = std::move(result.lods);
     return std::move(result.group);
+}
+
+GeneratedGroup generate(const NodeInputs& inp, const PlanetView& pv, const Config& c, const GenerationOptions& request) {
+    return generate_resolved(inp, pv, c, resolve_group_watershed(c, request));
+}
+
+Group generate_body_group(const NodeInputs& inp, const PlanetView& pv, const Config& cfg, int threads,
+                          const ReceiveBody& receive) {
+    if (!receive) throw std::invalid_argument("group needs an island body receiver");
+    // 保留原生水域下的真实陆表分类，只绕过自动安排的另一套流域床面演化。
+    GenerationOptions options;
+    options.threads = std::max(1, threads);
+    options.res_m = cfg.get("res_m", 100.0);
+    Group group = generate_resolved(inp, pv, cfg, options).group;
+    if (group.islands.empty()) throw std::runtime_error("empty island group");
+    auto weather = collect_watershed_weather(group, cfg, 1);
+    attach_previous_weather_year(weather, group, cfg);
+    Group structural, survey;
+    survey_body_group(group, pv, cfg, options.threads, structural, survey);
+    if (structural.x0 != group.x0 || structural.y0 != group.y0 || structural.W != group.W ||
+        structural.H != group.H || structural.island_id.v != group.island_id.v)
+        throw std::runtime_error("body group did not retain native coast");
+    // 生成只读同一份调查。按调用方的线程数限制峰值，回调按岛号串行，写盘顺序可复现。
+    for (int i = 0; i < int(group.islands.size()); i += options.threads) {
+        const int count = std::min(options.threads, int(group.islands.size()) - i);
+        std::vector<IslandBody3D> batch(count);
+        parallel_for(count, options.threads, [&](int j) {
+            batch[j] = IslandBody3D::build_from_structural_group(structural, survey, cfg, i + j);
+        });
+        for (const auto& body : batch) receive(body, weather, group);
+    }
+    return group;
 }
 
 LodBlock block_reduce(const Group& g, int f) {

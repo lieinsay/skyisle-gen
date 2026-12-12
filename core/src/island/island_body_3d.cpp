@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "skyisle/island/build.hpp"
+#include "skyisle/island/body_group.hpp"
 #include "skyisle/island/generate.hpp"
 #include "skyisle/rng.hpp"
 #include "island_body_river.hpp"
@@ -982,6 +983,15 @@ IslandBody3D IslandBody3D::build_from_planet(const NodeInputs& inp, const Planet
     Group native_group = build_terrain(inp, pv, cfg, res_m, nth);
     finalize_islands(native_group);
 
+    Group structural, survey;
+    survey_body_group(native_group, pv, cfg, nth, structural, survey);
+    return build_from_structural_group(structural, survey, cfg, target_island);
+}
+
+void survey_body_group(const Group& native_group, const PlanetView& pv, const Config& cfg,
+                       int nth, Group& structural, Group& survey) {
+    const auto& inp = native_group.inp;
+    const double res_m = cfg.get("res_m", 100.0);
     Config structural_cfg = cfg;
     structural_cfg.num["surface.enabled"] = 1.0;
     structural_cfg.num["watershed.enabled"] = 1.0;
@@ -993,17 +1003,15 @@ IslandBody3D IslandBody3D::build_from_planet(const NodeInputs& inp, const Planet
 
     GridD regional_shift;
     const bool growing_fold = cfg.get("watershed.fold_growth_years", 0.0) > 0.0;
-    Group structural = build_terrain(inp, pv, structural_cfg, res_m, nth, false, nullptr,
+    structural = build_terrain(inp, pv, structural_cfg, res_m, nth, false, nullptr,
                                      growing_fold ? &regional_shift : nullptr, &native_group);
     finalize_islands(structural);
 
     Config hydro_cfg = structural_cfg;
     hydro_cfg.num["surface.enabled"] = 0.0;
     hydro_cfg.num["watershed.enabled"] = 0.0;
-    Group survey = structural;
+    survey = structural;
     build_hydro(survey, pv, hydro_cfg, nth);
-
-    return build_from_structural_group(structural, survey, cfg, target_island);
 }
 
 IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Group& survey,
