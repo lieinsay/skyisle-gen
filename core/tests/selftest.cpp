@@ -1592,6 +1592,34 @@ int main() try {
         const auto closed = body.solve_water_moment(weather, 0, 0.0);
         CHECK(std::abs(closed.lake_stage_m[0] - lake.level_curve_m[3]) < 0.01);
         CHECK(closed.lake_outflow_m3s[0] == 0.0);
+        // 均匀流、已淹没的深槽、漫滩共用一个摩阻方程。坡降只通过糙率影响输水能力。
+        RiverStation section;
+        section.z_thalweg = 20.;
+        section.d_max_m = 3.;
+        section.d_bf_m = 1.;
+        section.w_bf_m = 10.;
+        section.slope = .001;
+        const double length = 10., uniform_q = bankfull_capacity(section);
+        for (double h : {.7, 1.}) {
+            const double flow = uniform_q * std::pow(h, 1. / .432);
+            const double normal = 22. + h;
+            CHECK(std::abs(backwater_stage(section, flow, length, normal - length * section.slope) - normal) < 1.e-6);
+        }
+        const double backed = backwater_stage(section, uniform_q, length, 24.);
+        CHECK(backed > 24. && backed < 24. + length * section.slope);
+        section.slope *= 2.;
+        CHECK(std::abs(backwater_stage(section, uniform_q, length, 24.) - backed) < 1.e-6);
+        section.w_fp_m = 40.;
+        CHECK(backwater_stage(section, uniform_q, length, 24.) < backed);
+        double last_stage = 22.;
+        for (double flow : {1., 5., 15., 20., 25., 40., 80., 160.}) {
+            const double stage = backwater_stage(section, flow, length, 22.);
+            CHECK(stage > last_stage);
+            last_stage = stage;
+        }
+        section.d_bf_m = section.d_max_m = 0.;
+        const double sheet_q = section.w_fp_m * std::pow(.2, 5. / 3.) * std::sqrt(.01) / channel_roughness(section.slope);
+        CHECK(std::abs(backwater_stage(section, sheet_q, length, 20.1) - 20.2) < 1.e-6);
         ContinuousReach mouth;
         mouth.into_lake = 0;
         for (double bank : {113., 109., 107., 108., 107.9, 107.5}) {

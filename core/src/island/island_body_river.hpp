@@ -1,6 +1,7 @@
 #pragma once
 
 #include "skyisle/island/island_body_3d.hpp"
+#include <algorithm>
 #include <cmath>
 #include <functional>
 
@@ -21,6 +22,51 @@ inline double channel_conveyance(double width, double depth, double slope) {
 inline double bankfull_capacity(const RiverStation& st) {
     return channel_conveyance(st.w_bf_m, st.d_bf_m, st.slope) * std::sqrt(st.slope);
 }
+
+// 漫滩从平岸线向两侧升高，沿用原湿宽估计。无槽三角洲按平坦漫滩处理。
+constexpr double kFloodplainRiseRatio = .65;
+inline double inundated_fraction(double above_bank, double max_depth) {
+    return max_depth > 0. ? std::clamp(above_bank / (kFloodplainRiseRatio * max_depth), 0., 1.)
+                          : (above_bank > 0. ? 1. : 0.);
+}
+
+// 入湖缓流段以本段上游断面代表输水能力。忽略惯性，解 Q² ds = K(H)² (H - H下)。
+// 主槽和漫滩在同一水头下并联输水，增加来水不会触发整段从窄槽跳成宽浅水。
+inline double backwater_stage(const RiverStation& st, double q, double ds, double downstream) {
+    double lo = std::max(downstream, st.z_thalweg);
+    if (q <= 0. || ds <= 0.) return lo;
+    const double mean = std::clamp(st.d_bf_m, 0., st.d_max_m);
+    const double bank = st.z_thalweg + st.d_max_m;
+    const double width = std::max(0.1, st.w_bf_m);
+    const double n = channel_roughness(st.slope);
+    // 主槽漫岸后保持平岸湿周，新增湿周归两侧漫滩。槽深趋零时连续退化为宽浅漫流。
+    const double core = width / n * std::pow(width / (width + 2. * mean), 2. / 3.);
+    const double flood = std::max(0., st.w_fp_m - width) / n;
+    const double bank_k = core * std::pow(mean, 5. / 3.);
+    const double rhs = q * q * ds;
+    const auto carries_flow = [&](double stage) {
+        const double rise = stage - bank;
+        double k = 0.;
+        if (rise >= 0.) {
+            const double f = inundated_fraction(rise, st.d_max_m);
+            const double sheet_depth = rise - .5 * f * kFloodplainRiseRatio * st.d_max_m;
+            k = core * std::pow(mean + rise, 5. / 3.) + flood * f * std::pow(sheet_depth, 5. / 3.);
+        } else if (rise > -mean) {
+            // 反解已有内槽流量关系，深泓超出平岸均深的部分只蓄水。
+            k = bank_k * std::pow(1. + rise / mean, 1. / .432);
+        }
+        return k * k * (stage - downstream) >= rhs;
+    };
+    // 超过平岸和下游水位 u 后，K ≥ core u^(5/3)，水头差 ≥ u，故下式给出有界的上括点。
+    double hi = std::max(bank, lo) + std::pow(rhs / (core * core), 3. / 13.);
+    for (int i = 0; i < 32 && hi - lo > 1.e-7; ++i) {
+        const double mid = (lo + hi) * .5;
+        if (carries_flow(mid)) hi = mid;
+        else lo = mid;
+    }
+    return hi;
+}
+
 
 // 三次 Hermite 的位置、一次与二次导数，参数范围为 [0,1]。
 struct RiverCurvePoint {

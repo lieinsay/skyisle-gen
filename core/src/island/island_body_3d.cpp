@@ -4246,7 +4246,7 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
             // 只从河口连续向上辨认湖湾。越过第一道天然河岸后，局部低洼不能重置边界。
             bay = bay && dam < 0 && (size_t(i + 1) == ns || st.z_orig <= receiving_stage + 0.05);
             double stage_local;
-            double sheet_fraction = 0.0;
+            bool backwater = false;
             if (bay) {
                 stage_local = receiving_stage;
             } else if (q <= 1e-4) {
@@ -4254,6 +4254,22 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
                                              ? (st.z_thalweg - 0.45)
                                              : ((st.z_sill > st.z_thalweg + 0.15) ? (st.z_sill - 0.02) : (st.z_thalweg - 0.05));
                 stage_local = dry_stage;
+            } else if (rc.into_lake >= 0 && dam < 0) {
+                // 湖湾之外从已知下游水面逐段解摩阻。无槽三角洲按漫滩宽度输水。
+                const double ds = rc.stations[i + 1].s_m - st.s_m;
+                backwater = true;
+                stage_local = backwater_stage(st, q, ds, down_stage);
+                // 消落带保留原有的宽浅漫流边界。只有岸高不足以约束来流且
+                // 露滩高度不足一个控制水深时，才有部分水流直接向湖湾铺开。
+                const double width = std::max(.1, st.w_bf_m);
+                const double critical = std::cbrt(q * q / (9.81 * width * width));
+                const double channel = smoothstep5(st.d_bf_m / std::max(.05, critical) - 1.);
+                if (channel < 1.) {
+                    const double sheet = std::pow(q * channel_roughness(st.slope) /
+                                                  (std::max(width, st.w_fp_m) * std::sqrt(st.slope)), .60);
+                    const double release = smoothstep5((st.z_orig - receiving_stage) / std::max(critical, sheet));
+                    stage_local -= (1. - channel) * (1. - release) * (stage_local - st.z_thalweg);
+                }
             } else {
                 // 复合自收束抛物线内槽（A(d) ∝ d^1.65, Rh ∝ d -> Q/Q_bf = (d/d_bf)^2.317）与弯道/浅滩槛水力耦合求解
                 const double q_bf = std::max(0.05, st.q_bf_m3s);
@@ -4270,31 +4286,7 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
             }
             double stage = (rc.is_ephemeral && q <= 1e-4) ? stage_local : std::max(stage_local, down_stage);
             const double tail = rc.stations.back().s_m - st.s_m;
-            if (rc.into_lake >= 0 && !bay && q > 1e-4 && dam < 0) {
-                // M1 缓流段自下游水头积分。浅滩上以正常流坡降限制显式步长，
-                // 过临界深度尺度后由局部正常流接管，不将近零水深的摩阻外推。
-                const double ds = rc.stations[i + 1].s_m - st.s_m;
-                const double h = std::max(0.05, down_stage - st.z_thalweg);
-                const double width = std::max(0.1, st.w_bf_m);
-                const double critical = std::cbrt(q * q / (9.81 * width * width));
-                // 临界水深超过可束水槽深时，浅滩没有足够侧壁支持窄槽正常流水头。
-                const double channel = smoothstep5(st.d_bf_m / std::max(0.05, critical) - 1.0);
-                sheet_fraction = 1.0 - channel;
-                const double wet_width = width + (1.0 - channel) * std::max(0., st.w_fp_m - width);
-                const double k = channel_conveyance(wet_width, h, st.slope);
-                const double sf = (q / k) * (q / k);
-                const double m1 = down_stage + ds * std::min(st.slope, sf);
-                if (channel < 1.0) {
-                    // 退水后裸露的无槽浅滩仍有来水。宽浅漫流 Rh ≈ h，用漫滩宽度解曼宁正常水深。
-                    const double sheet = std::pow(q * channel_roughness(st.slope) /
-                                                  (wet_width * std::sqrt(st.slope)), 0.60);
-                    const double release = smoothstep5((st.z_orig - receiving_stage) / std::max(critical, sheet));
-                    const double overbank = st.z_thalweg + release * sheet;
-                    stage_local = overbank + channel * (stage_local - overbank);
-                }
-                const double recovery = smoothstep5((stage_local - down_stage) / std::max(0.05, critical));
-                stage = std::max(st.z_thalweg, m1 + recovery * (stage_local - m1));
-            } else if (rc.into_lake < 0 && receiving_stage > -1e8 && (q > 1e-4 || !rc.is_ephemeral)) {
+            if (rc.into_lake < 0 && receiving_stage > -1e8 && (q > 1e-4 || !rc.is_ephemeral)) {
                 const double mix = smoothstep3(tail / 20.0);
                 stage = receiving_stage + mix * (stage - receiving_stage);
             }
@@ -4348,11 +4340,10 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
                 state.reach_wet_width_m[r][i] = 0.0;
                 state.reach_velocity_ms[r][i] = 0.0;
             } else {
-                const double bankfull_ratio = d_max / std::max(0.25, st.d_max_m);
-                double w_wet = (bankfull_ratio <= 1.0)
-                                         ? (st.w_bf_m * std::pow(bankfull_ratio, 0.46))
-                                         : std::min(st.w_fp_m, st.w_bf_m + (st.w_fp_m - st.w_bf_m) * std::min(1.0, (bankfull_ratio - 1.0) / 0.65));
-                w_wet += sheet_fraction * (st.w_fp_m - w_wet);
+                const double bank_depth = backwater ? st.d_max_m : std::max(0.25, st.d_max_m);
+                double w_wet = d_max < bank_depth
+                    ? st.w_bf_m * std::pow(d_max / bank_depth, 0.46)
+                    : st.w_bf_m + (st.w_fp_m - st.w_bf_m) * inundated_fraction(d_max - bank_depth, bank_depth);
                 if (dam >= 0) {
                     const double overbank_h = std::max(0.0, stage - (st.z_thalweg + st.d_max_m));
                     if (overbank_h > 0.05) {
@@ -4381,7 +4372,8 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
                         w_wet = connected_width;
                     }
                 }
-                const double area_wet = std::max(0.05, (0.64 + 0.36 * sheet_fraction) * w_wet * d_max);
+                const bool flat_sheet = backwater && st.d_max_m == 0.;
+                const double area_wet = std::max(0.05, (flat_sheet ? 1. : 0.64) * w_wet * d_max);
                 state.reach_wet_width_m[r][i] = w_wet;
                 state.reach_velocity_ms[r][i] = bay ? 0.0 : q / area_wet;
                 if (!bay) state.total_surface_water_m3 += area_wet * step_s;
