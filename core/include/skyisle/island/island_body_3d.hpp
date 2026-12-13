@@ -634,6 +634,8 @@ public:
     // 任意平面/三维坐标微秒级连续采样
     ContinuousSurfaceSample sample_surface(double x, double z) const;
     ContinuousSurfaceSample sample_hydraulic_surface(double x, double z) const;
+    // 只保证陆域、岸距、床高、底壳和法线。岸滩材质与水文查询必须使用完整样本。
+    ContinuousSurfaceSample sample_collision_surface(double x, double z) const;
     GeologyPoint3D sample_geology_3d(double x, double y, double z, const WaterMomentState* water = nullptr) const;
 
     // 毫秒级多历日水情求解与主河深水段统计（支持可选动态人工水工节点覆写）
@@ -683,7 +685,7 @@ private:
     friend class IslandWaterCalendar;
     WaterMomentState solve_calendar_day(const LocalWaterForcing& weather, int day, double seconds,
         const std::vector<HydraulicNodeOverride>* overrides, IslandWaterCalendar* calendar) const;
-    enum class SurfaceDetail { bed, hydraulic, full };
+    enum class SurfaceDetail { bed, hydraulic, full, collision };
     ContinuousSurfaceSample sample_surface_impl(double x, double z, SurfaceDetail detail) const;
     GeologyPoint3D geology_in_column(double x, double y, double z, const ContinuousSurfaceSample& surf,
                                      const WaterMomentState* water) const;

@@ -3788,10 +3788,14 @@ ContinuousSurfaceSample IslandBody3D::sample_hydraulic_surface(double x, double 
     return sample_surface_impl(x, z, SurfaceDetail::hydraulic);
 }
 
+ContinuousSurfaceSample IslandBody3D::sample_collision_surface(double x, double z) const {
+    return sample_surface_impl(x, z, SurfaceDetail::collision);
+}
+
 ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, SurfaceDetail detail) const {
     ContinuousSurfaceSample out;
     if (rows < 4 || cols < 4) return out;
-    const bool surface_details = detail == SurfaceDetail::full;
+    const bool surface_details = detail == SurfaceDetail::full || detail == SurfaceDetail::collision;
 
     const double u = (x - x0_m) / spacing_m;
     const double v = (z - z0_m) / spacing_m;
@@ -4106,7 +4110,9 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             apply_portal(cv.nodes.back(), cv.open_outlet, false);
         }
 
-        if (detail != SurfaceDetail::bed) {
+        // 到此已合成溶蚀、河槽和洞口的实床及梯度。逐核回溯湖水路径只确定湖区
+        // 归属和沉积物，对天然碰撞面没有贡献。走水和全属性查询仍执行原路径。
+        if (detail == SurfaceDetail::full || detail == SurfaceDetail::hydraulic) {
             double nearest_ridge = std::numeric_limits<double>::infinity();
             for (int32_t lid : bkt.lake_ids) {
                 const auto& lk = spatial_lake(lid);

@@ -2082,6 +2082,16 @@ int main() try {
         const auto lake_archive = through_lake.serialize_zib1();
         const auto restored_lake = IslandBody3D::deserialize_zib1(lake_archive.data(), lake_archive.size());
         CHECK(restored_lake.lakes.size() == through_lake.lakes.size() && !restored_lake.lakes.empty());
+        for (const auto& lake : restored_lake.lakes) {
+            for (int j = -8; j <= 8; ++j) {
+                const double x = lake.outlet_x + 2.*j, z = lake.outlet_z - 3.*j;
+                const auto whole = restored_lake.sample_surface(x, z);
+                const auto contact = restored_lake.sample_collision_surface(x, z);
+                CHECK(whole.land == contact.land && whole.coast_dist_m == contact.coast_dist_m &&
+                      whole.ground_y == contact.ground_y && whole.bottom_y == contact.bottom_y &&
+                      whole.nx == contact.nx && whole.ny == contact.ny && whole.nz == contact.nz);
+            }
+        }
         const auto same_quantized_field = [](const auto& a, const auto& b) {
             return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](float before, float after) {
                 constexpr double scale = ContinuousLake::access_archive_scale;
