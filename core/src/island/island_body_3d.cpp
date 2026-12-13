@@ -4740,7 +4740,9 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
             const double step_s = (i > 0) ? std::max(1.0, st.s_m - rc.stations[i - 1].s_m) : 15.0;
             const double backwater_len = std::max(45.0, 1.8 * st.d_max_m / std::max(0.0015, st.slope));
             const double decay = std::clamp(-std::expm1(-step_s / backwater_len), 0.04, 0.45);
-            down_stage = rc.into_lake >= 0 || joined || free_outlet || (source && !rc.is_ephemeral && dam < 0)
+            // 自由排向岛缘的常流河也受下一站实水面顶托。衰减的是人工壅水
+            // 的附加影响，不能让同一深潭的上游水位反低于下游。
+            down_stage = rc.into_lake >= 0 || joined || free_outlet || (!rc.is_ephemeral && dam < 0)
                 ? stage : stage - std::max(0.0, stage - stage_local) * decay;
 
             const double d_max = std::max(0.0, state.reach_stage_m[r][i] - st.z_thalweg);
