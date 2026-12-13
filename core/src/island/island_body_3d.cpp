@@ -1045,6 +1045,7 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
 
     IslandBody3D body;
     body.subsurface_network = cfg.get("surface.subsurface_network", 0.) > 0.;
+    body.solution_bed = body.subsurface_network;
     body.alluvial_banks = body.subsurface_network || cfg.get("surface.alluvial_banks", 0.) > 0.;
     body.seed = g.inp.seed;
     body.node_id = g.inp.node;
@@ -1731,6 +1732,21 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         }
     };
 
+    // 河网按成湖前含沙水流可能打通的排水路径编号。与真实清水切槛分开，
+    // 避免仅因清水下切减弱而重排汇流关系、跨谷挪动历史测站。
+    std::vector<float> route_cut(n_ctrl), sediment(n_ctrl);
+    auto incise = [&](std::vector<float>& cut, int cur, double target_spill) {
+        double march_m = 0.;
+        for (int step = 0; step < 84 && cur >= 0; ++step) {
+            const double desired_y = target_spill - .001 * march_m;
+            if (step > 4 && hh[cur] < desired_y - 1.2) break;
+            stamp_ctrl_max(cut, hx[cur], hz[cur], std::max(0., hh[cur] - desired_y) * 1.18, 2);
+            const int next = recv[cur];
+            if (next < 0 || next == cur) break;
+            march_m += std::hypot(hx[next] - hx[cur], hz[next] - hz[cur]);
+            cur = next;
+        }
+    };
     for (const auto& rb : raw_basins) {
         const double area_m2 = double(rb.cells.size()) * hex_cell_area_m2;
         const double depth_m = rb.spill_y - rb.min_y;
@@ -1747,79 +1763,86 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             continue;
         }
 
-        // 大型天然湖盆：溢流河道按流功率切低鞍部溢口（Ω ∝ Q^0.40），跨 2 格宽度平滑下切抵消 100m B 样条核衰减
-        const double sill_incision_m = std::clamp(1.46 * std::pow(std::max(0.03, q_in_m3s), 0.40), 0.22, 0.72 * depth_m);
+        // 沉沙后的清水切槛受抗蚀岩性和洼深双重约束。功率律给潜在下切，
+        // tanh 将下切连续限制在硬岩 15%、软岩 25% 及有限的风化皮厚度内。
+        const double resist = hlith[out_cell] == LI_LIME || hlith[out_cell] == LI_GABBRO ? 1. : 0.;
+        const double incision_limit = std::min((.25 - .10 * resist) * depth_m, 2. - resist);
+        const double potential = (1.46 - .75 * resist) * std::pow(q_in_m3s, .40);
+        const double sill_incision_m = incision_limit * std::tanh(potential / incision_limit);
         const double target_spill = rb.spill_y - sill_incision_m;
 
-        if (out_cell >= 0) {
-            int32_t cur = out_cell;
-            double march_m = 0.0;
-            for (int step = 0; step < 84 && cur >= 0; ++step) {
-                const double desired_y = target_spill - 0.0010 * march_m;
-                if (step > 4 && hh[cur] < desired_y - 1.2) break;
-                const double carve = std::max(0.0, hh[cur] - desired_y) * 1.18;
-                stamp_ctrl_max(ctrl_sill_carve, hx[cur], hz[cur], carve, 2);
-                const int32_t nxt = recv[cur];
-                if (nxt < 0 || nxt == cur) break;
-                march_m += std::hypot(hx[nxt] - hx[cur], hz[nxt] - hz[cur]);
-                cur = nxt;
-            }
-        }
+        // 只作路由势。清水期地表不使用输沙期的冲刷深度。
+        const double transport = std::clamp(1.46 * std::pow(std::max(.03, q_in_m3s), .40), .22, .72 * depth_m);
+        incise(route_cut, out_cell, rb.spill_y - transport);
+        incise(ctrl_sill_carve, out_cell, target_spill);
 
-        // 超深构造裂陷湖底经长期悬沙平铺沉积（最大静水深控制在 ~9.2 m 以内，绝不压出圆形假坑）
-        const double floor_cap = target_spill - 9.2;
-        for (int32_t cidx : rb.cells) {
-            if (hh[cidx] < floor_cap) {
-                stamp_ctrl_max(ctrl_fill_add, hx[cidx], hz[cidx], (floor_cap - hh[cidx]) * 1.08, 1);
-            }
+        // 供沙按集水面积折算为面负荷。以径流通量代表搬运能力，
+        // 土层供给和剩余洼深双重限幅，优先落在有汇流的入湖缓坡。
+        const double load = hq_yr_m3[out_cell] / area_m2;
+        const double deposit = std::min(.12 * depth_m, .45 * load / (load + 100.));
+        for (int32_t k : rb.cells) {
+            const double delta = std::sqrt(hq_yr_m3[k] / hq_yr_m3[out_cell]);
+            const double depth = std::max(0., target_spill - hh[k]);
+            const double amount = deposit * (.15 + .85 * std::min(1., delta) * (1. - depth / depth_m));
+            stamp_ctrl_max(sediment, hx[k], hz[k], std::min(.2 * depth, amount), 1);
         }
     }
 
-    // 先平滑冲积填洼，再施加已带平滑核权重的溢口鞍部下切，使 B 样条鞍部高程精确落到 target_spill
-    for (size_t lk = 0; lk < n_ctrl; ++lk) {
-        if (!land_mask[lk]) continue;
-        if (ctrl_fill_add[lk] > 0.0f) {
-            body.ctrl_soil_m[lk] += ctrl_fill_add[lk];
-            body.ctrl_alluvium_m[lk] = std::max(body.ctrl_alluvium_m[lk], ctrl_fill_add[lk]);
-        }
-    }
-    smooth_control_field(body.ctrl_soil_m, land_mask, body.rows, body.cols, 1);
-    smooth_control_field(body.ctrl_alluvium_m, land_mask, body.rows, body.cols, 1);
-
-    for (size_t lk = 0; lk < n_ctrl; ++lk) {
-        if (!land_mask[lk] || ctrl_sill_carve[lk] <= 0.0f) continue;
-        const double sk = body.ctrl_skel_top_m[lk] + 2.0;
-        double remain = ctrl_sill_carve[lk];
-        const double soil_take = std::min(double(body.ctrl_soil_m[lk]), remain * 0.50);
-        body.ctrl_soil_m[lk] = float(std::max(0.0, double(body.ctrl_soil_m[lk]) - soil_take));
-        remain -= soil_take;
-        body.ctrl_rock_m[lk] = float(std::max(sk, double(body.ctrl_rock_m[lk]) - remain));
-    }
-    // 再次执行陡坡重力休止角剥离，防止平滑核把邻格残积土重新抹回 >16° 的硬岩陡崖控制点
-    for (int r = 0; r < body.rows; ++r) {
-        for (int c = 0; c < body.cols; ++c) {
-            const size_t lk = size_t(r) * body.cols + c;
+    auto shape_controls = [&](const std::vector<float>& cuts, bool depositing) {
+        // 平滑沉积，未受沉积影响的湖底保留平滑前低点。
+        const auto soil_before = body.ctrl_soil_m;
+        for (size_t lk = 0; lk < n_ctrl; ++lk) {
             if (!land_mask[lk]) continue;
-            const int c0 = std::max(0, c - 1), c1 = std::min(body.cols - 1, c + 1);
-            const int r0 = std::max(0, r - 1), r1 = std::min(body.rows - 1, r + 1);
-            const double rx = (body.ctrl_rock_m[size_t(r) * body.cols + c1] - body.ctrl_rock_m[size_t(r) * body.cols + c0]) /
-                              (std::max(1, c1 - c0) * body.spacing_m);
-            const double rz = (body.ctrl_rock_m[size_t(r1) * body.cols + c] - body.ctrl_rock_m[size_t(r0) * body.cols + c]) /
-                              (std::max(1, r1 - r0) * body.spacing_m);
-            const double r_slope = std::hypot(rx, rz);
-            const double strip2 = 1.0 - smoothstep3((r_slope - 0.16) / 0.15);
-            body.ctrl_soil_m[lk] = float(std::min(double(body.ctrl_soil_m[lk]), 4.2 * strip2));
+            if (depositing) ctrl_fill_add[lk] = std::max(ctrl_fill_add[lk], sediment[lk]);
+            if (ctrl_fill_add[lk] > 0.0f) {
+                body.ctrl_soil_m[lk] += ctrl_fill_add[lk];
+                body.ctrl_alluvium_m[lk] = std::max(body.ctrl_alluvium_m[lk], ctrl_fill_add[lk]);
+            }
         }
-    }
-    extrapolate_outside_mask(body.ctrl_rock_m, land_mask, body.rows, body.cols, 3);
-    extrapolate_outside_mask(body.ctrl_soil_m, land_mask, body.rows, body.cols, 3);
-    extrapolate_outside_mask(body.ctrl_alluvium_m, land_mask, body.rows, body.cols, 3);
+        smooth_control_field(body.ctrl_soil_m, land_mask, body.rows, body.cols, 1);
+        smooth_control_field(body.ctrl_alluvium_m, land_mask, body.rows, body.cols, 1);
 
-    // 阶段 3B：在鞍部下切与微坑淤平后的真实连续曲面上重新采样并提取非凸成因湖盆（地表零人工圆碗盖印！）
+        for (size_t lk = 0; lk < n_ctrl; ++lk) {
+            if (depositing && sediment[lk] > 0.)
+                body.ctrl_soil_m[lk] = std::min(body.ctrl_soil_m[lk], soil_before[lk] + ctrl_fill_add[lk]);
+            if (!land_mask[lk] || cuts[lk] <= 0.0f) continue;
+            const double sk = body.ctrl_skel_top_m[lk] + 2.0;
+            double remain = cuts[lk];
+            const double soil_take = std::min(double(body.ctrl_soil_m[lk]), remain * 0.50);
+            body.ctrl_soil_m[lk] = float(std::max(0.0, double(body.ctrl_soil_m[lk]) - soil_take));
+            remain -= soil_take;
+            body.ctrl_rock_m[lk] = float(std::max(sk, double(body.ctrl_rock_m[lk]) - remain));
+        }
+        // 再次执行陡坡重力休止角剥离，防止平滑核把邻格残积土重新抹回 >16° 的硬岩陡崖控制点
+        for (int r = 0; r < body.rows; ++r) {
+            for (int c = 0; c < body.cols; ++c) {
+                const size_t lk = size_t(r) * body.cols + c;
+                if (!land_mask[lk]) continue;
+                const int c0 = std::max(0, c - 1), c1 = std::min(body.cols - 1, c + 1);
+                const int r0 = std::max(0, r - 1), r1 = std::min(body.rows - 1, r + 1);
+                const double rx = (body.ctrl_rock_m[size_t(r) * body.cols + c1] - body.ctrl_rock_m[size_t(r) * body.cols + c0]) /
+                                  (std::max(1, c1 - c0) * body.spacing_m);
+                const double rz = (body.ctrl_rock_m[size_t(r1) * body.cols + c] - body.ctrl_rock_m[size_t(r0) * body.cols + c]) /
+                                  (std::max(1, r1 - r0) * body.spacing_m);
+                const double r_slope = std::hypot(rx, rz);
+                const double strip2 = 1.0 - smoothstep3((r_slope - 0.16) / 0.15);
+                body.ctrl_soil_m[lk] = float(std::min(double(body.ctrl_soil_m[lk]), 4.2 * strip2));
+            }
+        }
+        extrapolate_outside_mask(body.ctrl_rock_m, land_mask, body.rows, body.cols, 3);
+        extrapolate_outside_mask(body.ctrl_soil_m, land_mask, body.rows, body.cols, 3);
+        extrapolate_outside_mask(body.ctrl_alluvium_m, land_mask, body.rows, body.cols, 3);
+    };
+    auto pre_rock = body.ctrl_rock_m, pre_soil = body.ctrl_soil_m, pre_cover = body.ctrl_alluvium_m;
+    shape_controls(route_cut, false);
     for (size_t k = 0; k < htotal; ++k) {
         if (hland[k]) hh[k] = eval_macro_ground(hx[k], hz[k]);
     }
     run_priority_flood_and_basins(0.12);
+    body.ctrl_rock_m.swap(pre_rock);
+    body.ctrl_soil_m.swap(pre_soil);
+    body.ctrl_alluvium_m.swap(pre_cover);
+    shape_controls(ctrl_sill_carve, true);
 
     std::vector<int32_t> cell_lake_id(htotal, -1);
     std::vector<int32_t> lake_outlet_cells;
@@ -1853,7 +1876,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
 
         ContinuousLake lake;
         lake.id = int(body.lakes.size());
-        lake.spill_m = std::floor(rb.spill_y * 100.0) / 100.0;
+        const double lift = eval_macro_ground(hx[out_cell], hz[out_cell]) - hh[out_cell];
+        lake.spill_m = std::floor((rb.spill_y + lift) * 100.0) / 100.0;
         lake.floor_m = rb.min_y;
         lake.west = 1e18; lake.east = -1e18; lake.north = 1e18; lake.south = -1e18;
         double sx = 0.0, sz = 0.0, wsum = 0.0;
@@ -1877,7 +1901,6 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         lake.total_area_km2 = catch_km2;
         lake.direct_area_km2 = std::max(area_m2 * 1e-6, 0.25 * catch_km2);
         lake.mean_inflow_m3s = q_in_m3s;
-        lake.outlet_width_m = std::clamp(4.2 * std::pow(std::max(0.05, q_in_m3s), 0.45), 4.0, 26.0);
         lake.max_area_m2 = area_m2;
 
         const double grid_step = bounded_lake_grid_step(lake.east - lake.west + 720.0,
@@ -1938,6 +1961,27 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
             lake.south = std::max(lake.south, q[1]);
         }
         trace_lake_basin(lake, grid, frontier, drainage, eval_macro_ground);
+        // 沿鞍顶最小曲率方向的法线量横断面。候选方向中谷肩抬升最快者为横向。
+        // 超出两倍造床宽的漫滩不视作全流速断面，按堰流的 h^(3/2) 折算有效宽。
+        const double channel = bankfull_width(q_in_m3s * kBankfullMult, 1.);
+        const auto bed = [&](double a, double n) {
+            return eval_macro_ground(lake.outlet_x + n * std::cos(a), lake.outlet_z + n * std::sin(a));
+        };
+        double angle = 0., rise = -1.e30;
+        for (int j = 0; j < 16; ++j) {
+            const double a = j * kPi / 16.;
+            const double y = bed(a, channel) + bed(a, -channel);
+            if (y > rise) { rise = y; angle = a; }
+        }
+        double effective = 0.;
+        for (double sign : {-1., 1.}) {
+            for (double n = .25; n < channel; n += .5) {
+                const double r = std::clamp(1. - (bed(angle, sign*n) - lake.spill_m) / .4, 0., 1.);
+                if (r == 0.) break;
+                effective += .5 * r * std::sqrt(r);
+            }
+        }
+        lake.outlet_width_m = std::max(channel, effective);
         lake.west -= 96.0; lake.east += 96.0;
         lake.north -= 96.0; lake.south += 96.0;
 
@@ -3804,6 +3848,17 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
             }
         }
 
+        if (solution_bed && !bkt.lake_cores.empty()) {
+            double tx, tz;
+            const Field top(patch.eval(local_ctrl_strat_top_m, spacing_m, &tx, &tz));
+            const auto cut = banks::solution_depth(strat, Field(top.v, tx, tz), uncarved,
+                Field(soil_base, sgx, sgz), out.skel_top_y, world_x, world_z, bkt.lake_cores, lakes);
+            uncarved = uncarved - cut;
+            ground_y = uncarved.v;
+            gx = uncarved.x;
+            gz = uncarved.z;
+            rock_y -= cut.v;
+        }
         double best_dist = 1e18;
         const double uncut_ground = ground_y;
         const double uncut_rock = rock_y;
@@ -5111,7 +5166,7 @@ std::vector<uint8_t> IslandBody3D::serialize_zib1(bool paged) const {
     }
 
     if (!lakes.empty()) {
-        pod_write(payload, ContinuousLake::packed_lake_cache_archive_tag);
+        pod_write(payload, solution_bed ? ContinuousLake::solution_cache_tag : ContinuousLake::packed_lake_cache_archive_tag);
         auto write_grid = [&](const auto& grid, size_t size) {
             const auto r = uint32_t(grid.rows), c = uint32_t(grid.cols);
             if (!ContinuousLake::valid_grid_dimensions(r, c) || uint64_t(r) * c != size ||
@@ -5395,7 +5450,8 @@ IslandBody3D IslandBody3D::decode_records(const std::vector<uint8_t>& payload, u
     bool has_lake_cache = false;
     if (pos < n) {
         const auto tag = pod_read<uint32_t>(p, n, pos);
-        const bool packed_cache = tag == ContinuousLake::packed_lake_cache_archive_tag;
+        body.solution_bed = tag == ContinuousLake::solution_cache_tag;
+        const bool packed_cache = body.solution_bed || tag == ContinuousLake::packed_lake_cache_archive_tag;
         has_lake_cache = packed_cache || tag == ContinuousLake::lake_cache_archive_tag;
         if (!has_lake_cache && tag != ContinuousLake::basin_archive_tag)
             throw std::invalid_argument("ZIB1 湖盆拓扑记录标记无效");

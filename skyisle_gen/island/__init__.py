@@ -17,7 +17,7 @@ import numpy as np
 from ..config import CONFIG_DIR, _deep_merge, apply_sets
 
 ISLAND_STREAM = 21   # 与十步管线的流号 1–10 错开
-ISLAND_VERSION = "20"  # ZIB1 河口水下延拓、实床库容和溢流断面。
+ISLAND_VERSION = "21"  # 清流溢口、湖底溶蚀及复合河槽。
                      # 9 = 连续河段水沙试验及独立材料输出；默认河槽算法不变。
                      # 2 = 水位面（B+A，四点四十九）：流向按潜水面、泉线分弥散渗出 / 泉 / 崖瀑、terrain.npz 多 wt_m / wt_depth_m
                      # 3 = 河宽口径分开（四点五十）：rivers.json 的 w_bf_m / d_bf_m 改成真平岸（代 q_bf）、新增 w_mean_m / d_mean_m；

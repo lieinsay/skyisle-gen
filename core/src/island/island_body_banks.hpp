@@ -28,6 +28,49 @@ inline Field length(Field a,Field b) {
     const double d=std::hypot(a.v,b.v);
     return d>0. ? Field{d,(a.v*a.x+b.v*b.x)/d,(a.v*a.z+b.v*b.z)/d} : Field{};
 }
+// 湖水更新和下伏隔水层共同限制的碳酸盐溶蚀。只取成湖后已连通的低点
+// 的连续支撑，离岸以原始淹深控制。支撑半径略大于核心间距，重叠处不叠加侵蚀。
+inline Field solution_depth(const StratRec& s, Field top, Field surface, Field soil, double skeleton,
+                            Field x, Field z, const std::vector<uint64_t>& codes,
+                            const std::vector<ContinuousLake>& lakes) {
+    const Field rock = surface - soil;
+    if (!s.on || s.bed_marl <= 0. || s.bed_lime <= 0. || s.scale <= 0. ||
+        lith_at(rock.v, top.v, skeleton, s) != LI_LIME) return {};
+    const Field d = (top - rock) / s.scale;
+    const double period = s.bed_lime + s.bed_marl;
+    const double cycle = std::floor((std::max(s.t_cap, d.v) - s.t_cap + s.bed_phase) / period);
+    double base = s.t_cap - s.bed_phase + cycle * period + s.bed_lime;
+    if (d.v < s.t_cap && base <= s.t_cap) base = s.t_cap;
+    // 岛缘可能在首层泥灰岩前已被骨架截去，末层也可能直接接辉长岩。
+    // 此时只有细粒湖泥连续封底的悬栖湖允许溶蚀，不能把岩层凭空延伸。
+    const bool marl = base < s.t_sed && top.v - base*s.scale > skeleton;
+    const Field seal = marl ? Field(1.) : smooth((soil - .25) / .65);
+    const Field limit = max(skeleton, top - std::min(base, s.t_sed)*s.scale);
+    const Field available = max(0., rock - limit - 2.);
+    Field result, coverage;
+    int last = -1;
+    for (const auto code : codes) {
+        const int id = int(code >> 32);
+        const auto& lake = lakes[id];
+        if (surface.v >= lake.spill_m) continue;
+        const auto& c = lake.core_pts[uint32_t(code)];
+        const Field dx = x-c[0], dz = z-c[1];
+        const Field r2 = dx*dx + dz*dz;
+        if (r2.v >= 80.*80.) continue;
+        if (id != last) { last = id; coverage = {}; }
+        coverage = coverage + (1.-coverage) * (1.-smooth((r2 - 32.*32.) / (80.*80.-32.*32.)));
+        // 在 20 万年的成谷时间窗，按有效交换水柱每年最多 1 m、净携带
+        // 60 mg/L、灰岩密度 2700 kg/m³ 估算上限。滞水湖由更新量限制。
+        const double area = lake.core_pts.size() * 56.*56.;
+        const double flushing = lake.mean_inflow_m3s * (336.*86400.) / area;
+        const double corrosion = 200000. * .060 / 2700. * flushing / (flushing + 4.);
+        const Field inundation = lake.spill_m - surface;
+        const Field potential = seal * coverage * corrosion * smooth(inundation / 1.25);
+        result = max(result, min(available, potential));
+    }
+    return result;
+}
+
 inline Field ramp(Field width,Field mean) {return clamp(mean/max(.01,width),.01,.20);}
 inline Field shape(Field u,Field r) {
     if (u.v>=r.v && u.v<=1.-r.v) return (u-.5*r)/(1.-r);

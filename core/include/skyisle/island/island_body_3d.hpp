@@ -137,6 +137,7 @@ struct ContinuousLake {
     static constexpr uint32_t basin_archive_tag = 0x314d424c; // LBM1
     static constexpr uint32_t lake_cache_archive_tag = 0x324d424c; // LBM2，旧浮点缓存
     static constexpr uint32_t packed_lake_cache_archive_tag = 0x334d424c; // LBM3
+    static constexpr uint32_t solution_cache_tag = 0x344d424c; // LBM4，同布局，含水下溶蚀的实床
     static constexpr double access_archive_scale = 2000.0;
     static constexpr uint64_t max_grid_cells = 500'000;
     static bool valid_grid_dimensions(uint32_t rows, uint32_t cols) {
@@ -540,6 +541,7 @@ class IslandBody3D {
 public:
     static constexpr double CHUNK_SIZE_M = 256.0;
     // ZIB1 v3 与 v2 共用压缩布局，按版本选择连续场；旧档不改变床面。
+    bool solution_bed = false;
     bool alluvial_banks = false;
     bool subsurface_network = false; // ZIB1 v4，仅独立样板显式开启
 

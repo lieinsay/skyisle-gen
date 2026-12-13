@@ -84,6 +84,14 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
                 !outside_lake_basin(lk, west + (k % cols) * step, north + (k / cols) * step)) start = k;
         }
     }
+    if (!lk.basin.exterior.empty()) {
+        // 溶蚀后的最低点可能已离开宏观地形低点。以蓄水核心的实床为起点，
+        // 不把下泄谷误计为死库容。
+        for (const auto& cp : lk.core_pts) {
+            const int k = cell(cp);
+            if (bed_at(k) < bed_at(start) && !outside_lake_basin(lk, cp[0], cp[1])) start = k;
+        }
+    }
     using Entry = std::pair<double, int>;
     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> queue;
     queue.push({head[start] = crest[start] = bed_at(start), start});
@@ -127,6 +135,9 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
     // 用最终岩土床与连通门槛在同一支撑面积上重积分各档库容。
     // 无盆地掩码的局部试件保留调用者给定的曲线。
     if (!lk.basin.exterior.empty() && lk.level_curve_m[7] == lk.spill_m) {
+        lk.floor_m = head[start];
+        for (int j = 0; j < 7; ++j)
+            lk.level_curve_m[j] = lk.floor_m + (lk.spill_m - lk.floor_m) * (j / 7.);
         std::array<double, 9> area{}, volume{};
         for (size_t i = 0; i < head.size(); ++i) {
             if (head[i] > lk.level_curve_m.back() || head[i] > crest[i] + 1.e-9) continue;

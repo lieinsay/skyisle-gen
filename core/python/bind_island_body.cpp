@@ -829,6 +829,8 @@ void bind_island_body(nb::module_& m) {
                 ld["spill_m"] = lk.spill_m;
                 ld["out_reach"] = lk.out_reach;
                 ld["outlet_crest_s_m"] = lk.outlet_crest_s_m;
+                ld["outlet_width_m"] = lk.outlet_width_m;
+                ld["mean_inflow_m3s"] = lk.mean_inflow_m3s;
                 ld["level_curve_m"] = lk.level_curve_m;
                 ld["area_curve_m2"] = lk.area_curve_m2;
                 ld["vol_curve_m3"] = lk.vol_curve_m3;
