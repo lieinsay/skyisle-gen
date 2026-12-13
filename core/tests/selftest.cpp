@@ -1790,6 +1790,24 @@ int main() try {
         CHECK(outlet.evaluate_continuous_water(208.0, 224.0, approach, unrelated) ==
               outlet.evaluate_continuous_water(208.0, 224.0, approach, natural));
 
+        // 同水位时，动水权重只受相对鞍顶的沿程和横向位置控制。
+        natural.lake_stage_m = {103.};
+        natural.lake_volume_m3 = {100.};
+        outlet.lakes[0].outlet_width_m = 10.;
+        auto weight = [&](double along, double cross) {
+            auto p = approach;
+            p.reach_id = 0;
+            p.reach_s_m = outlet.lakes[0].outlet_crest_s_m + along;
+            p.reach_n_m = cross;
+            double w = -1.;
+            outlet.evaluate_continuous_water(208., 224., p, natural, nullptr,
+                std::numeric_limits<double>::quiet_NaN(), false, nullptr, &w);
+            return w;
+        };
+        CHECK(weight(-2., 0.) == 0. && weight(0., 0.) == 0. && weight(.001, 0.) < 1.e-7);
+        CHECK(std::abs(weight(10., 0.) - .5) < 1.e-9 && weight(20., 5.) == 1.);
+        CHECK(weight(10., 5.) < weight(10., 0.) && weight(10., 5.) == weight(10., -5.));
+
         auto bend = body;
         auto& u = bend.reaches[0].stations;
         u.resize(4);

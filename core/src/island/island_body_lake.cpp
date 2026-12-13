@@ -44,7 +44,7 @@ double lake_access_head(const ContinuousLake& lk, double head, double crest, dou
     return std::max(head, bed);
 }
 
-void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::function<double(double, double)>& ground) {
+void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::function<double(double, double)>& ground, bool continuous) {
     constexpr double margin = 96.0;
     const double width = lk.east - lk.west + 2.0 * margin;
     const double height = lk.south - lk.north + 2.0 * margin;
@@ -117,7 +117,19 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
                 // 下切的传播边恢复控制值，局部射线只读实床，不把外侧标签当作堤岸。
                 const double control = exterior && height < next_crest - .03
                     ? std::max(lk.spill_m, next_crest) : next_crest;
-                next = lake_access_head(lk, next, control, height, exterior);
+                if (continuous) {
+                    // 升坡只需越过实床。向外坡排泄后，势能转成动能，递推
+                    // 通过实床鞍顶所需的上游水头。外域标号本身没有高度。
+                    // 坡降损失之外，越槛水在无槽外坡作薄层漫流，其能坡取
+                    // 槛上可用水头在收缩段上的平均比降。沿路径累计，不能跨越邻谷。
+                    const double drop = exterior ? std::max(0., control-height) : 0.;
+                    const double run = std::clamp(2.*lk.outlet_width_m, 15., 40.);
+                    const double loss = (lk.level_curve_m.back()-lk.spill_m) * step / (edge_steps * run);
+                    next = std::max(next, height);
+                    if (exterior) next = std::max(next + loss, control + drop);
+                } else {
+                    next = lake_access_head(lk, next, control, height, exterior);
+                }
                 next_crest = std::max(next_crest, height);
                 if (next >= head[j]) return;
             }
@@ -131,6 +143,18 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
         if (c + 1 < cols) visit(k + 1);
         if (r > 0) visit(k - cols);
         if (r + 1 < rows) visit(k + cols);
+    }
+    // 粗格边缘的分水线有半格定位不确定度。跨越分水线的高水支撑
+    // 只承接过槛余头，不能以整格静水同时计入相邻湖的库容。
+    if (continuous && !lk.basin.exterior.empty()) {
+        const double d = .5 * lk.basin.step;
+        for (size_t i = 0; i < head.size(); ++i) {
+            if (head[i] < lk.spill_m || head[i] > lk.natural_flood_ceiling_m()) continue;
+            const double x = west + (i % cols) * step, z = north + (i / cols) * step;
+            if (outside_lake_basin(lk,x-d,z-d) || outside_lake_basin(lk,x+d,z-d) ||
+                outside_lake_basin(lk,x-d,z+d) || outside_lake_basin(lk,x+d,z+d))
+                crest[i] = std::min(crest[i], lk.spill_m);
+        }
     }
     // 用最终岩土床与连通门槛在同一支撑面积上重积分各档库容。
     // 无盆地掩码的局部试件保留调用者给定的曲线。
@@ -175,7 +199,7 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
         access.spill_loss[i] = std::isfinite(head[i]) ? float(std::max(0.0, head[i] - crest[i])) : 0.0f;
         // 洪水触及分水鞍带时，外坡与跨分水岭的格元只传递超过溢口的动水余头。
         // 用格元支撑的四角辨认跨脊单元，避免相邻两张原点不同的盆地格重复蓄积。
-        if (!lk.basin.exterior.empty() && head[i] > lk.spill_m && head[i] <= lk.natural_flood_ceiling_m()) {
+        if (!continuous && !lk.basin.exterior.empty() && head[i] > lk.spill_m && head[i] <= lk.natural_flood_ceiling_m()) {
             const double x = west + (i % cols) * step, z = north + (i / cols) * step;
             const double d = .5 * lk.basin.step;
             if (outside_lake_basin(lk,x-d,z-d) || outside_lake_basin(lk,x+d,z-d) ||
@@ -203,24 +227,6 @@ double sample_lake_access(const ContinuousLake& lk, double x, double z) {
 
 double sample_lake_spill_loss(const ContinuousLake& lk, double x, double z) {
     return sample_field(lk, lk.access.spill_loss, x, z, 0.0);
-}
-
-// 对第一圈越槛水头作一格支撑扩展，再用双线性形函数与静水解衔接。
-// 仅在外泄谷和鞍部附近启用，湖湾不受离散岸线影响。
-double spill_fraction(const ContinuousLake& lk, double x, double z) {
-    const auto& a = lk.access;
-    const double u = (x - a.west) / a.step, v = (z - a.north) / a.step;
-    if (u < 1 || v < 1 || u >= a.cols - 2 || v >= a.rows - 2) return 0.;
-    const int c = int(u), r = int(v);
-    auto near = [&](int i, int j) {
-        for (int y = j - 1; y <= j + 1; ++y) for (int x = i - 1; x <= i + 1; ++x) {
-            const size_t k = size_t(y) * a.cols + x;
-            if (a.spill_loss[k] > 0.) return 1.;
-        }
-        return 0.;
-    };
-    const double f = u - c, g = v - r;
-    return (1.-g) * ((1.-f)*near(c,r) + f*near(c+1,r)) + g*((1.-f)*near(c,r+1) + f*near(c+1,r+1));
 }
 
 static double smoothstep(double t) {
@@ -403,7 +409,8 @@ void trace_lake_basin(ContinuousLake& lake, const LakeFloorGrid& grid, const std
     std::vector<uint8_t> drain(cost.size(), 0);
     for (int k = 0; k < int(cost.size()); ++k) {
         const int r = k / grid.cols, c = k % grid.cols;
-        if (r && r + 1 < grid.rows && c && c + 1 < grid.cols && drainage[k] != LakeDrainage::ocean) continue;
+        if (r && r + 1 < grid.rows && c && c + 1 < grid.cols && drainage[k] != LakeDrainage::ocean &&
+            drainage[k] != LakeDrainage::neighbor) continue;
         if (grid.ground[k] >= lake.spill_m) continue;
         drain[k] = 1;
         queue.push({cost[k] = grid.ground[k], k});

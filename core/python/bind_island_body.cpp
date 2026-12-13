@@ -565,27 +565,37 @@ void bind_island_body(nb::module_& m) {
             return d;
         }, "x"_a, "z"_a, "water"_a, "query_bed_y"_a = std::numeric_limits<double>::quiet_NaN())
         // 同一实床、同一水情，独立量取河槽下切和合成前的湖面，不能按合成后的水体标签筛掉水墙。
-        .def("survey_shores", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water) {
+        .def("survey_shores", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water, bool dynamic) {
             if (points.shape(1) != 2) throw std::invalid_argument("expected x,z pairs");
             const size_t count = points.shape(0);
-            std::vector<double> rows(count * 7);
+            const size_t stride = dynamic ? 10 : 7;
+            std::vector<double> rows(count * stride);
             {
                 nb::gil_scoped_release release;
                 for (size_t i = 0; i < count; ++i) {
                     const double x = points(i, 0), z = points(i, 1);
                     if (!std::isfinite(x) || !std::isfinite(z)) throw std::invalid_argument("nonfinite survey point");
-                    const auto s = self.sample_surface(x, z);
+                    const auto s = dynamic ? self.sample_hydraulic_surface(x, z) : self.sample_surface(x, z);
+                    double current = 1.;
                     int32_t lake = -1;
                     int flooded = 0;
                     const auto w = self.evaluate_continuous_water(x, z, s, water, &lake,
-                        std::numeric_limits<double>::quiet_NaN(), false, &flooded);
-                    double* row = rows.data() + i * 7;
+                        std::numeric_limits<double>::quiet_NaN(), false, &flooded, &current);
+                    double* row = rows.data() + i * stride;
                     row[0] = s.ground_y; row[1] = s.slope_deg; row[2] = s.reach_id;
                     row[3] = w.first; row[4] = w.second; row[5] = lake; row[6] = flooded;
+                    if (dynamic) {
+                        row[7] = s.reach_s_m; row[8] = s.reach_n_m; row[9] = current;
+                    }
                 }
             }
-            return to_np(std::move(rows), {count, 7});
-        }, "points"_a, "water"_a)
+            return to_np(std::move(rows), {count, stride});
+        }, "points"_a, "water"_a, "dynamic"_a = false)
+        .def("undiverted_moment", [](const IslandBody3D& self, nb::dict forcing, int day, double seconds) {
+            auto control = self;
+            for (auto& r : control.reaches) r.into_cavity = r.from_cavity = -1;
+            return control.solve_water_moment(parse_weather_dict(forcing), day, seconds);
+        })
         .def("survey_water", [](const IslandBody3D& self, ArrD2 points, const WaterMomentState& water) {
             if (points.shape(1) != 2) throw std::invalid_argument("expected x,z pairs");
             const size_t count = points.shape(0);

@@ -134,7 +134,7 @@ struct LakeFloorGrid {
     }
 };
 
-enum class LakeDrainage : uint8_t { ocean, exterior, catchment, depression };
+enum class LakeDrainage : uint8_t { ocean, exterior, catchment, depression, neighbor };
 
 double bounded_lake_grid_step(double width, double height, double minimum_step);
 

@@ -30,12 +30,12 @@ inline Field length(Field a,Field b) {
 }
 // 湖水更新和下伏隔水层共同限制的碳酸盐溶蚀。只取成湖后已连通的低点
 // 的连续支撑，离岸以原始淹深控制。支撑半径略大于核心间距，重叠处不叠加侵蚀。
-inline Field solution_depth(const StratRec& s, Field top, Field surface, Field soil, double skeleton,
+inline Field solution_depth(const StratRec& s, Field top, Field surface, Field soil, Field skeleton,
                             Field x, Field z, const std::vector<uint64_t>& codes,
                             const std::vector<ContinuousLake>& lakes) {
     const Field rock = surface - soil;
     if (!s.on || s.bed_marl <= 0. || s.bed_lime <= 0. || s.scale <= 0. ||
-        lith_at(rock.v, top.v, skeleton, s) != LI_LIME) return {};
+        lith_at(rock.v, top.v, skeleton.v, s) != LI_LIME) return {};
     const Field d = (top - rock) / s.scale;
     const double period = s.bed_lime + s.bed_marl;
     const double cycle = std::floor((std::max(s.t_cap, d.v) - s.t_cap + s.bed_phase) / period);
@@ -43,8 +43,11 @@ inline Field solution_depth(const StratRec& s, Field top, Field surface, Field s
     if (d.v < s.t_cap && base <= s.t_cap) base = s.t_cap;
     // 岛缘可能在首层泥灰岩前已被骨架截去，末层也可能直接接辉长岩。
     // 此时只有细粒湖泥连续封底的悬栖湖允许溶蚀，不能把岩层凭空延伸。
-    const bool marl = base < s.t_sed && top.v - base*s.scale > skeleton;
-    const Field seal = marl ? Field(1.) : smooth((soil - .25) / .65);
+    // 层顶初露时沿厚度逐渐起效。灰岩帽与首层灰岩贯通时不重复衰减。
+    const double roof = base - s.bed_lime;
+    const Field exposure = roof <= s.t_cap ? Field(1.) : smooth((d - roof) * s.scale / 1.5);
+    const Field marl = base < s.t_sed ? smooth((top - base*s.scale - skeleton) / 2.) : Field{};
+    const Field seal = exposure * (marl + (1.-marl)*smooth((soil - .25) / .65));
     const Field limit = max(skeleton, top - std::min(base, s.t_sed)*s.scale);
     const Field available = max(0., rock - limit - 2.);
     Field result, coverage;
@@ -191,15 +194,23 @@ inline Profile profile(const RiverStation &a,const RiverStation &b,Field f,Field
     return p;
 }
 
-inline Field mouth(const Profile &p,Field n,Field side,Field grad) {
+inline Field mouth(const Profile &p,Field n,Field side,Field grad,bool compound) {
     const Field span=min(.5*side,.5*(p.flood-p.width)+10.);
     const Field r=ramp(side,p.mean),offset=.5*side*r;
     if (span.v<=3.*offset.v || abs(n).v>=span.v) return {};
     const Field slope=p.depth/(side*(1.-r)),t=n/span;
     const Field shoulder=slope*(.25*span*(1.-t)*(1.-t)-offset*smooth(.5*(1.-t)));
     const Field bound=.25*slope*(1.-3.*offset/span),roll=1.-abs(t);
+    Field correction=clamp(grad,0.-bound,bound);
+    if (compound) {
+        // 三角洲的冲淤扇向两肩展宽时，随断面坡降平缓过渡。
+        // 只在扇缘滚降区抵消横向母床偏斜，保留两侧谷壁与硬岩。
+        const Field grade=slope*(.5-.75*offset/span);
+        const Field apron=clamp(grade,.040,.045);
+        correction=clamp(grad+grade-apron,0.-.48*slope,.48*slope);
+    }
     const Field original=n.v<0. ? p.depth*(1.-shape(1.+n/side,r)) : Field{};
-    return smooth((span-3.*offset)/offset)*(shoulder+clamp(grad,0.-bound,bound)*n*roll*roll-original);
+    return smooth((span-3.*offset)/offset)*(shoulder+correction*n*roll*roll-original);
 }
 
 inline Field carve(const ContinuousReach &reach,int sid,double fraction,double lateral,const RiverCurvePoint &axis,
@@ -237,7 +248,7 @@ inline Field carve(const ContinuousReach &reach,int sid,double fraction,double l
         if (p.open.v<1.) {
             const Field gradient=(dx*grade_z-dz*grade_x)/speed;
             const Field dist=side.half+(n.v<side.center.v ? side.center : 0.-side.center);
-            bed=bed-mouth(p,abs(n)-side.half,dist,n.v<0. ? 0.-gradient : gradient)*
+            bed=bed-mouth(p,abs(n)-side.half,dist,n.v<0. ? 0.-gradient : gradient,compound)*
                 (1.-p.open)*(1.-side.hard)*radial;
         }
     }
