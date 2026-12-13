@@ -569,9 +569,9 @@ void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLak
     const double crossing = j == begin || mouth.z_orig >= shore ? mouth.s_m :
         mouth.s_m - (mouth.s_m - st[j-1].s_m) * (shore - mouth.z_orig) / (st[j-1].z_orig - mouth.z_orig);
     const double width = std::max(0.1, mouth.w_bf_m);
-    const double slope = std::max(.00085, mouth.slope);
+    const double slope = std::max(kValleySlope, mouth.slope);
     // 在缓谷中允许更长的展宽段。扩散到两侧的距离还受当地漫滩及谷壁约束。
-    const double length = std::clamp(mouth.d_bf_m / slope, 6. * width, 12. * width);
+    const double length = std::clamp(mouth.d_bf_m / slope, 6. * width, 9. * width);
     // 陡河段的纵坡会压缩上游平岸漫滩，不能用它代替河口实际横坡。
     // 沿两侧法线找到首个超过造床水深的谷壁，限制可扩散范围。
     auto aperture = [&](const RiverStation& p, double full) {
@@ -600,8 +600,9 @@ void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLak
         // 沿程光顺接到三角洲前缘，进入更深的天然盆底后不再切削。
         const double floor = std::max(lake.floor_m, shore - depth + grade * std::clamp(upstream, 0., length));
         const double raw = std::min(p.z_orig, p.z_thalweg);
-        const double base = std::max(raw, floor);
-        const double profile = base + open * (floor - base);
+        // 只有三角洲展宽段才有淤积，不能用湖底高程抹平上游数公里的深泓。
+        if (open == 0.) continue;
+        const double profile = raw + open * (floor - raw);
         // 两面相交处在一个浅滩厚度内取光滑下包络，水下槽切线随天然湖底收束。
         const double band = std::max(.001, depth * .25);
         const double overlap = std::max(0., band - std::abs(profile - p.z_orig));
@@ -609,7 +610,6 @@ void settle_lake_inlet(ContinuousReach& reach, double shore, const ContinuousLak
             std::min(p.z_orig, profile) - open * overlap * overlap / (4. * band)));
         const double bed = open > 0. ? std::min(previous, target) : target;
         previous = bed;
-        if (bed == raw && open == 0.) continue;
         p.z_rock_bed += bed - p.z_thalweg;
         p.z_thalweg = bed;
         const double cut = std::max(0., p.z_orig - bed);

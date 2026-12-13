@@ -8,7 +8,10 @@
 namespace skyisle::island {
 
 // 年均来水决定成槽尺度。断面改变后的输水能力另由曼宁公式给出，不改写来水。
-constexpr double kBankfullMult = 3.25;
+// 年内造床洪峰约为平均流量的五倍。临时沟和长期曲流的迁移尺度仍用频发洪水。
+constexpr double kBankfullMult = 5.;
+constexpr double kFrequentFlood = 3.25;
+constexpr double kValleySlope = .0004;
 inline double channel_roughness(double slope) {
     return std::clamp(0.34 * std::pow(std::max(0.0008, slope), 0.36), 0.040, 0.138);
 }

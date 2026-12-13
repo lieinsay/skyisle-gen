@@ -125,7 +125,7 @@ inline Field scarp_width(const Bank &b,Field base,Field r) {
 }
 inline Field bar_toe(Field r) {return clamp(.5+2.*r,.55,.72);}
 
-inline Channel channel(const Bank &b,Field n,Field floor,Field depth,Field mean,Field flood,Field open) {
+inline Channel channel(const Bank &b,Field n,Field floor,Field depth,Field mean,Field flood,Field open,bool compound) {
     const bool positive=n.v>b.center.v;
     const Field side=max(.01,b.shoulder+(positive ? 0.-b.center : b.center));
     const Field distance=abs(n-b.center);
@@ -138,6 +138,14 @@ inline Channel channel(const Bank &b,Field n,Field floor,Field depth,Field mean,
         // 冲刷侧把落差集中到土岸或基岩能支撑的陡坎。大部分落差位于坎身，
         // 两端保留连续坡脚与坡肩。中段坡度由落差、可用宽度和材料共同限制。
         const Field base=depth/(side*(1.-r));
+        if (compound && base.v>0.) {
+            // 内槽在约六成槽宽处转入缓滩。保留平岸高、深泓及岸脚切线。
+            // 以内坡剩余的稳定坡度决定展平槽底的幅度，陡岸与尖灭河口平顺退回。
+            const Field toe=.55+.15*b.grain;
+            const Field core=clamp(u/toe);
+            const Field blend=open*(1.-b.bend)*clamp((.67-base)/.67);
+            y=y*(1.-blend*(1.-core)*(1.-core));
+        }
         if (b.outside && depth.v>0.) {
             const Field band=scarp_width(b,base,r);
             const Field steep=shape(clamp(.5+(u-.5)/band),r);
@@ -196,7 +204,7 @@ inline Field mouth(const Profile &p,Field n,Field side,Field grad) {
 
 inline Field carve(const ContinuousReach &reach,int sid,double fraction,double lateral,const RiverCurvePoint &axis,
                    Field x,Field z,Field base,Field grade_x,Field grade_z,const ContinuousLake *lake,Field relief,
-                   double &weight,double &alluvium,double &valley,uint8_t &zone) {
+                   double &weight,double &alluvium,double &valley,uint8_t &zone,bool compound=false) {
     const auto &a=reach.stations[sid],&b=reach.stations[sid+1];
     const auto ex=x.v-axis.x,ez=z.v-axis.z;
     const double den=axis.dx*axis.dx+axis.dz*axis.dz-ex*axis.ddx-ez*axis.ddz;
@@ -216,7 +224,7 @@ inline Field carve(const ContinuousReach &reach,int sid,double fraction,double l
     const auto p=profile(a,b,f,radial,lake,reach.into_lake>=0);
     const auto side=p.side(n.v>.28*p.center.v*p.width.v);
     const auto end=cap ? 1.-smooth(abs((rx*dx+rz*dz)/speed)/max(1.,.5*p.width)) : Field(1.);
-    const auto c=channel(side,n,p.floor,p.depth,p.mean,p.flood,p.open);
+    const auto c=channel(side,n,p.floor,p.depth,p.mean,p.flood,p.open,compound && !reach.is_ephemeral);
     const Field w=c.weight*end;
     weight=w.v;
     if (w.v<=0.) {valley=0.;zone=0;return base;}
