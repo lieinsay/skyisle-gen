@@ -2278,7 +2278,19 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                 surf.lake_id = vh.lake_id;
 
                 int32_t wet_lake = -1;
-                const auto [stg, sdep] = evaluate_continuous_water(x, z, surf, water, &wet_lake);
+                WaterSection source;
+                double current = 1.;
+                const auto [stg, sdep] = evaluate_continuous_water(x, z, surf, water, &wet_lake,
+                    std::numeric_limits<double>::quiet_NaN(), false, nullptr, &current, &source);
+                // 槛前引线与湖面同高，胜出的水柱可能由河段断面提供。整条河有流量
+                // 不表示这些静水顶点也是急流。按实际供水断面与湖位确定水系台类别。
+                if (wet_lake < 0 && sdep > 0. && source.reach >= 0) {
+                    const int lid = reaches[source.reach].from_lake;
+                    if (lid >= 0 && size_t(lid) < water.lake_stage_m.size() &&
+                        source.along_m <= lakes[lid].outlet_crest_s_m &&
+                        std::abs(stg - water.lake_stage_m[lid]) <= .002)
+                        wet_lake = lid;
+                }
                 VertexWaterEval ev;
                 ev.stage_m = stg;
                 ev.signed_depth_m = sdep;
@@ -2299,7 +2311,7 @@ WholeWaterFrame3D IslandBody3D::evaluate_water_view_frame(const WholeIslandBase3
                         --best_si;
                     ev.cell_id = reach_cell_base[surf.reach_id] + uint32_t(best_si);
                     const double q = water.reach_flow_m3s[surf.reach_id][best_si];
-                    if (q > 1e-4 && sdep > 0.) {
+                    if (q > 1e-4 && sdep > 0. && current > 0.) {
                         ev.kind = rc.is_ephemeral ? 3 : 1; // 1=常流河道流水，3=大雨临时起流的上游暴雨山溪
                     } else {
                         ev.kind = 0; // 暴雨漫过河岸的低平河漫滩积水或静潭归其他地表水
