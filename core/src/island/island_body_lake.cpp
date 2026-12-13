@@ -44,7 +44,58 @@ double lake_access_head(const ContinuousLake& lk, double head, double crest, dou
     return std::max(head, bed);
 }
 
-void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::function<double(double, double)>& ground, bool continuous) {
+// 16 m 的汇水标签代表成槽前的分水岭。按成槽后的河轴、漫滩及坡肩接回母床的
+// 实际范围，登记每个可达场结点的过槛里程。弯道取最近断面，槛前引线也参加竞争。
+static std::vector<double> outlet_distance(const ContinuousLake& lk, const ContinuousReach* river,
+                                           double west, double north, double step, int cols, int rows) {
+    if (!river) return {};
+    std::vector<double> distance(size_t(rows) * cols, 0.);
+    std::vector<double> nearest(distance.size(), std::numeric_limits<double>::infinity());
+    // 越槛交接包括收缩与两侧展开，至少保留两个最小收缩段。
+    const double run=std::clamp(2.*lk.outlet_width_m,30.,40.);
+    const auto& st = river->stations;
+    for (int i = 0; i + 1 < int(st.size()); ++i) {
+        const auto& a = st[i];
+        const auto& b = st[i+1];
+        const double pad = .5 * std::max(a.w_fp_m, b.w_fp_m) + 10. + 2.*step;
+        const int c0 = std::max(0, int(std::ceil((std::min(a.x,b.x)-pad-west)/step)));
+        const int c1 = std::min(cols-1, int(std::floor((std::max(a.x,b.x)+pad-west)/step)));
+        const int r0 = std::max(0, int(std::ceil((std::min(a.z,b.z)-pad-north)/step)));
+        const int r1 = std::min(rows-1, int(std::floor((std::max(a.z,b.z)+pad-north)/step)));
+        const double dx = b.x-a.x, dz = b.z-a.z;
+        const double length2 = std::max(1.e-9, dx*dx+dz*dz);
+        for (int r=r0; r<=r1; ++r) for (int c=c0; c<=c1; ++c) {
+            const double x=west+c*step-a.x, z=north+r*step-a.z;
+            const double t=std::clamp((x*dx+z*dz)/length2,0.,1.);
+            const double u=x-t*dx, v=z-t*dz, d2=u*u+v*v;
+            const size_t k=size_t(r)*cols+c;
+            if (d2 >= nearest[k] || d2 > pad*pad) continue;
+            nearest[k]=d2;
+            const double along=std::clamp(a.s_m + t*(b.s_m-a.s_m) - lk.outlet_crest_s_m,0.,run);
+            const double plain=.5*(a.w_fp_m+t*(b.w_fp_m-a.w_fp_m));
+            const double across=std::max(0., std::sqrt(d2)-plain-10.);
+            distance[k]=std::max(0.,along-across);
+        }
+    }
+    // 控制水头在弯道的等距线上也必须连续。由下泄谷向外解八邻点距离，
+    // 使冲积滩跨出河谷时逐渐恢复静水，并在穿过真分水脊后服从实床。
+    const double diagonal = step*std::sqrt(2.);
+    for (int sign : {1,-1}) {
+        for (int r=0;r<rows;++r) for (int c=0;c<cols;++c) {
+            const int k = sign>0 ? r*cols+c : (rows-1-r)*cols+cols-1-c;
+            auto& d=distance[k];
+            if (c) d=std::max(d,distance[k-sign]-step);
+            if (!r) continue;
+            const int j=k-sign*cols;
+            d=std::max(d,distance[j]-step);
+            if (c) d=std::max(d,distance[j-sign]-diagonal);
+            if (c+1<cols) d=std::max(d,distance[j+sign]-diagonal);
+        }
+    }
+    return distance;
+}
+
+void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::function<double(double, double)>& ground, bool continuous, const ContinuousReach* outlet) {
     constexpr double margin = 96.0;
     const double width = lk.east - lk.west + 2.0 * margin;
     const double height = lk.south - lk.north + 2.0 * margin;
@@ -56,6 +107,10 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
     std::vector<double> bed(size_t(rows) * cols, std::numeric_limits<double>::quiet_NaN());
     std::vector<double> head(bed.size(), std::numeric_limits<double>::infinity());
     std::vector<double> crest = head;
+    const auto valley = outlet_distance(lk,outlet,west,north,step,cols,rows);
+    const double run = std::clamp(2.*lk.outlet_width_m, 15., 40.);
+    const double grade = (lk.level_curve_m.back()-lk.spill_m) / run;
+    const double valley_grade = (lk.level_curve_m.back()-lk.spill_m) / std::max(30.,run);
     auto bed_at = [&](int k) {
         if (std::isnan(bed[k])) bed[k] = ground(west + (k % cols) * step, north + (k / cols) * step);
         return bed[k];
@@ -112,6 +167,7 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
                 const double f = double(i) / edge_steps;
                 const double sx = x + dx * f, sz = z + dz * f;
                 const double height = i == edge_steps ? y : ground(sx, sz);
+                const double along = valley.empty() ? 0. : valley[k]+f*(valley[j]-valley[k]);
                 const bool exterior = outside_lake_basin(lk, sx, sz);
                 // 下泄槽切穿天然鞍顶后，堰控制水头仍取成槽前校准值。只在实际向盆外
                 // 下切的传播边恢复控制值，局部射线只读实床，不把外侧标签当作堤岸。
@@ -123,10 +179,13 @@ void rebuild_lake_access(ContinuousLake& lk, double fine_step, const std::functi
                     // 坡降损失之外，越槛水在无槽外坡作薄层漫流，其能坡取
                     // 槛上可用水头在收缩段上的平均比降。沿路径累计，不能跨越邻谷。
                     const double drop = exterior ? std::max(0., control-height) : 0.;
-                    const double run = std::clamp(2.*lk.outlet_width_m, 15., 40.);
-                    const double loss = (lk.level_curve_m.back()-lk.spill_m) * step / (edge_steps * run);
                     next = std::max(next, height);
-                    if (exterior) next = std::max(next + loss, control + drop);
+                    if (exterior) next = std::max(next + grade*step/edge_steps, control + drop);
+                    // 横向绕到下游的路径也必须经过鞍顶并付出相应的沿程比降。
+                    if (along>0.) {
+                        const double fall = valley_grade*along;
+                        next = std::max(next, std::min(lk.spill_m, height) + fall);
+                    }
                 } else {
                     next = lake_access_head(lk, next, control, height, exterior);
                 }

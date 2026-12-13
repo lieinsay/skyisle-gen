@@ -537,6 +537,12 @@ struct ZibPageStats {
     size_t index_bytes=0, read_bytes=0, grid_count=0, lake_count=0, grid_reads=0, lake_reads=0;
 };
 
+// 岸线复核用的实际供水断面。地表最近河段可为空，也可能是交汇处的另一支。
+struct WaterSection {
+    int reach = -1;
+    double along_m = 0., lateral_m = 0., stage_m = 0.;
+};
+
 class IslandBody3D {
 public:
     static constexpr double CHUNK_SIZE_M = 256.0;
@@ -640,7 +646,8 @@ public:
                                                         const WaterMomentState& water, int32_t* wet_lake = nullptr,
                                                         double query_bed_y = std::numeric_limits<double>::quiet_NaN(),
                                                         bool material_only = false, int* flooded_lakes = nullptr,
-                                                        double* throat_river_w = nullptr) const;
+                                                        double* throat_river_w = nullptr,
+                                                        WaterSection* section = nullptr) const;
 
     // 方案 A 非规则贴线三角网生成（支持 256m×256m 瞬移单块或任意观察窗口）
     ChunkSurfaceMesh build_chunk_mesh(int chunk_x, int chunk_z, const WaterMomentState* water = nullptr,

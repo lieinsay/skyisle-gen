@@ -27,7 +27,7 @@
 namespace skyisle::island {
 
 namespace lake_storage {
-void rebuild_lake_access(ContinuousLake& lake, double fine_step, const std::function<double(double, double)>& ground, bool continuous);
+void rebuild_lake_access(ContinuousLake& lake, double fine_step, const std::function<double(double, double)>& ground, bool continuous, const ContinuousReach* outlet);
 }  // namespace lake_storage
 
 
@@ -3613,7 +3613,8 @@ void IslandBody3D::rebuild_spatial_index(bool keep_lake_cache) {
     for (auto& lk : lakes) {
         if (lk.core_pts.empty()) lk.core_pts.push_back({lk.cx, lk.cz});
         if (!keep_lake_cache || lk.access.head.empty()) {
-            lake_storage::rebuild_lake_access(lk, std::clamp(spacing_m * .25, 1.0, 4.0), bed_y, solution_bed);
+            lake_storage::rebuild_lake_access(lk, std::clamp(spacing_m * .25, 1.0, 4.0), bed_y, solution_bed,
+                solution_bed && size_t(lk.out_reach) < reaches.size() ? &reaches[lk.out_reach] : nullptr);
         }
         lk.shore_loops.clear();
         const double x_lo = lk.west - 32.0, x_hi = lk.east + 32.0;
@@ -4863,7 +4864,8 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
                                                                   const ContinuousSurfaceSample& surf,
                                                                   const WaterMomentState& water, int32_t* wet_lake,
                                                                   double query_bed_y, bool /*material_only*/, int* flooded_lakes,
-                                                                  double* throat_river_w) const {
+                                                                  double* throat_river_w, WaterSection* section) const {
+    if (section) *section = {};
     int32_t local_lake;
     if (throat_river_w && !wet_lake) wet_lake = &local_lake;
     if (throat_river_w) *throat_river_w = 1.;
@@ -4997,31 +4999,33 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         }
         if (!std::isfinite(ridge)) continue;
         const double head = stg - ridge;
-        double sd = std::min(stg - ground, 2. * head);
+        // 盆内越过局部高点后恢复静水等势面。外坡只保留扣除损失的可用水头。
+        const double support = smoothstep3(head / std::max(1.e-6,lk.level_curve_m.back()-lk.spill_m));
+        double sd = std::min(stg-ground, head + support * std::max(0.,ridge-ground));
         if (excavated || lk.access.head.empty())
             sd = lake_storage::lake_surface_stage(stg, ground, ridge, crest) - ground;
-        const bool outlet = lk.out_reach >= 0 && surf.reach_id == lk.out_reach &&
-            size_t(lk.out_reach) < water.reach_stage_m.size();
-        if (outlet) {
-            const auto& rc = reaches[lk.out_reach];
-            const auto a = sample_river_axis(rc, surf.reach_s_m);
-            const double t = a.fraction;
-            const auto& left = rc.stations[a.next - 1];
-            const auto& right = rc.stations[a.next];
-            const double half = .5 * (left.w_bf_m + t * (right.w_bf_m - left.w_bf_m));
-            const double along = surf.reach_s_m - lk.outlet_crest_s_m;
-            const double cross = std::abs(surf.reach_n_m);
-            const double channel = channel_stage(lk.out_reach, int(a.next - 1), t);
-            // 由中心向两肩平滑消散，出堰后经一个收缩段完全交还河槽。
-            // 岸外的水柱随余头归零，不以河槽材质半径截水。
-            const double run = std::clamp(2. * lk.outlet_width_m, 15., 40.);
-            const double throat = 1. - smoothstep3((cross - .60 * half) / std::max(.1, .40 * half));
-            const double stage = std::min(stg, channel);
-            if (along > 0.) sd -= throat * std::max(0., sd - (stage - ground));
-            const double released = smoothstep3(along / run) * throat;
-            if (sd > 0.) sd -= released * (sd + .03);
+        // 投影由完整河谷的候选断面给出。地表材质标签在漫滩外缘及多河交叠处
+        // 会消失或换河，不能借它决定静水是否允许越槛。
+        bool outlet = false;
+        if (lk.out_reach >= 0) {
+            for (int k=0; k<nc; ++k) {
+                auto c=cands[k];
+                if (c.rid != lk.out_reach) continue;
+                const auto& st=reaches[c.rid].stations;
+                project_river_curve(st,x,z,c.sid,c.t,c.n,c.d2);
+                const double along=st[c.sid].s_m+c.t*(st[c.sid+1].s_m-st[c.sid].s_m)-lk.outlet_crest_s_m;
+                outlet = along > 0.;
+                if (outlet) {
+                    // 同一断面横向共用水头，谷肩在水位与实床的交线上收尖。
+                    // 过堰后的速度水头已在沿程求解，不能再对水深乘横向衰减。
+                    const double plain=.5*((1.-c.t)*st[c.sid].w_fp_m+c.t*st[c.sid+1].w_fp_m);
+                    const double share=smoothstep3((plain+24.-std::abs(c.n))/14.);
+                    sd-=share*std::max(0.,sd-(channel_stage(c.rid,c.sid,c.t)-ground));
+                }
+                break;
+            }
         }
-        const bool stored = ridge <= crest + .0005 && (!outlet || current <= 0.);
+        const bool stored = ridge <= crest + .0005 && !outlet;
         if (flooded_lakes && sd > 0. && stored) ++*flooded_lakes;
         if (sd > best_signed_depth) {
             best_signed_depth = sd;
@@ -5067,17 +5071,44 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
                 max_ridge = std::max(max_ridge, bed.ground_y);
             }
         } else if (std::abs(c.n) > 0.20 * hw_bf) {
+            // 过了平岸线还要复核同一条岸肩。只沿查询距离等分会让采样点随
+            // 终点滑离窄脊，在同一干脊背后反复放出和收回整根水柱。
+            const double shoulder = std::copysign(hw_bf,c.n)-asym;
+            if (solution_bed && std::abs(c.n)>hw_bf && ground<stg) {
+                // 平岸过渡带可能在肩线内侧隆起。用肩线及其最后四分段的中点
+                // 固定取样，不让外滩的投影跨过这条低脊后重新出现水带。
+                for (double part : {.875, 1.}) {
+                    const double f = part * shoulder / (c.n - asym);
+                    const double y = sample_surface_impl(thal_x + f*(x-thal_x), thal_z + f*(z-thal_z),
+                                                         SurfaceDetail::bed).ground_y;
+                    max_ridge = std::max(max_ridge, y);
+                }
+            }
             for (double f : {0.25, 0.5, 0.75}) {
                 const double y = sample_surface_impl(thal_x + f * (x - thal_x), thal_z + f * (z - thal_z), SurfaceDetail::bed).ground_y;
                 max_ridge = std::max(max_ridge, y);
             }
         }
-        // 与地表登记的漫滩同宽，水深在越出可辨识的河谷前连续退到零。
+        // 在实际漫滩接回母床前连续收水。
         const bool valley = reach.into_lake >= 0 && c.extra == 0.;
         const double fade_width = valley ? std::max(.5, max_r - .5 * hw_bf) :
             std::clamp(max_r - .75 * hw_bf, .5, 8.);
-        const double edge_at = (max_r - std::abs(c.n)) / fade_width;
-        const double edge = valley ? smoothstep3(edge_at) : smoothstep5(edge_at);
+        // 洪水可以沿连通实床淹过名义漫滩。在坡肩回接母床的 10 m 内消散余头，
+        // 不在低于当日水位的窄槽内收束。人工坝仍使用求解器给出的淹没域。
+        const bool natural = solution_bed && water.reach_dam_influence.empty();
+        const double edge_at = natural ? (max_r + 10. - std::abs(c.n)) / 10. :
+            (max_r - std::abs(c.n)) / fade_width;
+        double edge = (natural || valley) ? smoothstep3(edge_at) : smoothstep5(edge_at);
+        // 落水漏斗与返泉潭会越出窄河的漫滩线。洞口实床已被同一半径的溶蚀
+        // 形态切低，不能在还没到达潭岸时按未溶蚀的河宽把水截断。
+        if (solution_bed && subsurface_network && reach.into_cavity >= 0 && c.extra == 0.) {
+            const auto& cv=cavities[reach.into_cavity];
+            for (const auto* pit : {&cv.nodes.front(), &cv.nodes.back()}) {
+                const double radius=std::max(18.,pit->rx_m*3.2);
+                const double d=std::hypot(x-pit->x,z-pit->z);
+                if (d<radius) edge=std::max(edge,smoothstep3((radius-d)/(.5*radius)));
+            }
+        }
         double sd = stg - ground;
         // 只让高出水位的干脊降低有效水面，连续过渡到零水深。
         const double bank = smoothstep3((std::abs(c.n) - 0.20 * hw_bf) / std::max(1.0, 0.8 * hw_bf));
@@ -5086,6 +5117,13 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         // 漫滩入水时仅侧向消散动水高于静水的余头，不缩短湖水水柱。
         const double base = storage >= 0 && receiving_bay(*this, reach) == storage
             ? std::max(-.03, best_signed_depth) : -.03;
+        // 接坡段的过水范围由未挖的来水路径决定。仅挖低末点不能让一条
+        // 本来已收干的侧向水舌延伸进另一条干沟。槽内仍按改后床高求交。
+        if (excavated && natural && std::abs(c.n) > max_r && edge < 1. && base <= 0.) {
+            const double supply = std::min(sd, stg - surf.ground_y);
+            const double lateral = base + (supply - base) * edge;
+            if (lateral <= 0.) sd = std::min(sd, supply);
+        }
         if (sd > base) sd = base + (sd - base) * edge;
         c.depth = sd;
         c.weight = channel_weight(c.n, hw_bf, asym);
@@ -5104,7 +5142,19 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
                 const auto& host = cands[k];
                 // 主槽水柱在零点两侧用同一横向权重。过零就退出会把
                 // 支沟整根水柱重新放到主槽肩部，制造湿湿跳变。
-                if (host.rid != reach.down_reach || host.weight <= 0.) continue;
+                if (host.rid != reach.down_reach) continue;
+                // 汇口端盖延伸到汇入点下游时，已在主河断面内的支流水柱
+                // 只能受本断面水位支撑。出口两侧也不能把上游支沟水位带过陡段。
+                if (solution_bed && reach.down_station >= 0 && host.sid >= reach.down_station &&
+                    size_t(reach.down_station) < water.reach_stage_m[host.rid].size() && host.depth > -1.e8) {
+                    const auto& v=reaches[host.rid].stations;
+                    const double plain=.5*((1.-host.t)*v[host.sid].w_fp_m + host.t*v[host.sid+1].w_fp_m);
+                    const double share=smoothstep3((plain+20.-std::abs(host.n))/10.);
+                    const double excess=std::max(0.,channel_stage(c.rid,c.sid,c.t)-
+                        water.reach_stage_m[host.rid][reach.down_station]);
+                    const double limit=channel_stage(host.rid,host.sid,host.t)+excess-ground;
+                    sd-=share*(1.-c.weight)*std::max(0.,sd-limit);
+                }
                 sd -= host.weight * std::max(0., sd - std::max(0., host.depth));
                 break;
             }
@@ -5113,6 +5163,11 @@ std::pair<double, double> IslandBody3D::evaluate_continuous_water(double x, doub
         if (sd > best_signed_depth) {
             best_signed_depth = sd;
             best_stage = eff_stage;
+            if (section) {
+                const auto& v=reach.stations;
+                *section={c.rid, v[c.sid].s_m+c.t*(v[c.sid+1].s_m-v[c.sid].s_m), c.n,
+                          channel_stage(c.rid,c.sid,c.t)};
+            }
             // 按连通湖盆和 2 mm 床高量化精度判定水体归属。保留完整的水动力余头。
             if (wet_lake) *wet_lake = storage >= 0 && receiving_bay(*this,reach) == storage &&
                 ground < water.lake_stage_m[storage] && eff_stage <= water.lake_stage_m[storage]+.002 ? storage : -1;

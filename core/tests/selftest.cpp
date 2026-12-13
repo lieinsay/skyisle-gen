@@ -1808,6 +1808,28 @@ int main() try {
         CHECK(std::abs(weight(10., 0.) - .5) < 1.e-9 && weight(20., 5.) == 1.);
         CHECK(weight(10., 5.) < weight(10., 0.) && weight(10., 5.) == weight(10., -5.));
 
+        // 人造直槽两肩低于湖面、高于河面。令整张粗格都在盆内，故意留下
+        // 零损失的假连通路径。越槛后，地表没有河段标记的外侧也不许蓄湖水。
+        auto apron = outlet;
+        auto& control_lake = apron.lakes[0];
+        control_lake.spill_m = 102.75;
+        control_lake.level_curve_m.back() = 104.25;
+        control_lake.out_reach = 0;
+        control_lake.access.step = 512.;
+        control_lake.access.rows = control_lake.access.cols = 2;
+        control_lake.access.head.assign(4,102.75f);
+        control_lake.access.spill_loss.assign(4,0.f);
+        for (auto& bucket : apron.buckets) bucket.lake_ids = {0};
+        auto drawdown = natural;
+        std::fill(drawdown.reach_stage_m[0].begin(),drawdown.reach_stage_m[0].end(),100.);
+        for (double n : {-12.,-5.,5.,12.}) {
+            auto bank = apron.sample_surface(320.,224.+n);
+            bank.ground_y = 101.;
+            CHECK(apron.evaluate_continuous_water(320.,224.+n,bank,drawdown).second <= 0.);
+            CHECK(apron.evaluate_continuous_water(320.,224.+n,bank,natural).second > 0.);
+        }
+        CHECK(apron.evaluate_continuous_water(320.,224.,apron.sample_surface(320.,224.),drawdown).second > 0.);
+
         auto bend = body;
         auto& u = bend.reaches[0].stations;
         u.resize(4);
