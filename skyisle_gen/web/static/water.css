@@ -279,10 +279,54 @@ button:disabled {
   text-shadow: 0 1px 4px #0b191a;
 }
 
+#water-tip {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 10px;
+  border: 1px solid #80cfd9;
+  border-radius: 7px;
+  background: #11292ef5;
+  color: #bcf5ff;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+#close-tip {
+  pointer-events: auto;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: 18px;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+#close-tip:is(:hover,:focus-visible) { background: #356268; }
+
 #scale {
+  flex: none;
+  position: relative;
+  isolation: isolate;
   text-align: center;
   border-bottom: 2px solid #c2d4ce;
   line-height: 1.8;
+}
+
+/* 衬底向外扩，尺线宽度仍然等于相机投影后的精确米数。 */
+#scale::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -2px -7px -6px;
+  border-radius: 4px;
+  background: #09181cc7;
 }
 
 #load {

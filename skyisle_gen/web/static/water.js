@@ -381,7 +381,7 @@ function createGPU() {
     'float corr=.5*(dot(vTangent.xy,pos.xz)-vTangent.z);',
     'float v=(pos.y+originY)/contour+.05*tanh(corr/(.05*contour));float width=fwidth(v);float dist=abs(fract(v+.5)-.5);',
     'float iso=(1.-smoothstep(.0,max(width*1.15,.004),dist))*(1.-smoothstep(.23,.65,width));',
-    'const vec3 palette[8]=vec3[8](vec3(.77,.59,.32),vec3(.47,.65,.40),vec3(.64,.47,.63),vec3(.76,.47,.34),vec3(.42,.62,.57),vec3(.62,.61,.39),vec3(.58,.52,.71),vec3(.69,.55,.48));',
+    'const vec3 palette[8]=vec3[8](vec3(.84,.62,.26),vec3(.42,.68,.36),vec3(.78,.41,.60),vec3(.82,.44,.28),vec3(.28,.67,.59),vec3(.69,.68,.32),vec3(.32,.58,.84),vec3(.62,.45,.76));',
     'float a=opacity;if(filtered){if(membership.x>0.){vec3 tint=tier==3u?vec3(.98,.68,.29):tier==1u?vec3(.63,.84,.51):vec3(.76,.72,.65);albedo=mix(albedo,tint,.68);a=max(a,.52);}else{if(a==0.)discard;albedo=vec3(dot(albedo,vec3(.30,.59,.11))*.68);a*=.64;}}',
     'else if(colorBasins==1 && (tier==3u || (tier==1u && showMinor==1)))albedo=mix(albedo,palette[int(regionTag%8u)],tier==3u?.77:.46);',
     'color=vec4(albedo*shade*(bankView==1 ? 1. : 1.-mix(.08,.25,smoothstep(300.,1400.,length(eye-pos)))*iso),a);}'
@@ -586,7 +586,7 @@ function createGPU() {
     gl.uniform1i(uniform.colorBasins, $('show-catchments').checked ? 1 : 0);
     gl.uniform1i(uniform.showMinor, $('show-minor').checked ? 1 : 0);
     gl.uniform1i(uniform.hasSelection, selected ? 1 : 0);
-    gl.uniform1i(uniform.bankView, Number(!!scene.review_points?.[reviewIndex]?.bank_camera && !selected && !activeCatchment));
+    gl.uniform1i(uniform.bankView, Number(!!stationCamera(scene.review_points?.[reviewIndex]) && !selected && !activeCatchment));
     if (selected) {
       gl.uniform2f(uniform.focus, camera.target[0] - scene.origin[0], camera.target[2] - scene.origin[2]);
       gl.uniform1f(uniform.focusRadius, focusRadius());
@@ -650,12 +650,14 @@ function createGPU() {
     ink.stroke();
   }
   function probeMesh(x, y, water) {
-    // 共同的源三角面射线求交。重心权重最大的角拥有此处的控制面积。
+    const ray = add(mul(basis.back, -1),
+        add(mul(basis.right, (x - width / 2) / basis.focal), mul(basis.up, (height / 2 - y) / basis.focal)));
+    return castMesh(basis.eye, ray, water);
+  }
+  // 相机站脚和鼠标取样均与源三角面求交。重心权重最大的角拥有此处的控制面积。
+  function castMesh(origin, ray, water) {
     if (!pointLoaded || (water && !waterLoaded)) return null;
-    const eye = sub(basis.eye, scene.origin);
-    const ray =
-        add(mul(basis.back, -1),
-            add(mul(basis.right, (x - width / 2) / basis.focal), mul(basis.up, (height / 2 - y) / basis.focal)));
+    const eye = sub(origin, scene.origin);
     let nearest = Infinity, result = null;
     const classes = shownClasses();
     const [rx, ry, rz] = ray, p = water ? wetPoints : positions;
@@ -663,10 +665,10 @@ function createGPU() {
       let low = 0, high = nearest;
       for (let k = 0; k < 3; k++) {
         if (Math.abs(ray[k]) < 1e-12) {
-          if (basis.eye[k] < chunk.min[k] || basis.eye[k] > chunk.max[k]) high = -1;
+          if (origin[k] < chunk.min[k] || origin[k] > chunk.max[k]) high = -1;
           continue;
         }
-        const l = (chunk.min[k] - basis.eye[k]) / ray[k], h = (chunk.max[k] - basis.eye[k]) / ray[k];
+        const l = (chunk.min[k] - origin[k]) / ray[k], h = (chunk.max[k] - origin[k]) / ray[k];
         low = Math.max(low, Math.min(l, h));
         high = Math.min(high, Math.max(l, h));
       }
@@ -689,7 +691,7 @@ function createGPU() {
         if (t <= 0 || t >= nearest) continue;
         const w=1-u-v, corner=w>=u && w>=v ? 0 : u>=v ? 1 : 2;
         const catchment = water ? wetTags[i+corner] >>> 3 : owners[triangles[i+corner]];
-        const point = add(basis.eye, mul(ray, t));
+        const point = add(origin, mul(ray, t));
         if (!insideFocus(point[0], point[2])) continue;
         if (water) {
           const depth = w*p[a+3]+u*p[b+3]+v*p[c+3];
@@ -706,6 +708,7 @@ function createGPU() {
     return result;
   }
   return {land, water, lakeBounds, highlight, drawModel, drawShore, updateCatchmentStates,
+    bedAt: (x,z) => castMesh([x, scene.bounds[1][1]+1, z], [0,-1,0], false)?.point[1],
     probeSurface: (x,y) => probeMesh(x,y,true), probeLand: (x,y) => probeMesh(x,y,false),
     labelAt: id => labelPoints?.[id], catchmentOf: v => owners[v],
     boundsOf: id => catchmentBounds?.[id]?.map(p => add(p,scene.origin))};
@@ -830,6 +833,33 @@ function drawLines() {
   tag(a, selected.covered ? '入渗代表点' : '落水口', '#ffae8a', true, true);
   tag(b, '返泉口', '#90eee0', false, false);
 }
+function drawProbe() {
+  const tip = $('water-tip');
+  tip.hidden = true;
+  if (!probe || !$('show-surface').checked || !insideFocus(probe.point[0],probe.point[2])) return;
+  const [x,y,z] = project(probe.point);
+  if (z <= 0 || x < 0 || x > width || y < 0 || y > height) return;
+  tip.hidden = false;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  const left = clamp(x - w/2, 4, width - w - 4);
+  const top = y >= h + 26 ? y - h - 21 : y + 21;
+  tip.style.left = left + 'px';
+  tip.style.top = top + 'px';
+  strokePath([[x,y,z],[clamp(x, left+6, left+w-6), top < y ? top+h : top, z]], '#b6f6ff', 1.5);
+  ink.beginPath();
+  ink.arc(x, y, 4, 0, 2*Math.PI);
+  ink.fillStyle = '#b6f6ff';
+  ink.fill();
+  ink.strokeStyle = '#172a2d';
+  ink.stroke();
+}
+$('close-tip').onclick = () => {
+  probe = null;
+  $('probe').hidden = $('water-tip').hidden = true;
+  canvas.focus({preventScroll:true});
+  redraw();
+};
+
 function draw() {
   frame = 0;
   if (!scene || !gpu) return;
@@ -846,7 +876,7 @@ function draw() {
     const region=scene.catchments[activeCatchment-1];
     tag(project(region.outlet), region.number ? regionName(region)+'出口' : '所点区域排水出口', '#ffca77', false, true);
   }
-  if (probe && insideFocus(probe.point[0],probe.point[2]) && $('show-surface').checked) tag(project(probe.point), '水面取样', '#b6f6ff', false, true);
+  drawProbe();
   $('cutaway').hidden = !(selected && Math.abs(camera.pitch) <= .50);
   const metres = 95 * camera.distance / basis.focal, base = 10 ** Math.floor(Math.log10(metres));
   const unit = ([5, 2, 1].find(x => x * base <= metres) ?? 1) * base;
@@ -904,6 +934,7 @@ function pick(x, y) {
 }
 async function inspectWater(sample) {
   probe = sample;
+  $('tip-depth').textContent = '水深 ' + shortMetric(sample.depth, 'm');
   waterProfile.focus(sample.point);
   redraw();
   $('probe').hidden = false;
@@ -1147,6 +1178,25 @@ function showStationReading(p) {
   const depth = p.depth_m == null ? '水情载入中' : '水深 ' + number(p.depth_m, 3) + ' 米';
   $('review-reading').textContent = p.name + ' · X ' + number(p.x) + '，Z ' + number(p.z) + ' · 床高 ' + number(p.bed_m,3) + ' 米 · ' + depth;
 }
+// 有登记相机时严格复用。其余验收点用游戏的落脚偏移，在实绘床面上测站脚和视线净空。
+const stationViews = new WeakMap();
+function stationCamera(p) {
+  if (!scene.body3d || !p || p.bank_camera || !p.standing_offset_m) return p?.bank_camera;
+  if (stationViews.has(p)) return stationViews.get(p);
+  const [dx,dz] = p.standing_offset_m;
+  if (!(Math.hypot(dx,dz) > 0)) return null;
+  const bed = gpu.bedAt(p.x+dx, p.z+dz);
+  if (bed == null) return null;
+  const target = [p.x, p.bed_m + (p.depth_m ?? 0) + .35, p.z];
+  let eyeY = Math.max(bed + 1.65, target[1] + .35);
+  for (let i=1; i<8; ++i) {
+    const t = i/8, y = gpu.bedAt(p.x+dx*t, p.z+dz*t);
+    if (y != null) eyeY = Math.max(eyeY, target[1] + (y+.2-target[1])/t);
+  }
+  const view = {eye:[p.x+dx,eyeY,p.z+dz],target};
+  stationViews.set(p,view);
+  return view;
+}
 function focusStation(index, above = false) {
   const p = scene.review_points?.[index];
   if (!p) return;
@@ -1154,12 +1204,13 @@ function focusStation(index, above = false) {
   if (scene.body3d) selectCatchment(0);
   reviewIndex = index;
   waterProfile.focus([p.x, p.bed_m, p.z]);
-  bankAbove = above && !!p.bank_camera;
+  const view = stationCamera(p);
+  bankAbove = above && !!view;
   for (const [i, button] of Array.from($('review-stations').children).entries())
     button.setAttribute('aria-pressed', String(i===index));
   $('bank-above').setAttribute('aria-pressed', String(bankAbove));
   $('bank-view').setAttribute('aria-pressed', String(!bankAbove));
-  $('bank-tools').hidden = !p.bank_camera;
+  $('bank-tools').hidden = !view;
   camera.target = [p.x, p.bed_m, p.z];
   camera.distance = p.span_m / (2 * tangent * Math.min(1, width / height));
   camera.pitch = .82;
@@ -1169,9 +1220,9 @@ function focusStation(index, above = false) {
     $('alpha').value = '0';
     $('alpha-value').textContent = '0%';
     waterClasses.forEach((_, i) => $('class-'+i).checked = true);
-    if (p.bank_camera && !above) {
-      camera.target = [...p.bank_camera.target];
-      const back = sub(p.bank_camera.eye, camera.target);
+    if (view && !above) {
+      camera.target = [...view.target];
+      const back = sub(view.eye, camera.target);
       camera.distance = norm(back);
       camera.yaw = Math.atan2(back[0], back[2]);
       camera.pitch = Math.asin(back[1]/camera.distance);
