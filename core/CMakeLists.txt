@@ -72,6 +72,8 @@ add_library(skyisle_core STATIC
     src/island/bank_ribbon.cpp
     src/island/bank_curve_hydraulics.cpp
     src/island/island_body_3d.cpp
+    src/island/hydro_archive.cpp
+    src/island/hydro_input.cpp
     src/island/island_body_lake.cpp
     src/island/island_body_mesh.cpp
     src/island/island_body_survey.cpp

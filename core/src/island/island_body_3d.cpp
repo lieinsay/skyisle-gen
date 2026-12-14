@@ -18,6 +18,8 @@
 #include "skyisle/island/body_group.hpp"
 #include "skyisle/island/generate.hpp"
 #include "skyisle/rng.hpp"
+#include "archive_crc.hpp"
+#include "natural_water.hpp"
 #include "island_body_river.hpp"
 #include "island_body_banks.hpp"
 #include "island_body_cliffs.hpp"
@@ -67,38 +69,7 @@ double subsurface_mat_ksat_m_day(uint8_t mat) {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr double kLakeLossMDay = 0.0028; // 蒸发与湖底渗漏
-constexpr size_t kLakeSpillKnot = 7;
-
-struct LakeCurveBracket {
-    size_t lower;
-    double fraction;
-
-    double sample(const std::array<double, 9>& values) const {
-        return values[lower] + fraction * (values[lower + 1] - values[lower]);
-    }
-};
-
-LakeCurveBracket bracket_lake_curve(const std::array<double, 9>& keys, double value, double max_fraction = 1.0) {
-    const auto next = std::lower_bound(keys.begin() + 1, keys.end() - 1, value);
-    const auto lower = size_t(next - keys.begin() - 1);
-    const double span = keys[lower + 1] - keys[lower];
-    const double fraction = span > 0.0 ? std::clamp((value - keys[lower]) / span, 0.0, max_fraction) : 0.0;
-    return {lower, fraction};
-}
-
-double lake_balance_level(const ContinuousLake& lake, double inflow_m3s, double net_loss_ms) {
-    // 低于溢口时，入流 = 净蒸渗率 × 湖面面积。盈余则到溢口后由堰排出。
-    if (net_loss_ms <= 0.0) return lake.spill_m;
-    if (inflow_m3s <= 0.0) return lake.floor_m;
-    const double area = inflow_m3s / net_loss_ms;
-    return std::min(lake.spill_m, bracket_lake_curve(lake.area_curve_m2, area).sample(lake.level_curve_m));
-}
-
-double lake_weir_discharge(const ContinuousLake& lake, double stage_m) {
-    const double head = std::max(0.0, stage_m - lake.spill_m);
-    return 1.705 * lake.outlet_width_m * head * std::sqrt(head);
-}
+using namespace natural_water;
 
 double now_seconds() {
     using namespace std::chrono;
@@ -735,24 +706,6 @@ void evaluate_channel_cross_profile(const RiverStation& st, double n_m,
             *chan_valley_w_out = 1.0 - smoothstep5(offset / std::max(2.0, 0.35 * half_w));
         }
     }
-}
-
-// CRC32 校验（纯 C++17 自包含，用于 ZIB1 紧凑包完整性验证）
-uint32_t compute_crc32(const uint8_t* data, size_t len) {
-    static constexpr auto table = [] {
-        std::array<uint32_t, 256> entries{};
-        for (uint32_t i = 0; i < entries.size(); ++i) {
-            uint32_t crc = i;
-            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
-            entries[i] = crc;
-        }
-        return entries;
-    }();
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        crc = (crc >> 8) ^ table[(crc ^ data[i]) & 0xFFu];
-    }
-    return ~crc;
 }
 
 // 轻量无损字节流编解码：二维 Lorenzo 二阶预测 + ZigZag Varint（压缩率高且微秒级解码）
@@ -4386,21 +4339,21 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
     // 1. 接续上年 336 天前期雨雪 + 当年至目标时刻的快流/融雪/慢基流双水库积分（毫秒级！）
     double snow_pack_mm = 0.0;
     double fast_store_mm = 0.0;
-    double slow_store_mm = mean_runoff_mm * 0.55 * (65.0 / 336.0);
-    constexpr double kTauFastDays = 2.6;
-    constexpr double kTauSlowDays = 65.0;
-    constexpr double kBfi = 0.55;
-    const double runoff_ratio = std::clamp(mean_runoff_mm / std::max(50.0, mean_rain_mm), 0.15, 0.85);
+    double slow_store_mm = mean_runoff_mm * bfi * (slow_days / year_days);
+    constexpr double kTauFastDays = fast_days;
+    constexpr double kTauSlowDays = slow_days;
+    constexpr double kBfi = bfi;
+    const double runoff_ratio = yield_ratio(mean_runoff_mm, mean_rain_mm);
     const double mean_daily_ro = mean_runoff_mm / 336.0;
 
     auto step_hydrology = [&](double rain_mm, double temp_ref_c, double dt_days, double& q_total_mm_day, double& q_base_mm_day) {
         // 按本岛有效集水海拔校正气温（融雪在日温 > 0.5°C 时按度日系数释放）
         const double local_temp = temp_ref_c;
         double liquid_mm = 0.0;
-        if (local_temp <= 0.5) {
+        if (local_temp <= snow_c) {
             snow_pack_mm += rain_mm * dt_days;
         } else {
-            const double melt = std::min(snow_pack_mm, 3.6 * (local_temp - 0.5) * dt_days);
+            const double melt = std::min(snow_pack_mm, melt_mm_c_day * (local_temp - snow_c) * dt_days);
             snow_pack_mm -= melt;
             liquid_mm = rain_mm * dt_days + melt;
         }
@@ -4526,6 +4479,11 @@ WaterMomentState IslandBody3D::solve_calendar_day(const LocalWaterForcing& weath
         state.lake_outflow_m3s[l] = lake_weir_discharge(lake, state.lake_stage_m[l]);
     }
 
+    state.snow_mm = snow_pack_mm;
+    state.fast_mm = fast_store_mm;
+    state.slow_mm = slow_store_mm;
+    state.runoff_mm_day = q_tot;
+    state.baseflow_mm_day = q_base;
     state.runoff_factor = std::max(0.04, q_tot / std::max(1e-4, mean_daily_ro));
     state.baseflow_factor = std::max(0.24, q_base / std::max(1e-4, mean_daily_ro * kBfi));
     state.topsoil_saturation = std::clamp(0.14 + 0.58 * (fast_store_mm / std::max(3.5, mean_daily_ro * 2.5)) +

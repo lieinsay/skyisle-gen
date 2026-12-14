@@ -234,6 +234,9 @@ struct HydraulicNodeOverride {
 struct WaterMomentState {
     int day = 0;
     double seconds = 0.0;
+    // Raw calendar storage and flux, before the display factors are bounded.
+    double snow_mm = 0., fast_mm = 0., slow_mm = 0.;
+    double runoff_mm_day = 0., baseflow_mm_day = 0.;
     double runoff_factor = 1.0;        // 当刻快流+融雪+基流综合产流倍率（相对年均）
     double baseflow_factor = 1.0;      // 当刻慢速地下水/岩溶返泉倍率
     double topsoil_saturation = 0.0;   // 当刻全岛表土孔隙含水饱和度 [0, 1]（供游戏地形 Shader 渲染平地浅雨洼与坡面湿润）

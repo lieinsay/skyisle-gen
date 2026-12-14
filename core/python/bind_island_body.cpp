@@ -14,6 +14,7 @@
 #include <stdexcept>
 
 #include "bind_util.hpp"
+#include "skyisle/island/hydro_input.hpp"
 #include "skyisle/island/island_body_3d.hpp"
 #include "skyisle/island/island_body_survey.hpp"
 
@@ -107,6 +108,117 @@ nb::dict mesh_to_dict(ChunkSurfaceMesh&& m) {
     d["face_zone"] = to_np(std::move(m.face_zone), {nt});
     d["constrained_edges"] = to_np(std::move(flat_edges), {ne, 2});
     return d;
+}
+
+std::string_view byte_view(const nb::bytes& b) { return {b.c_str(),b.size()}; }
+
+void bind_hydro(nb::module_& m) {
+    nb::class_<HydroSource>(m,"HydroSource")
+        .def("__init__",[](HydroSource* self,nb::bytes zib,nb::bytes weather,uint64_t seed,int64_t node,
+                           int island,std::string sha1,int day,double seconds) {
+            const auto inflate=[](const uint8_t* data,size_t size,size_t expected) {
+                auto stream=nb::module_::import_("zlib").attr("decompressobj")();
+                auto raw=nb::cast<nb::bytes>(stream.attr("decompress")(nb::bytes(data,size),expected+1));
+                if (!nb::cast<bool>(stream.attr("eof")) || nb::cast<nb::bytes>(stream.attr("unused_data")).size())
+                    throw std::invalid_argument("ZWW: incomplete or trailing compressed data");
+                return std::vector<uint8_t>(raw.c_str(),raw.c_str()+raw.size());
+            };
+            new (self) HydroSource({seed,node,island,sha1,day,seconds},byte_view(zib),byte_view(weather),inflate);
+        },"zib"_a,"weather"_a,"seed"_a,"node"_a,"island"_a,"island_sha1"_a,"start_day"_a,"start_seconds"_a)
+        .def_ro("zib_sha256",&HydroSource::zib_sha256)
+        .def_ro("weather_sha256",&HydroSource::weather_sha256)
+        .def("baseline",[](const HydroSource& src,int d,double s) {
+            nb::gil_scoped_release rel;
+            return src.body.solve_water_moment(src.weather,d,s);
+        })
+        .def("build",&HydroInput::build,nb::call_guard<nb::gil_scoped_release>())
+        .def("decode",[](const HydroSource& src,nb::bytes archive) {
+            const auto input=byte_view(archive);
+            nb::gil_scoped_release rel;
+            return HydroInput::decode(input,src);
+        });
+
+    nb::class_<HydroSupply>(m,"HydroSupply")
+        .def_ro("rain_mm",&HydroSupply::rain_mm)
+        .def_ro("melt_mm",&HydroSupply::melt_mm)
+        .def_ro("rain_m3",&HydroSupply::rain_m3)
+        .def_ro("fast_m3",&HydroSupply::fast_m3)
+        .def_ro("base_m3",&HydroSupply::base_m3)
+        .def_ro("lake_rain_m3",&HydroSupply::lake_rain_m3)
+        .def_prop_ro("supply_m3",&HydroSupply::supply_m3);
+    nb::class_<HydroInput>(m,"HydroInput")
+        .def("encode",[](const HydroInput& h) {
+            const auto data=h.encode();
+            return nb::bytes(data.data(),data.size());
+        })
+        .def("integrate",&HydroInput::integrate)
+        .def("integrate_cell",&HydroInput::integrate_cell)
+        .def("integrate_catchment",&HydroInput::integrate_catchment)
+        .def("year_budget",[](const HydroInput& h,size_t year) {
+            const auto b=h.year_budget(year);
+            nb::dict d;
+            d["river_m3"]=b.river_m3;
+            d["rim_m3"]=b.rim_m3;
+            d["unlinked_spill_m3"]=b.unlinked_spill_m3;
+            d["lake_loss_m3"]=b.lake_loss_m3;
+            d["land_loss_m3"]=b.land_loss_m3;
+            d["lake_storage_change_m3"]=b.lake_storage_change_m3;
+            d["snow_change_m3"]=b.snow_change_m3;
+            d["groundwater_change_m3"]=b.groundwater_change_m3;
+            return d;
+        })
+        .def("summary",[](const HydroInput& h) {
+            nb::dict d;
+            d["year_days"]=h.year_days;
+            d["day_seconds"]=h.day_seconds;
+            d["start_day"]=h.identity().start_day;
+            d["start_seconds"]=h.identity().start_seconds;
+            d["land_m2"]=h.area().land_m2;
+            d["lake_m2"]=h.area().lake_m2;
+            d["effective_m2"]=h.area().effective_m2;
+            d["reference_runoff_ratio"]=h.reference_runoff_ratio();
+            d["mean_runoff_mm"]=h.parameters().mean_runoff_mm;
+            d["mean_rain_mm"]=h.parameters().mean_rain_mm;
+            d["lake_loss_m_day"]=h.parameters().lake_loss_m_day;
+            d["rows"]=h.grid().rows;
+            d["cols"]=h.grid().cols;
+            d["spacing_m"]=h.grid().spacing_m;
+            d["cells"]=h.cells().size();
+            std::vector<double> catchment_m2;
+            for (const auto& a:h.areas()) catchment_m2.push_back(a.land_m2+a.lake_m2);
+            d["catchment_m2"]=catchment_m2;
+            d["reaches"]=h.reaches();
+            d["lakes"]=h.lakes();
+            nb::list links;
+            for (const auto& e:h.transfers())
+                links.append(nb::make_tuple(e.from,e.from_station,e.to,e.to_station,e.cavity,e.fraction));
+            d["links"]=links;
+            std::vector<std::array<double,3>> rates;
+            for (const auto& day:h.days()) rates.push_back(day.rate);
+            d["rates"]=rates;
+            return d;
+        })
+        .def("moment",[](const HydroInput& h,int day,double seconds) {
+            const auto x=h.moment(day,seconds);
+            nb::dict d;
+            d["snow_mm"]=x.stores.snow_mm;
+            d["fast_mm"]=x.stores.fast_mm*h.area().effective_m2/h.area().land_m2;
+            d["slow_mm"]=x.stores.slow_mm*h.area().effective_m2/h.area().land_m2;
+            d["rain_mm_day"]=x.rain_mm_day;
+            d["runoff_m3s"]=x.runoff_m3s;
+            d["base_m3s"]=x.base_m3s;
+            d["lake_rain_m3s"]=x.lake_rain_m3s;
+            d["lake_loss_m3s"]=x.lake_loss_m3s;
+            d["lake_change_m3s"]=x.lake_change_m3s;
+            d["lake_volume_m3"]=x.lake_volume_m3;
+            d["lake_stage_m"]=x.lake_stage_m;
+            d["lake_outflow_m3s"]=x.lake_outflow_m3s;
+            d["transfer_m3s"]=x.transfer_m3s;
+            d["river_out_m3s"]=x.river_out_m3s;
+            d["rim_out_m3s"]=x.rim_out_m3s;
+            d["unlinked_spill_m3s"]=x.unlinked_spill_m3s;
+            return d;
+        });
 }
 
 }  // namespace
@@ -336,6 +448,11 @@ void bind_island_body(nb::module_& m) {
     nb::class_<WaterMomentState>(m, "WaterMomentState")
         .def_ro("day", &WaterMomentState::day)
         .def_ro("seconds", &WaterMomentState::seconds)
+        .def_ro("snow_mm",&WaterMomentState::snow_mm)
+        .def_ro("fast_mm",&WaterMomentState::fast_mm)
+        .def_ro("slow_mm",&WaterMomentState::slow_mm)
+        .def_ro("runoff_mm_day",&WaterMomentState::runoff_mm_day)
+        .def_ro("baseflow_mm_day",&WaterMomentState::baseflow_mm_day)
         .def_ro("runoff_factor", &WaterMomentState::runoff_factor)
         .def_ro("baseflow_factor", &WaterMomentState::baseflow_factor)
         .def_ro("total_outflow_m3s", &WaterMomentState::total_outflow_m3s)
@@ -350,6 +467,7 @@ void bind_island_body(nb::module_& m) {
         .def_ro("topsoil_saturation", &WaterMomentState::topsoil_saturation)
         .def_ro("cavity_flow_m3s", &WaterMomentState::cavity_flow_m3s);
 
+    bind_hydro(m);
     nb::class_<IslandBody3D>(m, "IslandBody3D")
         .def_ro("seed", &IslandBody3D::seed)
         .def_ro("node_id", &IslandBody3D::node_id)

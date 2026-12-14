@@ -17,6 +17,7 @@
 #include "skyisle/island/watershed_season.hpp"
 #include "skyisle/island/watershed_formation.hpp"
 #include "skyisle/island/island_body_3d.hpp"
+#include "skyisle/island/hydro_input.hpp"
 #include "skyisle/island/channel_shape.hpp"
 #include "skyisle/island/layout.hpp"
 #include "skyisle/island/territory.hpp"
@@ -1992,6 +1993,46 @@ int main() try {
             auto read=IslandBody3D::deserialize_zib1(raw.data(),raw.size());
             CHECK(read.subsurface_network && read.cavities[0].branches.size()==1);
             auto pages=read.serialize_zib1(true);
+            {
+                // Tiny in-memory ZWW fixture. The test adapter returns the uncompressed bytes.
+                std::string fields;
+                auto put=[&](auto x) {fields.append(reinterpret_cast<const char*>(&x),sizeof(x));};
+                put(86400.); put(1200.); put(1000.); put(6.);
+                for (int field=0; field<3; ++field) {
+                    put(uint32_t(336));
+                    for (int d=0; d<336; ++d)
+                        put(field ? (d==0 ? -1. : 10.) : d==0 ? 12. : d==2 ? 90. : 0.);
+                }
+                const std::string sha(40,'a');
+                std::string file="ZWW1";
+                file.append(reinterpret_cast<const char*>(&read.node_id),8);
+                file+=sha;
+                const uint32_t length=uint32_t(fields.size());
+                file.append(reinterpret_cast<const char*>(&length),4);
+                file+=fields;
+                HydroSource source({read.seed,read.node_id,read.island_id,sha,1,3600.},
+                    {reinterpret_cast<const char*>(pages.data()),pages.size()},file,
+                    [](const uint8_t* p,size_t n,size_t) {return std::vector<uint8_t>(p,p+n);});
+                const auto encoded=HydroInput::build(source).encode();
+                const auto input=HydroInput::decode({reinterpret_cast<const char*>(encoded.data()),encoded.size()},source);
+                CHECK(input.encode()==encoded && !input.cells().empty());
+                CHECK(input.initial().stores.snow_mm>0. && input.integrate(86400.,172800.).melt_mm==12.);
+                CHECK(input.integrate(0.,259200.).rain_mm==102.);
+                const auto full=input.integrate(0.,259200.);
+                const auto last=input.moment(3,0.).stores;
+                const auto first=input.moment(0,0.).stores;
+                const double expected=(102.+first.fast_mm+first.slow_mm-last.fast_mm-last.slow_mm)*
+                                      input.area().effective_m2*.001;
+                CHECK(std::abs(expected-full.runoff_m3())<1e-8*expected);
+                double partial=0.;
+                for (double t=0.; t<259200.; t+=37.)
+                    partial+=input.integrate(t,std::min(t+37.,259200.)).supply_m3();
+                CHECK(std::abs(partial-full.supply_m3())<1e-10*partial);
+                const auto budget=input.year_budget(0);
+                CHECK(std::abs(full.rain_m3-budget.river_m3-budget.rim_m3-budget.unlinked_spill_m3-
+                               budget.land_loss_m3-budget.lake_loss_m3-budget.lake_storage_change_m3-
+                               budget.snow_change_m3-budget.groundwater_change_m3)<1e-8*full.rain_m3);
+            }
             const auto fetch=[&](size_t start,size_t len) {
                 CHECK(start<=pages.size() && len<=pages.size()-start);
                 return std::vector<uint8_t>(pages.data()+start,pages.data()+start+len);
