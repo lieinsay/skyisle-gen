@@ -129,6 +129,13 @@ struct ContinuousReach {
     int sink_station = -1, spring_station = -1;
     double length_m = 0.0;
     std::vector<RiverStation> stations;
+
+    bool exits_island() const {
+        // 同河返泉只分走两站之间的水，末站仍向岛外排水。
+        return down_reach < 0 && into_lake < 0 && !stations.empty() &&
+            (into_cavity < 0 || (from_cavity == into_cavity && sink_station >= 0 &&
+             spring_station > sink_station && size_t(spring_station) < stations.size()));
+    }
 };
 
 struct ContinuousLake {

@@ -1940,6 +1940,29 @@ int main() try {
         catch (const std::invalid_argument&) { rejected = true; }
         CHECK(rejected);
         const auto restored = IslandBody3D::deserialize_zib1(zib.data(), zib.size());
+        int mouths = 0;
+        for (const auto& r : restored.reaches) {
+            if (!r.exits_island()) continue;
+            ++mouths;
+            const auto& end = r.stations.back();
+            CHECK(restored.sample_surface(end.x,end.z).coast_dist_m <= -std::max(24.,end.w_bf_m));
+            bool crossed = false;
+            for (size_t j = r.stations.size()-1; j > 0; --j) {
+                const auto &a=r.stations[j-1], &b=r.stations[j];
+                if (!restored.sample_surface(a.x,a.z).land) continue;
+                CHECK(a.z_thalweg >= b.z_thalweg && a.z_rock_bed >= b.z_rock_bed);
+                for (int k=0; k<=32; ++k) {
+                    const auto p=river_curve(a,b,k/32.);
+                    const auto h=restored.sample_surface(p.x,p.z);
+                    CHECK(h.bottom_y >= -4000. && h.ground_y-h.bottom_y >= std::max(restored.cliff_m,28.));
+                    CHECK(h.ground_y <= a.z_thalweg + .1);
+                }
+                crossed=true;
+                break;
+            }
+            CHECK(crossed);
+        }
+        CHECK(mouths>0);
         // 取整后的 Hermite 弧内也须满足弯曲半径，不能只量相邻弦的夹角。
         for (const auto& r : restored.reaches) {
             for (size_t i = 1; i < r.stations.size(); ++i) {

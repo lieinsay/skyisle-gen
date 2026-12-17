@@ -304,7 +304,8 @@ void smooth_control_field(std::vector<float>& field, const std::vector<uint8_t>&
 
 // 空岛倒锥浮山底面公式（与游戏 WorldTerrain::island_body 及 VerticalDatum::ISLAND_BOTTOM_MIN_Y = -4000m 严格同口径）
 double compute_island_bottom(double rim_m, double cliff_m, double max_shore_m, double coast_dist_m,
-                             double x, double z, const StructuralHarmonics& harm) {
+                             double x, double z, const StructuralHarmonics& harm,
+                             double uncut_y, double bed_y) {
     const double wall_m = std::max(cliff_m, 28.0);
     const double r_max = std::max(250.0, max_shore_m);
     double keel_m = 25.0 * std::sqrt(r_max);
@@ -314,7 +315,15 @@ double compute_island_bottom(double rim_m, double cliff_m, double max_shore_m, d
     }
     const double inside_frac = std::clamp(coast_dist_m / r_max, 0.0, 1.0);
     const double rib = 0.045 * keel_m * std::sin(0.0017 * x - 0.0013 * z + harm.phase[0]) * inside_frac;
-    return std::max(kBottomMinY, rim_m - wall_m - keel_m * std::sqrt(inside_frac) + rib);
+    // 用一段壁厚圆滑拼接局部缘高与龙骨。浅槽由预留岩层承担，避免把窄槽倒印到底壳。
+    // 二次圆角始终位于两个上界之下，进入龙骨后修正严格为零。
+    const auto lower = [wall_m](double a, double b) {
+        const double t = std::max(0., wall_m - std::abs(a - b));
+        return std::min(a, b) - .25 * t * t / wall_m;
+    };
+    const double local = lower(uncut_y - .5 * wall_m, bed_y) - wall_m;
+    const double keel = rim_m - wall_m - keel_m * std::sqrt(inside_frac) + rib;
+    return std::max(kBottomMinY, lower(local, keel));
 }
 
 // 连续岩层层界平滑溶蚀份额（消除单根离散柱踩到石灰岩/泥灰岩边界时的阶跃梳齿）
@@ -3429,7 +3438,8 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
         const double cd = eval_bspline(body.ctrl_coast_m, body.rows, body.cols, u, v, body.spacing_m);
         if (cd < 800.0) continue;
         const double sk = eval_bspline(body.ctrl_skel_top_m, body.rows, body.cols, u, v, body.spacing_m);
-        const double bot = compute_island_bottom(body.rim_m, body.cliff_m, body.max_shore_m, cd, px, pz, harm);
+        const double top = eval_macro_ground(px, pz);
+        const double bot = compute_island_bottom(body.rim_m, body.cliff_m, body.max_shore_m, cd, px, pz, harm, top, top);
         if (sk - bot < 140.0) continue;
 
         SubsurfaceCavity pvoid;
@@ -3451,6 +3461,55 @@ IslandBody3D IslandBody3D::build_from_structural_group(const Group& g, const Gro
     }
 
     } // v1～v3 成形路径
+    // 汇口和伏流站号已经确定。只补下游缺失的自由出流段，不重新分配集水量。
+    for (auto& r : body.reaches) {
+        auto& s = r.stations;
+        if (!r.exits_island() || s.size() < 2) continue;
+        const size_t last = s.size() - 1;
+        const double width = s.back().w_bf_m;
+        const double ds = std::clamp(s.back().s_m - s[last-1].s_m, 4., 8.);
+        const double grade = std::clamp(s.back().slope, kValleySlope, .11);
+        // 最后一宽范围内不允许潭尾逆坡收口。保留原岸肩高度和冲积层厚度。
+        for (size_t j = 1; j <= last; ++j) {
+            if (s[last].s_m - s[j].s_m > width || int(j) <= r.spring_station) continue;
+            const double fall = kValleySlope * (s[j].s_m - s[j-1].s_m);
+            auto& p = s[j];
+            const double cut = std::max(0., p.z_thalweg - s[j-1].z_thalweg + fall);
+            p.z_thalweg -= cut;
+            p.d_max_m += cut;
+            p.z_rock_bed = std::min(p.z_rock_bed - cut, s[j-1].z_rock_bed - fall);
+            p.z_sill = p.z_thalweg;
+        }
+        spline_tangents(s);
+        double angle = std::atan2(s.back().tz, s.back().tx);
+        for (;;) {
+            const auto& a = s.back();
+            double gx, gz;
+            const double cd = eval_bspline(body.ctrl_coast_m, body.rows, body.cols,
+                (a.x-body.x0_m)/body.spacing_m, (a.z-body.z0_m)/body.spacing_m, body.spacing_m, &gx, &gz);
+            // 端盖的半宽衰减和厘米量化余量全部留在崖外。
+            if (cd <= -std::max(24., width) - .05) break;
+            if (s.size() - last > size_t(body.rows + body.cols) * 2 || s.size() >= 65535)
+                throw std::runtime_error("river outlet did not reach the coast");
+            // 能沿现有切线出岛就不动；擦岸或背岸时按弯曲半径约束渐转向岸外。
+            const double nx = std::cos(angle), nz = std::sin(angle);
+            if (s.size() > last + 1 && gx*nx + gz*nz > -.65 * std::hypot(gx,gz)) {
+                const double limit = ds / std::max(4.*width, 2.*ds);
+                angle += std::clamp(std::atan2(gx*nz - gz*nx, -gx*nx - gz*nz), -limit, limit);
+            }
+            auto p = a;
+            p.x += ds*std::cos(angle);
+            p.z += ds*std::sin(angle);
+            p.s_m += ds;
+            p.z_orig = eval_macro_ground(p.x, p.z);
+            p.z_thalweg -= ds*grade;
+            p.z_rock_bed -= ds*grade;
+            p.z_sill = p.z_thalweg;
+            s.push_back(p);
+        }
+        r.length_m = s.back().s_m;
+        recover_channel_hydraulics(r);
+    }
     // 8. 全岛按实际细部岩阶坡度搜寻并提取裸露硬岩山崖与尖锐岩脊特征折线（供贴线网格对齐与硬边法线断开，立住山崖真棱角）
     struct CliffCand {
         double slope = 0.0, x = 0.0, z = 0.0, rk = 0.0, tx = 1.0, tz = 0.0;
@@ -4090,7 +4149,8 @@ ContinuousSurfaceSample IslandBody3D::sample_surface_impl(double x, double z, Su
 
     out.ground_y = ground_y;
     if (detail != SurfaceDetail::bed) {
-        out.bottom_y = compute_island_bottom(rim_m, cliff_m, max_shore_m, std::max(0.0, out.coast_dist_m), x, z, harm);
+        out.bottom_y = compute_island_bottom(rim_m, cliff_m, max_shore_m, std::max(0.0, out.coast_dist_m),
+                                             x, z, harm, rock_base + soil_base, ground_y);
     }
     if (!surface_details) return out;
     rock_y = std::min(ground_y, std::max(out.skel_top_y, rock_y));
