@@ -183,7 +183,7 @@ C 之前的岛群产物没有下面带 † 的键，而且**河道格的 `height
 | `terrain.npz` 的 `river_water` † | 河宽够一格（`[island.hydro] river_water_min_cells` × 格宽）、在栅格上记成水面的河道格（bool）。**只有这些格的 `landcover` 是河（10）**；更窄的河道格的地表是岸上的（田、林、草），河由中心线 + 宽表达 |
 | `terrain.npz` 的 `floodplain` | 谷底里的岸上格（bool，只算常年河）：高出平岸水面 ≤ 0.5 m、在谷底宽以内。聚落不在上面建房 |
 | `terrain.npz` 的 `floor_w_m` † / `confine` † | 河道格上的谷底全宽（m）与限制度（uint8：1 峡谷 / 2 半限制 / 3 开阔；0 = 不是河道）。谷底宽 = 河宽 + K·A^0.4 × 岩性 × 岛龄 × 比降系数（C2） |
-| `terrain.npz` 的 `recharge_mm` † | 地下水补给，mm/年（float32）= 雨产的径流 × 基流比例（按出露岩性）+ 凝结水 |
+| `terrain.npz` 的 `recharge_mm` † | 地下水补给，mm/年（float32）= 雨产的径流 × 基流比例（按出露岩性；不含已删除的额外凝结水） |
 | `terrain.npz` 的 `wt_m` ‡ | **水位面（潜水面）**，m（float32，零点口径；虚空 NaN）。稳态解 ∇·(T∇h) = −R：排水口（河道 / 溪涧 / 湖 / 岸缘）固定水头 = 地表，水位高过地表钉回地表，不低于骨架顶面 + 最小含水厚 |
 | `terrain.npz` 的 `wt_depth_m` ‡ | **埋深** = `height − wt_m`，m（float32，虚空 NaN；≥ 0——排水口上是 0）。井打多深、挖到哪层见水、泉在哪都读它 |
 | `rivers.json` 的 `lines` | 旧的河道中心线（调试台画线用；从扫描到的第一个源头往下追，干流不一定是最长的那支）：点 = [行, 列, 河宽 m, 级别, 汇流 km²] |
